@@ -57,5 +57,10 @@ describe('release workflow gate', () => {
     expect(windowsStep).not.toContain('secrets.CSC_LINK')
     expect(windowsStep).not.toContain('secrets.CSC_KEY_PASSWORD')
     expect(windowsStep).not.toContain('secrets.APPLE_')
+    // Empty secret env vars make electron-builder resolve "" to the project root dir as a cert file.
+    expect(macStep).toContain('unset CSC_LINK')
+    expect(macStep).toContain('CSC_IDENTITY_AUTO_DISCOVERY=false')
+    expect(windowsStep).toContain('unset WIN_CSC_LINK')
+    expect(windowsStep).toContain('CSC_IDENTITY_AUTO_DISCOVERY=false')
   })
 })
