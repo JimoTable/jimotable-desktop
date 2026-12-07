@@ -1,0 +1,813 @@
+#app {
+  width: 100%;
+  height: 100vh;
+  min-height: 0;
+}
+
+.jt-mono,
+code,
+pre {
+  font-variant-numeric: tabular-nums;
+}
+
+.jt-data-number {
+  font-variant-numeric: tabular-nums;
+}
+
+.jt-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jt-scroll-area {
+  overflow: auto;
+  scrollbar-color: var(--jt-scroll-shadow) transparent;
+  scrollbar-width: thin;
+}
+
+.jt-scroll-area::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.jt-scroll-area::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--jt-radius-round);
+  background: var(--jt-scroll-shadow);
+  background-clip: content-box;
+}
+
+.jt-scroll-area::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.jt-focusable:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
+.jt-danger-text {
+  color: var(--jt-danger);
+}
+
+.jt-success-text {
+  color: var(--jt-success);
+}
+
+.jt-warning-text {
+  color: var(--jt-warning);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+
+/* Unified desktop scale: Arco "small" controls stay 28px in every surface. */
+.arco-btn-size-small {
+  height: 28px !important;
+  line-height: 26px !important;
+}
+
+.arco-input-size-small,
+.arco-input-size-small .arco-input {
+  height: 28px !important;
+}
+
+.arco-select-size-small .arco-select-view {
+  height: 28px !important;
+}
+
+
+.scrollbar-sleek {
+  overflow: auto;
+  scrollbar-color: var(--ring) transparent;
+  scrollbar-width: thin;
+}
+
+.scrollbar-sleek::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.scrollbar-sleek::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: var(--jt-radius-round);
+  background: var(--ring);
+  background-clip: content-box;
+}
+
+.scrollbar-sleek::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* The primary action is monochrome; Arco's default blue would compete with state color. */
+.arco-btn-primary:not(.arco-btn-status-danger):not(.arco-btn-disabled) {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: none;
+}
+
+.arco-btn-primary:not(.arco-btn-status-danger):not(.arco-btn-disabled):hover,
+.arco-btn-primary:not(.arco-btn-status-danger):not(.arco-btn-disabled):focus-visible {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 88%, var(--background));
+  color: var(--primary-foreground);
+  box-shadow: var(--jt-focus-ring);
+}
+
+/* Compact dropdown menus (replaces bloated nested a-menu chrome). */
+.arco-dropdown {
+  min-width: 188px;
+  padding: 4px !important;
+  border: 1px solid var(--floating-border, var(--border)) !important;
+  border-radius: var(--jt-radius-lg) !important;
+  background: var(--popover) !important;
+  color: var(--popover-foreground) !important;
+  box-shadow: var(--jt-shadow-medium) !important;
+}
+
+.arco-dropdown-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.arco-dropdown-option {
+  display: flex;
+  align-items: center;
+  min-height: 28px !important;
+  padding: 0 10px !important;
+  border-radius: var(--jt-radius-sm) !important;
+  color: var(--popover-foreground) !important;
+  font-size: 13px !important;
+  line-height: 28px !important;
+}
+
+.arco-dropdown-option:not(.arco-dropdown-option-disabled):hover,
+.arco-dropdown-option-active {
+  background: var(--accent) !important;
+  color: var(--accent-foreground) !important;
+}
+
+.arco-dropdown-option.jt-doption-active {
+  font-weight: 600;
+}
+
+.arco-dropdown-option.jt-doption-danger:not(.arco-dropdown-option-disabled) {
+  color: var(--destructive) !important;
+}
+
+.arco-dropdown-option.jt-doption-danger:not(.arco-dropdown-option-disabled):hover {
+  background: var(--jt-danger-bg) !important;
+}
+
+.jt-dropdown-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--menu-separator, var(--border));
+}
+
+/* Quiet ghost toolbar controls. */
+.ghost-tool {
+  display: inline-flex;
+  height: 24px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ghost-tool:hover,
+.ghost-tool:focus-visible {
+  background: var(--accent);
+  color: var(--foreground);
+  outline: none;
+}
+
+.ghost-tool.active {
+  border-color: var(--border);
+  background: var(--accent);
+  color: var(--foreground);
+}
+
+.ghost-icon {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.ghost-icon:hover,
+.ghost-icon:focus-visible {
+  background: var(--accent);
+  color: var(--foreground);
+  outline: none;
+}
+
+.ghost-count {
+  display: inline-flex;
+  min-width: 14px;
+  height: 14px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 3px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  color: var(--muted-foreground);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ghost-divider {
+  width: 1px;
+  height: 14px;
+  flex-shrink: 0;
+  background: var(--border);
+}
+
+/* Full-page Settings rhythm (scoped to the settings shell only). */
+.settings-view-shell {
+  animation: settings-shell-enter var(--jt-motion-layout) ease-out;
+}
+
+@keyframes settings-shell-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.settings-heading {
+  margin: 0;
+  font-size: var(--jt-settings-heading-size);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.settings-label {
+  font-size: var(--jt-settings-label-size);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.settings-detail {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: var(--jt-settings-detail-size);
+  line-height: 1.5;
+}
+
+.settings-view-shell .arco-switch-checked {
+  background: var(--primary);
+}
+
+.settings-view-shell .arco-switch-checked::after {
+  background: var(--primary-foreground);
+}
+
+.arco-tabs-ink-bar {
+  background-color: var(--primary) !important;
+}
+
+.arco-tabs-tab-active .arco-tabs-tab-title {
+  color: var(--foreground) !important;
+}
+
+.right-inspector .access-drawer .arco-tabs-ink-bar {
+  background-color: var(--primary) !important;
+}
+
+.arco-tabs-nav-ink {
+  background-color: var(--primary) !important;
+}
+
+/* Right inspector form baseline: all control text starts on the same 10px inset. */
+.right-inspector .arco-input-wrapper,
+.right-inspector .arco-textarea-wrapper,
+.right-inspector .arco-select-view,
+.right-inspector .arco-picker {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+}
+
+.right-inspector .arco-input-wrapper:hover,
+.right-inspector .arco-textarea-wrapper:hover,
+.right-inspector .arco-select-view:hover,
+.right-inspector .arco-picker:hover {
+  border-color: var(--ring);
+  background: var(--background);
+}
+
+.right-inspector .arco-input-wrapper.arco-input-focus,
+.right-inspector .arco-textarea-wrapper.arco-textarea-focus,
+.right-inspector .arco-select-view-focus,
+.right-inspector .arco-picker-focused {
+  border-color: var(--ring);
+  box-shadow: none;
+}
+
+.right-inspector .arco-input-wrapper,
+.right-inspector .arco-select-view,
+.right-inspector .arco-picker {
+  padding-left: 0;
+  padding-right: 10px;
+}
+
+.right-inspector .arco-input,
+.right-inspector .arco-textarea {
+  padding-left: 10px;
+  padding-right: 0;
+}
+
+.right-inspector .arco-select-view-value {
+  padding-left: 10px;
+  padding-right: 6px;
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  line-height: 20px;
+}
+
+.right-inspector .arco-picker-input {
+  padding-inline: 0;
+}
+
+.right-inspector .arco-picker-input input {
+  padding-left: 10px !important;
+  padding-right: 0;
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  line-height: 20px;
+}
+
+.right-inspector .arco-select-view-input {
+  padding-left: 10px !important;
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 13px !important;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  line-height: 20px !important;
+}
+
+.right-inspector .arco-select-view-multiple .arco-select-view-value {
+  padding-left: 10px;
+  gap: 4px;
+}
+
+.right-inspector .arco-select-view-value .arco-tag {
+  margin-left: 0;
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.right-inspector .arco-input,
+.right-inspector .arco-select-view-value,
+.right-inspector .arco-picker-input {
+  height: 28px;
+}
+
+.right-inspector .arco-textarea {
+  padding-block: 6px;
+}
+
+.right-inspector .arco-select-view {
+  height: 30px;
+}
+
+.right-inspector .arco-picker {
+  height: 30px;
+}
+
+/* Monochrome Arco chrome: no Arco blue in switches, checks, popups or focus. */
+.arco-switch {
+  flex: 0 0 auto;
+  vertical-align: middle;
+  background-color: var(--input);
+}
+
+.arco-switch-checked {
+  background-color: var(--primary) !important;
+}
+
+.arco-switch-handle {
+  background-color: var(--background);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--foreground) 18%, transparent);
+}
+
+.arco-switch-checked .arco-switch-handle {
+  background-color: var(--primary-foreground);
+}
+
+.arco-switch:focus-visible,
+.arco-switch:focus {
+  box-shadow: var(--jt-focus-ring);
+}
+
+.arco-switch-disabled,
+.arco-switch-loading {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.arco-switch-disabled.arco-switch-checked,
+.arco-switch-loading.arco-switch-checked {
+  background-color: color-mix(in srgb, var(--primary) 50%, var(--background)) !important;
+}
+
+.arco-switch-disabled .arco-switch-handle,
+.arco-switch-loading .arco-switch-handle {
+  background-color: color-mix(in srgb, var(--primary-foreground) 70%, var(--background));
+}
+
+.arco-checkbox-checked .arco-checkbox-icon,
+.arco-checkbox-indeterminate .arco-checkbox-icon {
+  border-color: var(--primary) !important;
+  background-color: var(--primary) !important;
+  color: var(--primary-foreground) !important;
+}
+
+.arco-checkbox:not(.arco-checkbox-disabled):hover .arco-checkbox-icon {
+  border-color: var(--ring);
+}
+
+.arco-checkbox-checked .arco-checkbox-icon-check {
+  color: var(--primary-foreground) !important;
+}
+
+.arco-checkbox-indeterminate .arco-checkbox-icon::after {
+  background-color: var(--primary-foreground) !important;
+}
+
+.arco-checkbox-disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.arco-checkbox-disabled .arco-checkbox-icon {
+  border-color: var(--border) !important;
+  background-color: var(--muted) !important;
+  color: var(--muted-foreground) !important;
+}
+
+.arco-select-dropdown,
+.arco-picker-dropdown,
+.arco-picker-container {
+  padding: 4px;
+  border: 1px solid var(--floating-border, var(--border));
+  border-radius: var(--jt-radius-lg);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: var(--jt-shadow-medium);
+}
+
+.arco-select-option {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--jt-radius-sm);
+  color: var(--popover-foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12.5px !important;
+  font-weight: 400;
+  line-height: 28px !important;
+}
+
+.arco-select-option:not(.arco-select-option-disabled):hover,
+.arco-select-option-active {
+  background: var(--accent) !important;
+  color: var(--accent-foreground) !important;
+}
+
+.arco-select-option-selected {
+  background: color-mix(in srgb, var(--foreground) 7%, transparent) !important;
+  color: var(--foreground) !important;
+  font-weight: 500;
+}
+
+.arco-select-dropdown-empty {
+  color: var(--muted-foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  line-height: 28px;
+}
+
+.arco-picker-cell-selected .arco-picker-date-value {
+  background: var(--primary) !important;
+  color: var(--primary-foreground) !important;
+}
+
+.arco-picker-cell-today::after {
+  background-color: var(--primary) !important;
+}
+
+.arco-picker-cell-selected.arco-picker-cell-today::after {
+  background-color: var(--primary-foreground) !important;
+}
+
+.arco-input-wrapper.arco-input-focus,
+.arco-select-view-focus,
+.arco-picker-focused {
+  border-color: var(--ring) !important;
+  background-color: var(--background) !important;
+  box-shadow: var(--jt-focus-ring);
+}
+
+.right-inspector .arco-tag,
+.grid-inline-select .arco-tag,
+.cell-select .arco-tag {
+  border: 1px solid var(--border) !important;
+  border-radius: var(--jt-radius-sm) !important;
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+}
+
+.right-inspector .arco-input,
+.right-inspector .arco-textarea,
+.right-inspector .arco-select-view-value,
+.right-inspector .arco-select-view-input,
+.right-inspector .arco-picker-input input {
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12.5px !important;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px !important;
+}
+
+.right-inspector .arco-input-wrapper.arco-input-focus,
+.right-inspector .arco-textarea-wrapper.arco-textarea-focus,
+.right-inspector .arco-select-view-focus,
+.right-inspector .arco-picker-focused {
+  border-color: var(--ring) !important;
+  background-color: var(--background) !important;
+  box-shadow: var(--jt-focus-ring);
+}
+
+
+.arco-select-dropdown .arco-select-option {
+  padding: 0 10px !important;
+}
+
+/* Quiet popover chrome shared by 筛选 / 排序 / 分组 / 字段. */
+.arco-popover-popup-content {
+  padding: 0 !important;
+  border: 1px solid var(--floating-border, var(--border)) !important;
+  border-radius: var(--jt-radius-lg) !important;
+  background: var(--popover) !important;
+  color: var(--popover-foreground) !important;
+  box-shadow: var(--jt-shadow-medium) !important;
+  overflow: hidden;
+}
+
+.jt-popover-panel {
+  box-sizing: border-box;
+  display: flex;
+  max-width: 86vw;
+  flex-direction: column;
+  padding: 12px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  font-family: var(--jt-font-ui);
+}
+
+.jt-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.jt-popover-title {
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.jt-popover-empty {
+  margin: 0;
+  padding: 12px 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  text-align: center;
+}
+
+.jt-popover-footer {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.jt-popover-spacer {
+  flex: 1;
+}
+
+.jt-popover-input {
+  box-sizing: border-box;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--jt-radius-sm);
+  outline: none;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+}
+
+.jt-popover-input::placeholder {
+  color: var(--muted-foreground);
+}
+
+.jt-popover-input:focus-visible {
+  border-color: var(--ring);
+  box-shadow: var(--jt-focus-ring);
+}
+
+.jt-ghost-button {
+  display: inline-flex;
+  height: 26px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--jt-radius-sm);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.jt-ghost-button:hover:not(:disabled),
+.jt-ghost-button:focus-visible:not(:disabled) {
+  background: var(--accent);
+  color: var(--foreground);
+  outline: none;
+}
+
+.jt-ghost-button.jt-ghost-primary {
+  color: var(--foreground);
+  font-weight: 550;
+}
+
+.jt-ghost-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.jt-segment {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--jt-radius-sm);
+  background: var(--muted);
+}
+
+.jt-segment-button {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 11px;
+  line-height: 22px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.jt-segment-button:hover {
+  color: var(--foreground);
+}
+
+.jt-segment-button.active {
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: var(--jt-shadow-low);
+}
+
+.jt-icon-button {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--jt-radius-sm);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.jt-icon-button:hover,
+.jt-icon-button:focus-visible {
+  background: var(--accent);
+  color: var(--foreground);
+  outline: none;
+}
+
+/* Popover mini inputs/selects keep a crisp 28px bordered field. */
+.jt-popover-panel .arco-input-wrapper,
+.jt-popover-panel .arco-select-view,
+.jt-popover-panel .arco-input-inner-wrapper {
+  box-sizing: border-box;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--jt-radius-sm);
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+}
+
+.jt-popover-panel .arco-input-wrapper:hover,
+.jt-popover-panel .arco-select-view:hover {
+  border-color: var(--ring);
+}
+
+.jt-popover-panel .arco-input-wrapper.arco-input-focus,
+.jt-popover-panel .arco-select-view-focus {
+  border-color: var(--ring);
+  box-shadow: var(--jt-focus-ring);
+}
+
+.jt-popover-panel .arco-input,
+.jt-popover-panel .arco-select-view-value,
+.jt-popover-panel .arco-select-view-input {
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+}
+
+.jt-popover-panel .arco-input::placeholder {
+  color: var(--muted-foreground);
+}
+
+.filter-native-input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--jt-radius-sm);
+  outline: none;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+}
+
+.filter-native-input.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.filter-native-input:focus-visible {
+  border-color: var(--ring);
+  box-shadow: var(--jt-focus-ring);
+}

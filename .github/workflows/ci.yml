@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+# CI only reads the repository; no job writes back to it.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check, build and audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint, typecheck and unit tests
+        run: pnpm check
+
+      - name: Build main, preload, renderer, web and CLI bundles
+        run: pnpm run build
+
+      # The local mirror used during development does not implement the audit endpoint,
+      # so dependency advisories are checked against the official registry here.
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org

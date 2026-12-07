@@ -1,0 +1,233 @@
+// @vitest-environment jsdom
+import { reactive } from 'vue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { JimoError } from '@shared/errors/jimo-error'
+import {
+  createRuntimeTransport,
+  LAN_ACCESS_KEY_STORAGE_KEY
+} from './runtime-transport'
+
+const base = {
+  baseId: 'base_1',
+  displayName: '产品',
+  schemaVersion: 1,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z'
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' }
+  })
+}
+
+function setDesktopBridge(bridge: { isElectron: true; invoke: (...args: never[]) => Promise<unknown> }): void {
+  Object.defineProperty(window, 'jimoDesktop', {
+    configurable: true,
+    value: bridge
+  })
+}
+
+afterEach(() => {
+  Reflect.deleteProperty(window, 'jimoDesktop')
+  window.sessionStorage.clear()
+  vi.restoreAllMocks()
+})
+
+describe('runtime transport', () => {
+  it('uses Electron IPC directly when the desktop bridge is available', async () => {
+    const invoke = vi.fn().mockResolvedValue([base])
+    setDesktopBridge({ isElectron: true, invoke: invoke as never })
+    const transport = createRuntimeTransport()
+
+    await expect(transport.listBases()).resolves.toEqual([base])
+    expect(invoke).toHaveBeenCalledWith('listBases')
+  })
+
+  it('deserializes IPC failures into JimoError with details', async () => {
+    const invoke = vi.fn().mockRejectedValue({
+      code: 'VERSION_CONFLICT',
+      message: 'stale version',
+      details: { currentVersion: 4 }
+    })
+    setDesktopBridge({ isElectron: true, invoke: invoke as never })
+    const transport = createRuntimeTransport()
+
+    await expect(transport.listBases()).rejects.toMatchObject({
+      code: 'VERSION_CONFLICT',
+      message: 'stale version',
+      details: { currentVersion: 4 }
+    })
+  })
+
+  it('unwraps structured Electron IPC success and JimoError envelopes', async () => {
+    const invoke = vi.fn()
+    setDesktopBridge({ isElectron: true, invoke: invoke as never })
+    invoke.mockResolvedValueOnce({ ok: true, result: [base] })
+    const transport = createRuntimeTransport()
+    await expect(transport.listBases()).resolves.toEqual([base])
+
+    invoke.mockResolvedValueOnce({
+      ok: false,
+      error: {
+        code: 'UNIQUE_VIOLATION',
+        message: 'duplicate',
+        details: { fieldId: 'fld_name' }
+      }
+    })
+    await expect(transport.listBases()).rejects.toMatchObject({
+      code: 'UNIQUE_VIOLATION',
+      details: { fieldId: 'fld_name' }
+    })
+  })
+
+  it('strips Vue reactive proxies before passing arguments to Electron structured-clone IPC', async () => {
+    const invoke = vi.fn().mockImplementation(async (_method: string, ...args: unknown[]) => {
+      // Simulate Chromium's structuredClone check that rejects Vue Proxy instances.
+      structuredClone(args)
+      return { ok: true, result: { records: [], totalCount: 0, limit: 100, offset: 0, hasMore: false } }
+    })
+    setDesktopBridge({ isElectron: true, invoke: invoke as never })
+    const transport = createRuntimeTransport()
+    const reactiveQuery = reactive({
+      filter: { kind: 'matchAll' as const },
+      sorts: [{ fieldId: 'fld_1', direction: 'ASC' as const }],
+      expands: [{ fieldId: 'fld_rel' }]
+    })
+
+    const result = await transport.queryRecords('base_1', 'tbl_1', reactiveQuery)
+    expect(result.records).toEqual([])
+    expect(invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('prompts for a LAN access key on 401 and retries with X-Jimo-Access-Key', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { error: { code: 'UNAUTHORIZED_LAN', message: 'Access key required' } },
+          401
+        )
+      )
+      .mockResolvedValueOnce(jsonResponse([base]))
+    const requestAccessKey = vi.fn().mockResolvedValue('secret-key')
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      requestAccessKey
+    })
+
+    await expect(transport.listBases()).resolves.toEqual([base])
+    expect(requestAccessKey).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const retryInit = fetchMock.mock.calls[1]?.[1] as RequestInit
+    expect((retryInit.headers as Record<string, string>)['x-jimo-access-key']).toBe('secret-key')
+    expect(window.sessionStorage.getItem(LAN_ACCESS_KEY_STORAGE_KEY)).toBe('secret-key')
+  })
+
+  it('routes tabular preview/import/export through the Phase 4 HTTP endpoints', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ headers: ['A'], sampleRows: [], totalRowsEstimate: 0 })
+    )
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    await transport.previewTabularImport('csv', 'YSxi')
+    const [previewUrl, previewInit] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(previewUrl).toBe('/api/v1/tabular/preview')
+    expect(previewInit.method).toBe('POST')
+    expect(JSON.parse(String(previewInit.body))).toEqual({
+      format: 'csv',
+      fileBytesBase64: 'YSxi'
+    })
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ insertedCount: 1 }))
+    await transport.executeTabularImport({
+      baseId: 'base_1',
+      tableId: 'tbl_1',
+      format: 'xlsx',
+      fileBytesBase64: 'eA==',
+      mappings: []
+    })
+    const [importUrl] = fetchMock.mock.calls[1] as [string, RequestInit]
+    expect(importUrl).toBe('/api/v1/bases/base_1/tables/tbl_1/tabular/import')
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ fileName: 'a.csv', bytesBase64: '' }))
+    await transport.exportTabular({ baseId: 'base_1', tableId: 'tbl_1', format: 'csv' })
+    const [exportUrl] = fetchMock.mock.calls[2] as [string, RequestInit]
+    expect(exportUrl).toBe('/api/v1/bases/base_1/tables/tbl_1/tabular/export')
+  })
+
+  it('reads attachment metadata and binary bytes over HTTP', async () => {
+    const metadata = {
+      attachmentId: 'att_1',
+      fileName: 'hello.txt',
+      mimeType: 'text/plain',
+      sizeBytes: 2,
+      sha256: 'abc',
+      createdAt: '2026-01-01T00:00:00.000Z'
+    }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(metadata))
+      .mockResolvedValueOnce(new Response(new Uint8Array([104, 105])))
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    const result = await transport.readAttachmentBytes('att_1')
+    expect(result.metadata).toEqual(metadata)
+    expect(result.bytesBase64).toBe('aGk=')
+    const [metadataUrl] = fetchMock.mock.calls[0] as [string]
+    const [binaryUrl] = fetchMock.mock.calls[1] as [string]
+    expect(metadataUrl).toBe('/api/v1/attachments/att_1/metadata')
+    expect(binaryUrl).toBe('/api/v1/attachments/att_1')
+  })
+
+  it('does not prompt for non-401 HTTP errors and preserves error codes', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: {
+              code: 'UNIQUE_VIOLATION',
+              message: 'duplicate field',
+              details: { fieldId: 'fld_name' }
+            }
+          },
+          409
+        )
+      )
+    const requestAccessKey = vi.fn()
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      requestAccessKey
+    })
+
+    let caught: unknown
+    try {
+      await transport.createBase({ displayName: '重复' })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(JimoError)
+    expect(caught).toMatchObject({
+      code: 'UNIQUE_VIOLATION',
+      details: { fieldId: 'fld_name' }
+    })
+    expect(requestAccessKey).not.toHaveBeenCalled()
+  })
+
+  it('rejects with the original 401 when the operator cancels the prompt', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ error: { code: 'UNAUTHORIZED_LAN', message: 'Access key required' } }, 401)
+    )
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      requestAccessKey: vi.fn().mockResolvedValue(null)
+    })
+
+    await expect(transport.listBases()).rejects.toMatchObject({ code: 'UNAUTHORIZED_LAN' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})

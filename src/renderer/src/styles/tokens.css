@@ -1,0 +1,299 @@
+/* JimoTable dual-mode color system & Arco / --jt-* bridge */
+
+.theme-transition-disabled *,
+.theme-transition-disabled *::before,
+.theme-transition-disabled *::after {
+  /* Prevent staggered palette swap fades while preserving spinner animations. */
+  transition: none !important;
+}
+
+:root,
+:root.light {
+  color-scheme: light;
+
+  /* JimoTable Built-in Light Palette */
+  --background: #ffffff;
+  --editor-surface: #ffffff;
+  --foreground: #0a0a0a;
+  --card: #ffffff;
+  --card-foreground: #0a0a0a;
+  --popover: #ffffff;
+  --popover-foreground: #0a0a0a;
+  --primary: #171717;
+  --primary-foreground: #fafafa;
+  --secondary: #f5f5f5;
+  --secondary-foreground: #171717;
+  --muted: #f5f5f5;
+  --muted-foreground: #696969;
+  --accent: #f5f5f5;
+  --accent-foreground: #171717;
+  --border: #e5e5e5;
+  --input: #e5e5e5;
+  --ring: #a1a1a1;
+
+  --floating-surface: rgba(255, 255, 255, 0.82);
+  --dialog-surface: color-mix(in srgb, var(--background) 96%, transparent);
+  --floating-border-default: rgb(0 0 0 / 0.14);
+  --menu-border-default: rgb(0 0 0 / 0.07);
+  --menu-separator-default: rgb(0 0 0 / 0.07);
+  --floating-border: var(--floating-border-default);
+  --menu-separator: var(--menu-separator-default);
+
+  /* Right/settings sidebar & left workspace sidebar (desktop workspace hierarchy) */
+  --sidebar: #fafafa;
+  --sidebar-foreground: #0a0a0a;
+  --sidebar-primary: #171717;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #f5f5f5;
+  --sidebar-accent-foreground: #171717;
+  --sidebar-border: #e5e5e5;
+  --sidebar-ring: #a1a1a1;
+
+  --worktree-sidebar: #f5f5f5;
+  --worktree-sidebar-foreground: #0a0a0a;
+  --worktree-sidebar-accent: #eaeaea;
+  --worktree-sidebar-accent-foreground: #171717;
+  --worktree-sidebar-border: #e5e5e5;
+  --worktree-sidebar-section-divider: #d4d4d8;
+  --worktree-sidebar-ring: #a1a1a1;
+
+  /* Semantic & Status Tokens */
+  --callout-note: #0969da;
+  --callout-important: #8250df;
+  --text-link: var(--callout-note);
+  --theme-accent-foreground: #fafafa;
+  --theme-accent: var(--text-link, var(--callout-note));
+  --theme-accent-fill: var(--theme-accent);
+
+  --destructive: #e40014;
+  --destructive-foreground: #ffffff;
+  --status-success: #147638;
+  --status-success-background: color-mix(in srgb, var(--status-success) 10%, transparent);
+  --status-success-border: color-mix(in srgb, var(--status-success) 25%, transparent);
+  --status-warning: #ca8a04;
+  --status-warning-text: color-mix(in srgb, var(--status-warning) 70%, var(--foreground));
+  --status-warning-background: color-mix(in srgb, var(--status-warning) 10%, transparent);
+  --status-warning-border: color-mix(in srgb, var(--status-warning) 25%, transparent);
+
+  /* Code / JSON preview surface */
+  --code-surface: color-mix(in srgb, var(--foreground) 3%, var(--background));
+  --code-foreground: color-mix(in srgb, var(--foreground) 88%, var(--background));
+
+  /* Shadows & Overlays */
+  --jt-shadow-low: 0 1px 2px rgb(0 0 0 / 0.08);
+  --jt-shadow-medium: 0 6px 16px rgb(0 0 0 / 0.08);
+  --jt-shadow-high: 0 10px 24px rgb(0 0 0 / 0.14);
+  --jt-shadow-lg: var(--jt-shadow-medium);
+  --jt-overlay-mask: rgb(0 0 0 / 0.16);
+  --jt-scroll-shadow: rgb(0 0 0 / 0.12);
+
+  /* Arco primary RGB triplets aligned to the built-in light --callout-note (#0969da) */
+  --primary-1: 232, 242, 255;
+  --primary-2: 193, 219, 252;
+  --primary-3: 150, 193, 247;
+  --primary-4: 102, 162, 238;
+  --primary-5: 55, 132, 228;
+  --primary-6: 9, 105, 218;
+  --primary-7: 7, 84, 178;
+  --primary-8: 5, 64, 138;
+  --primary-9: 3, 45, 99;
+  --primary-10: 1, 27, 61;
+
+  /* Compatibility --jt-* semantic aliases derived from the built-in tokens */
+  --jt-surface: var(--background);
+  --jt-surface-elevated: var(--card);
+  --jt-surface-subtle: var(--sidebar);
+  --jt-surface-muted: var(--muted);
+  --jt-surface-hover: var(--accent);
+  --jt-surface-selected: color-mix(in srgb, var(--theme-accent) 12%, var(--background));
+  --jt-surface-inverse: var(--primary);
+  --jt-surface-inverse-raised: color-mix(in srgb, var(--primary) 88%, var(--background));
+  --jt-sidebar: var(--worktree-sidebar);
+  --jt-sidebar-foreground: var(--worktree-sidebar-foreground);
+  --jt-sidebar-accent: var(--worktree-sidebar-accent);
+  --jt-sidebar-border: var(--worktree-sidebar-border);
+  --jt-text: var(--foreground);
+  --jt-text-secondary: var(--muted-foreground);
+  --jt-text-muted: color-mix(in srgb, var(--muted-foreground) 80%, var(--background));
+  --jt-text-tertiary: var(--jt-text-muted);
+  --jt-text-inverse: var(--primary-foreground);
+  --jt-border: var(--border);
+  --jt-border-strong: var(--input);
+  --jt-action: var(--primary);
+  --jt-action-fg: var(--primary-foreground);
+  --jt-action-hover: color-mix(in srgb, var(--primary) 88%, var(--background));
+  --jt-action-active: color-mix(in srgb, var(--primary) 80%, var(--background));
+  --jt-accent: var(--theme-accent);
+  --jt-accent-fg: var(--theme-accent-foreground);
+  --jt-success: var(--status-success);
+  --jt-success-bg: var(--status-success-background);
+  --jt-success-strong: var(--status-success);
+  --jt-warning: var(--status-warning-text);
+  --jt-warning-bg: var(--status-warning-background);
+  --jt-warning-border: var(--status-warning-border);
+  --jt-warning-strong: var(--status-warning-text);
+  --jt-danger: var(--destructive);
+  --jt-danger-fg: var(--destructive-foreground);
+  --jt-danger-bg: color-mix(in srgb, var(--destructive) 10%, transparent);
+  --jt-danger-surface: var(--jt-danger-bg);
+  --jt-danger-border: color-mix(in srgb, var(--destructive) 25%, transparent);
+  --jt-danger-hover: color-mix(in srgb, var(--destructive) 88%, var(--foreground));
+  --jt-danger-active: color-mix(in srgb, var(--destructive) 78%, var(--foreground));
+  --jt-code-surface: var(--code-surface);
+  --jt-code-text: var(--code-foreground);
+
+  /* Typography & Geometry */
+  --jt-font-ui: "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --jt-font-data: "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --jt-font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  --jt-space-1: 4px;
+  --jt-space-2: 8px;
+  --jt-space-3: 12px;
+  --jt-space-4: 16px;
+  --jt-space-6: 24px;
+  --jt-space-8: 32px;
+  --jt-radius-sm: 4px;
+  --jt-radius-md: 6px;
+  --jt-radius-lg: 8px;
+  --jt-radius-xl: 12px;
+  --jt-radius-round: 9999px;
+  --jt-motion-fast: 100ms;
+  --jt-motion-layout: 180ms;
+  --jt-focus-ring: 0 0 0 2px color-mix(in srgb, var(--ring) 42%, transparent);
+
+  /* Unified desktop workspace scale */
+  --jt-sidebar-width: 248px;
+  --jt-sidebar-collapsed-width: 52px;
+  --jt-workspace-header-height: 38px;
+  --jt-workspace-toolbar-height: 36px;
+  --jt-workspace-inline-padding: 16px;
+  --jt-control-height: 28px;
+  --jt-data-header-height: 32px;
+  --jt-data-row-height: 32px;
+
+  /* Settings page typography & layout tokens */
+  --jt-settings-sidebar-width: 280px;
+  --jt-settings-header-height: 48px;
+  --jt-settings-content-max-width: 784px;
+  --jt-settings-heading-size: 15px;
+  --jt-settings-label-size: 14px;
+  --jt-settings-detail-size: 12.5px;
+
+  --jt-sticky-header: 4;
+  --jt-sticky-toolbar: 5;
+  --jt-sticky-column: 3;
+  --jt-sticky-corner: 6;
+  --jt-sticky-overlay: 20;
+}
+
+:root.dark {
+  color-scheme: dark;
+
+  /* JimoTable Built-in Dark Palette */
+  --background: #0a0a0a;
+  --editor-surface: #1e1e1e;
+  --foreground: #f0f0f0;
+  --card: #171717;
+  --card-foreground: #f0f0f0;
+  --popover: #171717;
+  --popover-foreground: #f0f0f0;
+  --primary: #e5e5e5;
+  --primary-foreground: #171717;
+  --secondary: #262626;
+  --secondary-foreground: #f0f0f0;
+  --muted: #262626;
+  --muted-foreground: #acacac;
+  --accent: #404040;
+  --accent-foreground: #f0f0f0;
+  --border: rgb(255 255 255 / 0.07);
+  --input: rgb(255 255 255 / 0.15);
+  --ring: #737373;
+
+  --floating-surface: rgba(0, 0, 0, 0.72);
+  --dialog-surface: rgba(23, 23, 23, 0.96);
+  --floating-border-default: rgb(255 255 255 / 0.14);
+  --menu-border-default: rgb(255 255 255 / 0.09);
+  --menu-separator-default: rgb(255 255 255 / 0.1);
+  --floating-border: var(--floating-border-default);
+  --menu-separator: var(--menu-separator-default);
+
+  --sidebar: #171717;
+  --sidebar-foreground: #f0f0f0;
+  --sidebar-primary: #1447e6;
+  --sidebar-primary-foreground: #f0f0f0;
+  --sidebar-accent: #262626;
+  --sidebar-accent-foreground: #f0f0f0;
+  --sidebar-border: rgb(255 255 255 / 0.07);
+  --sidebar-ring: #525252;
+
+  --worktree-sidebar: #2a2a2a;
+  --worktree-sidebar-foreground: #f0f0f0;
+  --worktree-sidebar-accent: #353535;
+  --worktree-sidebar-accent-foreground: #f0f0f0;
+  --worktree-sidebar-border: rgb(255 255 255 / 0.07);
+  --worktree-sidebar-section-divider: rgb(255 255 255 / 0.14);
+  --worktree-sidebar-ring: #737373;
+
+  --callout-note: #4493f8;
+  --callout-important: #ab7df8;
+  --text-link: var(--callout-note);
+  --theme-accent-foreground: #171717;
+
+  --destructive: #ff6568;
+  --destructive-foreground: #450a0a;
+  --status-success: #86efac;
+  --status-warning: #eab308;
+  --status-warning-text: var(--status-warning);
+
+  --jt-shadow-low: 0 1px 2px rgb(0 0 0 / 0.35);
+  --jt-shadow-medium: 0 10px 24px rgb(0 0 0 / 0.45);
+  --jt-shadow-high: 0 18px 48px rgb(0 0 0 / 0.65);
+  --jt-overlay-mask: rgb(0 0 0 / 0.52);
+  --jt-scroll-shadow: rgb(0 0 0 / 0.4);
+
+  /* Arco primary RGB triplets aligned to the built-in dark --callout-note (#4493f8) */
+  --primary-1: 20, 40, 72;
+  --primary-2: 28, 59, 108;
+  --primary-3: 38, 82, 148;
+  --primary-4: 49, 106, 188;
+  --primary-5: 60, 128, 224;
+  --primary-6: 68, 147, 248;
+  --primary-7: 102, 168, 250;
+  --primary-8: 138, 189, 252;
+  --primary-9: 176, 211, 253;
+  --primary-10: 215, 233, 254;
+}
+
+body,
+body[arco-theme='dark'] {
+  margin: 0;
+  font-family: var(--jt-font-ui);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--foreground);
+  background: var(--background);
+
+  /* Bridge built-in variables to Arco Design Vue */
+  --border-radius-small: 4px;
+  --border-radius-medium: 6px;
+  --border-radius-large: 8px;
+  --color-bg-1: var(--background);
+  --color-bg-2: var(--card);
+  --color-bg-3: var(--popover);
+  --color-bg-4: var(--muted);
+  --color-bg-5: var(--popover);
+  --color-bg-popup: var(--popover);
+  --color-bg-white: var(--background);
+  --color-border: var(--border);
+  --color-border-1: var(--border);
+  --color-border-2: var(--input);
+  --color-border-3: var(--ring);
+  --color-fill-1: var(--muted);
+  --color-fill-2: var(--accent);
+  --color-fill-3: var(--border);
+  --color-fill-4: var(--input);
+  --color-text-1: var(--foreground);
+  --color-text-2: var(--muted-foreground);
+  --color-text-3: var(--jt-text-muted);
+  --color-text-4: color-mix(in srgb, var(--muted-foreground) 55%, var(--background));
+}

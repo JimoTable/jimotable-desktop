@@ -1,0 +1,433 @@
+import type { CatalogField } from '@shared/catalog/catalog-types'
+import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
+
+type JsonSchema = Record<string, unknown>
+
+function jsonTypeForField(field: CatalogField): string {
+  switch (field.fieldType) {
+    case 'integer':
+      return 'integer'
+    case 'decimal':
+      return 'number'
+    case 'boolean':
+      return 'boolean'
+    case 'multi_select':
+    case 'relation':
+    case 'attachment':
+      return 'array'
+    case 'json':
+      return 'object'
+    default:
+      return 'string'
+  }
+}
+
+function fieldJsonSchema(field: CatalogField): JsonSchema {
+  const schema: JsonSchema = {
+    title: field.displayName,
+    description: `${field.displayName} (${field.fieldType})`,
+    type: jsonTypeForField(field),
+    'x-jimo-field-id': field.fieldId,
+    'x-jimo-field-type': field.fieldType,
+    'x-jimo-unique': field.unique
+  }
+  if (field.fieldType === 'multi_select' || field.fieldType === 'relation' || field.fieldType === 'attachment') {
+    schema.items = { type: 'string' }
+  }
+  if (field.fieldType === 'single_select' || field.fieldType === 'multi_select') {
+    schema['x-jimo-definition'] = field.definition
+  }
+  return schema
+}
+
+function tableRecordSchema(fieldList: CatalogField[], tableTitle: string): JsonSchema {
+  const properties: Record<string, JsonSchema> = {
+    id: { type: 'string', description: 'Stable record identifier' },
+    version: { type: 'integer', description: 'Optimistic concurrency version' },
+    createdAt: { type: 'string', format: 'date-time' },
+    updatedAt: { type: 'string', format: 'date-time' },
+    deletedAt: { type: ['string', 'null'], format: 'date-time' },
+    fields: {
+      type: 'object',
+      description: `Field values for ${tableTitle}`,
+      properties: Object.fromEntries(fieldList.map((field) => [field.fieldId, fieldJsonSchema(field)])),
+      required: fieldList.filter((field) => !field.definition.nullable).map((field) => field.fieldId)
+    }
+  }
+  return {
+    type: 'object',
+    title: `${tableTitle} record`,
+    description: `JimoTable record shape for ${tableTitle}`,
+    properties,
+    required: ['id', 'version', 'fields', 'createdAt', 'updatedAt']
+  }
+}
+
+function jsonResponse(description: string, schemaRef: string): JsonSchema {
+  return {
+    description,
+    content: { 'application/json': { schema: { $ref: schemaRef } } }
+  }
+}
+
+/**
+ * Generates the OpenAPI 3.1 document from the live catalog so newly created tables and fields
+ * appear without a server restart.
+ */
+export async function buildDynamicOpenApiDocument(
+  api: JimoBackendApi,
+  version: string
+): Promise<Record<string, unknown>> {
+  const bases = await api.listBases()
+  const paths: Record<string, unknown> = {
+    '/api/v1/health': {
+      get: {
+        operationId: 'getHealth',
+        summary: 'Daemon health',
+        responses: { '200': jsonResponse('Health status', '#/components/schemas/HealthStatus') }
+      }
+    },
+    '/api/v1/runtime/status': {
+      get: {
+        operationId: 'getRuntimeStatus',
+        summary: 'Runtime status',
+        responses: {
+          '200': jsonResponse('Runtime status', '#/components/schemas/RuntimeStatus')
+        }
+      }
+    },
+    '/api/v1/tabular/preview': {
+      post: {
+        operationId: 'previewTabularImport',
+        summary: 'Preview a CSV or XLSX import',
+        responses: { '200': { description: 'Tabular preview' } }
+      }
+    },
+    '/api/v1/attachments': {
+      post: {
+        operationId: 'saveAttachment',
+        summary: 'Store a local attachment',
+        responses: { '200': { description: 'Attachment metadata' } }
+      }
+    },
+    '/api/v1/attachments/{attachmentId}': {
+      get: {
+        operationId: 'readAttachment',
+        summary: 'Download an attachment',
+        parameters: [
+          { name: 'attachmentId', in: 'path', required: true, schema: { type: 'string' } }
+        ],
+        responses: { '200': { description: 'Attachment bytes' } }
+      }
+    },
+    '/api/v1/bases': {
+      get: {
+        operationId: 'listBases',
+        summary: 'List bases',
+        responses: { '200': { description: 'Bases', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/CatalogBase' } } } } } }
+      },
+      post: {
+        operationId: 'createBase',
+        summary: 'Create a base',
+        responses: { '200': jsonResponse('Created base', '#/components/schemas/CatalogBase') }
+      }
+    },
+    '/api/v1/bases/{baseId}/schema': {
+      get: {
+        operationId: 'getBaseSchema',
+        summary: 'Get a base schema snapshot',
+        parameters: [{ name: 'baseId', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: {
+          '200': jsonResponse('Base schema', '#/components/schemas/BaseSchemaSnapshot')
+        }
+      }
+    }
+  }
+
+  const tableSchemas: Record<string, JsonSchema> = {}
+  const workspaceBases: Array<Record<string, unknown>> = []
+  for (const base of bases) {
+    const snapshot = await api.getBaseSchema(base.baseId)
+    workspaceBases.push({
+      baseId: base.baseId,
+      displayName: base.displayName,
+      schemaVersion: base.schemaVersion,
+      tables: snapshot.tables.map((table) => ({
+        tableId: table.tableId,
+        displayName: table.displayName,
+        fields: (snapshot.fieldsByTableId[table.tableId] ?? []).map((field) => ({
+          fieldId: field.fieldId,
+          displayName: field.displayName,
+          fieldType: field.fieldType,
+          unique: field.unique,
+          definition: field.definition
+        }))
+      }))
+    })
+    paths[`/api/v1/bases/${base.baseId}`] = {
+      patch: {
+        operationId: `updateBase_${base.baseId}`,
+        summary: `Rename base ${base.displayName}`,
+        parameters: [{ name: 'baseId', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { '200': jsonResponse('Updated base', '#/components/schemas/CatalogBase') }
+      },
+      delete: {
+        operationId: `deleteBase_${base.baseId}`,
+        summary: `Delete base ${base.displayName}`,
+        responses: { '200': { description: 'Deleted' } }
+      }
+    }
+    for (const table of snapshot.tables) {
+      const fieldList = snapshot.fieldsByTableId[table.tableId] ?? []
+      tableSchemas[table.tableId] = tableRecordSchema(fieldList, table.displayName)
+      const tableBasePath = `/api/v1/bases/${base.baseId}/tables/${table.tableId}`
+      paths[`${tableBasePath}/tabular/import`] = {
+        post: {
+          operationId: `importTabular_${table.tableId}`,
+          summary: `Import CSV/XLSX into ${table.displayName}`,
+          'x-jimo-base-id': base.baseId,
+          'x-jimo-table-id': table.tableId,
+          responses: { '200': { description: 'Import result' } }
+        }
+      }
+      paths[`${tableBasePath}/tabular/export`] = {
+        post: {
+          operationId: `exportTabular_${table.tableId}`,
+          summary: `Export ${table.displayName} as CSV/XLSX`,
+          'x-jimo-base-id': base.baseId,
+          'x-jimo-table-id': table.tableId,
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['format'],
+                  properties: {
+                    format: { type: 'string', enum: ['csv', 'xlsx'] },
+                    query: {
+                      type: 'object',
+                      description:
+                        'Optional Query DSL filter/sorts/searchKeyword. Pagination: when query.limit is omitted every matching row from query.offset onward is exported; when query.limit is provided at most query.limit rows starting at query.offset are exported.',
+                      properties: {
+                        filter: { type: 'object', description: 'Query DSL filter tree' },
+                        searchKeyword: { type: 'string', description: 'Keyword search' },
+                        sorts: {
+                          type: 'array',
+                          items: { type: 'object' },
+                          description: 'Sort specifications'
+                        },
+                        limit: {
+                          type: 'integer',
+                          minimum: 1,
+                          maximum: 500,
+                          description:
+                            'Caps the exported row count; omitted means export every matching row.'
+                        },
+                        offset: {
+                          type: 'integer',
+                          minimum: 0,
+                          description: 'First matching row to export.'
+                        }
+                      }
+                    },
+                    fieldIds: {
+                      type: 'array',
+                      items: { type: 'string' },
+                      minItems: 1,
+                      uniqueItems: true,
+                      description:
+                        'Unique field ids to export, in the requested order. Omit to export every table field; an empty selection is rejected.'
+                    }
+                  }
+                }
+              }
+            }
+          },
+          responses: {
+            '200': {
+              description: 'Base64 file output with exported row count',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      fileName: { type: 'string' },
+                      mimeType: { type: 'string' },
+                      bytesBase64: { type: 'string' },
+                      rowCount: { type: 'integer' }
+                    },
+                    required: ['fileName', 'mimeType', 'bytesBase64', 'rowCount']
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      paths[`${tableBasePath}/records/query`] = {
+        post: {
+          operationId: `queryRecords_${table.tableId}`,
+          summary: `Query ${base.displayName} / ${table.displayName}`,
+          description: `Query records of table "${table.displayName}" (${table.tableId}).`,
+          'x-jimo-base-id': base.baseId,
+          'x-jimo-table-id': table.tableId,
+          'x-jimo-table-name': table.displayName,
+          'x-jimo-fields': fieldList.map((field) => ({
+            fieldId: field.fieldId,
+            displayName: field.displayName,
+            fieldType: field.fieldType,
+            unique: field.unique
+          })),
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': { schema: { $ref: '#/components/schemas/RecordQueryRequest' } }
+            }
+          },
+          responses: {
+            '200': jsonResponse(
+              `${table.displayName} records`,
+              `#/components/schemas/${table.tableId}`
+            )
+          }
+        }
+      }
+      paths[`${tableBasePath}/records/{recordId}`] = {
+        get: {
+          operationId: `getRecord_${table.tableId}`,
+          summary: `Read one record from ${table.displayName}`,
+          parameters: [
+            { name: 'recordId', in: 'path', required: true, schema: { type: 'string' } }
+          ],
+          responses: {
+            '200': jsonResponse(
+              `${table.displayName} record`,
+              `#/components/schemas/${table.tableId}`
+            )
+          }
+        }
+      }
+      paths[`${tableBasePath}/records/change-sets:commit`] = {
+        post: {
+          operationId: `commitChanges_${table.tableId}`,
+          summary: `Commit changes to ${table.displayName}`,
+          description: `Atomic create/update/delete/restore batch for "${table.displayName}".`,
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/CommitChangeSetRequest' }
+              }
+            }
+          },
+          responses: {
+            '200': jsonResponse(
+              'Committed records',
+              '#/components/schemas/CommitChangeSetResponse'
+            )
+          }
+        }
+      }
+      paths[`${tableBasePath}/fields`] = {
+        post: {
+          operationId: `createField_${table.tableId}`,
+          summary: `Create a field on ${table.displayName}`,
+          description: `Field definitions for table "${table.displayName}".`,
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': { schema: { type: 'object', additionalProperties: true } }
+            }
+          },
+          responses: { '200': jsonResponse('Created field', '#/components/schemas/CatalogField') }
+        }
+      }
+      paths[`${tableBasePath}/views`] = {
+        get: {
+          operationId: `listViews_${table.tableId}`,
+          summary: `List named views for ${table.displayName}`,
+          responses: {
+            '200': { description: 'Views', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/NamedView' } } } } }
+          }
+        }
+      }
+      paths[`${tableBasePath}/trash`] = {
+        delete: {
+          operationId: `purgeTable_${table.tableId}`,
+          summary: `Permanently purge ${table.displayName}`,
+          responses: { '200': { description: 'Purged' } }
+        }
+      }
+    }
+  }
+
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: 'JimoTable Local Workspace API',
+      version,
+      description:
+        'Generated from the live JimoTable catalog. Loopback requests are unauthenticated; LAN requests require the configured access key.'
+    },
+    servers: [{ url: '/', description: 'Local JimoTable daemon' }],
+    paths,
+    components: {
+      schemas: {
+        HealthStatus: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean' },
+            lanProtected: { type: 'boolean' }
+          },
+          required: ['ok', 'lanProtected']
+        },
+        RuntimeStatus: { type: 'object', additionalProperties: true },
+        CatalogBase: {
+          type: 'object',
+          properties: {
+            baseId: { type: 'string' },
+            displayName: { type: 'string' },
+            schemaVersion: { type: 'integer' },
+            createdAt: { type: 'string', format: 'date-time' },
+            updatedAt: { type: 'string', format: 'date-time' }
+          }
+        },
+        CatalogTable: {
+          type: 'object',
+          properties: {
+            tableId: { type: 'string' },
+            baseId: { type: 'string' },
+            displayName: { type: 'string' },
+            displayOrder: { type: 'integer' },
+            schemaVersion: { type: 'integer' },
+            deletedAt: { type: ['string', 'null'] }
+          }
+        },
+        CatalogField: {
+          type: 'object',
+          properties: {
+            fieldId: { type: 'string' },
+            tableId: { type: 'string' },
+            baseId: { type: 'string' },
+            displayName: { type: 'string' },
+            fieldType: { type: 'string' },
+            ordinal: { type: 'integer' },
+            unique: { type: 'boolean' },
+            definition: { type: 'object', additionalProperties: true }
+          }
+        },
+        BaseSchemaSnapshot: { type: 'object', additionalProperties: true },
+        NamedView: { type: 'object', additionalProperties: true },
+        RecordQueryRequest: { type: 'object', additionalProperties: true },
+        CommitChangeSetRequest: { type: 'object', additionalProperties: true },
+        CommitChangeSetResponse: { type: 'object', additionalProperties: true },
+        ...tableSchemas
+      }
+    },
+    'x-jimo-workspace': {
+      generatedAt: new Date().toISOString(),
+      bases: workspaceBases
+    }
+  }
+}

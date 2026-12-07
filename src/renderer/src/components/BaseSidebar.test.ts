@@ -1,0 +1,308 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
+import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
+import BaseSidebar from './BaseSidebar.vue'
+import baseSidebarSource from './BaseSidebar.vue?raw'
+import rightInspectorSource from './RightInspectorPane.vue?raw'
+import { declarationsOf, findRuleBody, scopedStyleOf } from '../styles/style-rule-inspector.test-helper'
+
+const SlotStub = defineComponent({
+  name: 'SlotStub',
+  setup(_, { slots }) {
+    return () => h('div', slots.default?.())
+  },
+})
+
+function statusSnapshot(overrides: Partial<RuntimeStatusSnapshot> = {}): RuntimeStatusSnapshot {
+  return {
+    version: '0.1.0',
+    pid: 4321,
+    userDataDir: '/tmp/jimo',
+    sqlitePath: '/tmp/jimo/workspace.sqlite',
+    attachmentsDir: '/tmp/jimo/attachments',
+    httpListening: true,
+    bindHost: '127.0.0.1',
+    httpPort: 18420,
+    loopbackApiUrl: 'http://127.0.0.1:18420',
+    lanIpv4Addresses: ['192.168.1.10'],
+    lanApiUrls: ['http://192.168.1.10:18420'],
+    openApiUrl: 'http://127.0.0.1:18420/api/v1/openapi.json',
+    mcpHttpUrl: 'http://127.0.0.1:18420/mcp',
+    mcpStdioCommand: { command: 'jimotable', args: ['mcp'] },
+    accessConfig: {
+      userDataDir: '/tmp/jimo',
+      httpPort: 18420,
+      lanEnabled: false,
+      lanAccessKeyEnabled: true,
+      lanAccessKey: 'key',
+      mcpHttpEnabled: true,
+      trayKeepAlive: false,
+    },
+    mcpClients: [],
+    ...overrides,
+  }
+}
+
+const components = {
+  'a-tooltip': SlotStub,
+  'a-popover': SlotStub,
+}
+
+function mountSidebar(
+  options: {
+    collapsed?: boolean
+    runtimeStatus?: RuntimeStatusSnapshot | null
+    width?: number
+  } = {},
+  listeners: Record<string, unknown> = {}
+) {
+  return mount(BaseSidebar, {
+    attrs: listeners,
+    props: {
+      bases: [],
+      activeBaseId: null,
+      tables: [],
+      activeTableId: null,
+      activeModule: 'records',
+      collapsed: options.collapsed ?? false,
+      loading: false,
+      runtimeStatus: options.runtimeStatus ?? statusSnapshot(),
+      trashCount: 0,
+      isElectron: false,
+      width: options.width ?? 248,
+    },
+    global: { components },
+  })
+}
+
+beforeEach(() => {
+  localStorage.clear()
+})
+
+describe('BaseSidebar bottom settings toolbar', () => {
+  it('keeps no density or inline theme controls in the footer', () => {
+    const wrapper = mountSidebar()
+    const footer = wrapper.find('.sidebar-footer')
+    expect(footer.exists()).toBe(true)
+    expect(wrapper.find('.density-control').exists()).toBe(false)
+    expect(wrapper.find('.theme-toggle').exists()).toBe(false)
+    expect(wrapper.find('.runtime-status-card').exists()).toBe(false)
+    expect(footer.text()).not.toContain('密度')
+    expect(footer.text()).not.toContain('外观')
+  })
+
+  it('opens settings from the gear button when expanded', async () => {
+    const openSettings = vi.fn()
+    const wrapper = mountSidebar({}, { onOpenSettings: openSettings })
+    const settingsButton = wrapper.find('.sidebar-footer button[aria-label="设置"]')
+    expect(settingsButton.exists()).toBe(true)
+    expect(wrapper.find('.sidebar-footer button[aria-label="快捷键与帮助"]').exists()).toBe(true)
+    await settingsButton.trigger('click')
+    expect(openSettings).toHaveBeenCalledWith('appearance')
+  })
+
+  it('keeps a centered settings button when collapsed', async () => {
+    const openSettings = vi.fn()
+    const wrapper = mountSidebar({ collapsed: true }, { onOpenSettings: openSettings })
+    const footer = wrapper.find('.sidebar-footer')
+    expect(footer.classes()).toContain('collapsed')
+    expect(wrapper.find('.sidebar-footer button[aria-label="设置"]').exists()).toBe(true)
+    expect(wrapper.find('.sidebar-footer button[aria-label="快捷键与帮助"]').exists()).toBe(false)
+    expect(wrapper.find('.status-pill').exists()).toBe(false)
+    await wrapper.find('.sidebar-footer button[aria-label="设置"]').trigger('click')
+    expect(openSettings).toHaveBeenCalledWith('appearance')
+  })
+
+  it('opens network settings from the loopback status pill', async () => {
+    const openSettings = vi.fn()
+    const wrapper = mountSidebar({}, { onOpenSettings: openSettings })
+    const pill = wrapper.find('.status-pill')
+    expect(pill.exists()).toBe(true)
+    expect(pill.text()).toContain(':18420')
+    expect(pill.attributes('aria-label')).toContain('局域网与 API 设置')
+    await pill.trigger('click')
+    expect(openSettings).toHaveBeenCalledWith('network')
+  })
+
+  it('labels the status pill with LAN when sharing is enabled', () => {
+    const lanStatus = statusSnapshot()
+    lanStatus.accessConfig = { ...lanStatus.accessConfig, lanEnabled: true }
+    const wrapper = mountSidebar({ runtimeStatus: lanStatus })
+    expect(wrapper.find('.status-pill').text()).toContain('LAN :18420')
+  })
+
+  it('renders the help popover with keyboard shortcuts', () => {
+    const wrapper = mountSidebar()
+    const help = wrapper.find('.sidebar-footer button[aria-label="快捷键与帮助"]')
+    expect(help.exists()).toBe(true)
+    expect(help.attributes('title')).toBe('快捷键与帮助')
+  })
+
+  it('exposes no legacy density or theme controls', () => {
+    const wrapper = mountSidebar()
+    expect(wrapper.find('[aria-label="工作区密度"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="主题模式"]').exists()).toBe(false)
+    expect(wrapper.html()).not.toContain('density')
+  })
+})
+
+
+// The brand J lives in AppTitlebar only; the sidebar top now mirrors the
+// desktop sidebar layout with a single full-width search entry above the Base switcher.
+describe('BaseSidebar search entry', () => {
+  it('renders no duplicate brand row, wordmark, or collapse button', () => {
+    const wrapper = mountSidebar()
+    expect(wrapper.find('.brand-row').exists()).toBe(false)
+    expect(wrapper.find('.brand').exists()).toBe(false)
+    expect(wrapper.find('.brand-mark').exists()).toBe(false)
+    expect(wrapper.find('.collapse-button').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('JimoTable')
+    wrapper.unmount()
+  })
+
+  it('leads the sidebar top with a search entry that opens the command palette', async () => {
+    const openCommand = vi.fn()
+    const wrapper = mountSidebar({}, { onOpenCommand: openCommand })
+    const top = wrapper.find('.sidebar-top')
+    expect(top.element.firstElementChild?.classList.contains('sidebar-search-entry')).toBe(true)
+
+    const entry = top.find('.sidebar-search-entry')
+    expect(entry.attributes('aria-label')).toContain('搜索 Base、数据表与命令')
+    expect(entry.attributes('title')).toBeUndefined()
+    expect(entry.find('.search-entry-icon').exists()).toBe(true)
+    expect(entry.find('.search-entry-label').text()).toBe('搜索')
+    expect(entry.find('.search-entry-shortcut').text()).toMatch(/^(Ctrl\+K|⌘K)$/)
+
+    await entry.trigger('click')
+    expect(openCommand).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('keeps an icon-only search entry when collapsed', () => {
+    const wrapper = mountSidebar({ collapsed: true })
+    const entry = wrapper.find('.sidebar-search-entry')
+    expect(entry.exists()).toBe(true)
+    expect(entry.find('.search-entry-icon').exists()).toBe(true)
+    expect(entry.find('.search-entry-label').exists()).toBe(false)
+    expect(entry.find('.search-entry-shortcut').exists()).toBe(false)
+    expect(entry.attributes('title')).toContain('搜索')
+    wrapper.unmount()
+  })
+
+  it('drops the redundant TABLES heading search button but keeps the inline filter', () => {
+    const wrapper = mountSidebar()
+    expect(wrapper.find('[aria-label="快速搜索数据表"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="搜索数据表"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+
+describe('BaseSidebar section headings', () => {
+  it('localizes the TABLES and WORKSPACE labels to Chinese', () => {
+    const wrapper = mountSidebar()
+    expect(wrapper.findAll('.section-label').map((node) => node.text())).toEqual(['表', '工作区'])
+    expect(wrapper.find('.sidebar-section .section-label').text()).toBe('表')
+    expect(wrapper.text()).not.toContain('TABLES')
+    expect(wrapper.text()).not.toContain('WORKSPACE')
+    wrapper.unmount()
+  })
+
+  it('drops the uppercase transform so Chinese labels keep their natural case', () => {
+    const style = scopedStyleOf(baseSidebarSource, 'BaseSidebar.vue')
+    const label = declarationsOf(findRuleBody(style, '.section-label'))
+    expect(label.get('font-size')).toBe('11px')
+    expect(label.get('font-weight')).toBe('600')
+    expect(label.get('letter-spacing')).toBe('0.02em')
+    expect(label.has('text-transform')).toBe(false)
+  })
+})
+
+
+describe('BaseSidebar resizer', () => {
+  it('resizes with the keyboard, resets on double click, and is hidden when collapsed', async () => {
+    const updateWidth = vi.fn()
+    const resetWidth = vi.fn()
+    const wrapper = mountSidebar({ width: 300 }, {
+      'onUpdate:width': updateWidth,
+      onResetWidth: resetWidth,
+    })
+    const resizer = wrapper.find('.sidebar-resizer')
+    expect(resizer.exists()).toBe(true)
+    expect(resizer.attributes('role')).toBe('separator')
+    await resizer.trigger('keydown', { key: 'ArrowRight' })
+    expect(updateWidth).toHaveBeenCalledWith(316)
+    await resizer.trigger('dblclick')
+    expect(resetWidth).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+
+    const collapsed = mountSidebar({ collapsed: true })
+    expect(collapsed.find('.sidebar-resizer').exists()).toBe(false)
+    collapsed.unmount()
+  })
+})
+
+
+describe('BaseSidebar drag cleanup', () => {
+  it('removes every pointer listener and restores body styles on unmount', async () => {
+    const add = vi.spyOn(window, 'addEventListener')
+    const remove = vi.spyOn(window, 'removeEventListener')
+    document.body.style.userSelect = 'text'
+    document.body.style.cursor = 'auto'
+    const wrapper = mountSidebar({ width: 300 })
+    await wrapper.find('.sidebar-resizer').trigger('pointerdown', { button: 0, clientX: 300 })
+    expect(add.mock.calls.some(([type]) => type === 'pointermove')).toBe(true)
+    expect(add.mock.calls.some(([type]) => type === 'pointercancel')).toBe(true)
+    expect(add.mock.calls.some(([type]) => type === 'blur')).toBe(true)
+    wrapper.unmount()
+    const removed = remove.mock.calls.map(([type]) => type)
+    expect(removed).toEqual(expect.arrayContaining(['pointermove', 'pointerup', 'pointercancel', 'blur']))
+    expect(document.body.style.userSelect).toBe('text')
+    expect(document.body.style.cursor).toBe('auto')
+    add.mockRestore()
+    remove.mockRestore()
+  })
+})
+
+
+// AppTitlebar sits above .app-body, so panes inside it must fill that container
+// instead of the full viewport, or their bottom row is clipped away.
+describe('BaseSidebar viewport containment below AppTitlebar', () => {
+  it('sizes the sidebar to its app-body container and keeps the footer visible', () => {
+    const style = scopedStyleOf(baseSidebarSource, 'BaseSidebar.vue')
+    const sidebar = declarationsOf(findRuleBody(style, '.base-sidebar'))
+    expect(sidebar.get('height')).toBe('100%')
+    expect(sidebar.get('min-height')).toBe('0')
+    expect(sidebar.get('overflow')).toBe('hidden')
+    expect(sidebar.get('height')).not.toBe('100vh')
+
+    const tablesSection = declarationsOf(findRuleBody(style, '.tables-section'))
+    expect(tablesSection.get('flex')).toBe('0 1 auto')
+    expect(tablesSection.get('min-height')).toBe('0')
+
+    for (const selector of ['.sidebar-top', '.workspace-section']) {
+      expect(declarationsOf(findRuleBody(style, selector)).get('flex-shrink')).toBe('0')
+    }
+
+    const tableList = declarationsOf(findRuleBody(style, '.table-list'))
+    expect(tableList.get('min-height')).toBe('0')
+    expect(tableList.get('overflow-y')).toBe('auto')
+
+    const footer = declarationsOf(findRuleBody(style, '.sidebar-footer'))
+    expect(footer.get('flex-shrink')).toBe('0')
+    expect(footer.get('margin-top')).toBe('auto')
+  })
+
+  it('sizes the desktop inspector to its app-body container while the overlay keeps the offset', () => {
+    const style = scopedStyleOf(rightInspectorSource, 'RightInspectorPane.vue')
+    const inspector = declarationsOf(findRuleBody(style, '.right-inspector'))
+    expect(inspector.get('height')).toBe('100%')
+    expect(inspector.get('min-height')).toBe('0')
+    expect(inspector.get('height')).not.toBe('100vh')
+    expect(style).not.toMatch(/height:\s*100vh/)
+    expect(style).toContain('top: var(--jt-titlebar-height, 38px)')
+    expect(style).toContain('height: calc(100vh - var(--jt-titlebar-height, 38px))')
+  })
+})

@@ -1,0 +1,250 @@
+import type {
+  NamedView,
+  NamedViewConfig,
+  WorkspaceDensity
+} from '@shared/catalog/catalog-types'
+import { JimoError } from '@shared/errors/jimo-error'
+import { generateEntityId } from '@shared/identifiers/sql-identifier-guard'
+import { QUERY_OPERATORS } from '@shared/query-dsl/query-dsl-types'
+import type { SaveViewInput } from '@shared/rpc/backend-rpc-contract'
+import type { SyncDatabase } from '../sqlite/sync-database'
+import type { CatalogStore } from './catalog-store'
+
+const MAX_VIEW_CONFIG_LENGTH = 200_000
+const MAX_DISPLAY_NAME_LENGTH = 120
+const DENSITIES: ReadonlySet<WorkspaceDensity> = new Set(['compact', 'standard', 'comfortable'])
+
+interface ViewRow {
+  view_id: string
+  base_id: string
+  table_id: string
+  display_name: string
+  display_order: number | bigint
+  is_default: number | bigint
+  config_json: string
+  created_at: string
+  updated_at: string
+}
+
+function nowIso(): string {
+  return new Date().toISOString()
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function assertDisplayName(displayName: unknown): string {
+  if (typeof displayName !== 'string') {
+    throw new JimoError('INVALID_PAYLOAD', 'View display name must be a string')
+  }
+  const trimmed = displayName.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_DISPLAY_NAME_LENGTH) {
+    throw new JimoError(
+      'INVALID_PAYLOAD',
+      `View display name must be between 1 and ${MAX_DISPLAY_NAME_LENGTH} characters`
+    )
+  }
+  return trimmed
+}
+
+function assertSortSpecArray(value: unknown, label: string): unknown[] {
+  if (!Array.isArray(value)) {
+    throw new JimoError('INVALID_PAYLOAD', `${label} must be an array`)
+  }
+  for (const spec of value) {
+    if (!isPlainObject(spec) || typeof spec.fieldId !== 'string') {
+      throw new JimoError('INVALID_PAYLOAD', `${label} entries require a fieldId`)
+    }
+    if (spec.direction !== 'ASC' && spec.direction !== 'DESC') {
+      throw new JimoError('INVALID_PAYLOAD', `${label} entries require ASC or DESC direction`)
+    }
+  }
+  return value
+}
+
+function validateFilterNode(value: unknown, depth: number): void {
+  if (depth > 8) {
+    throw new JimoError('INVALID_PAYLOAD', 'View filter nesting is too deep')
+  }
+  if (!isPlainObject(value)) {
+    throw new JimoError('INVALID_PAYLOAD', 'View filter must be an object')
+  }
+  if (value.kind === 'matchAll') {
+    return
+  }
+  if (value.kind === 'and' || value.kind === 'or') {
+    if (!Array.isArray(value.children)) {
+      throw new JimoError('INVALID_PAYLOAD', 'View filter group requires a children array')
+    }
+    for (const child of value.children) {
+      validateFilterNode(child, depth + 1)
+    }
+    return
+  }
+  if (value.kind === 'predicate') {
+    if (typeof value.fieldId !== 'string') {
+      throw new JimoError('INVALID_PAYLOAD', 'View filter predicate requires a fieldId')
+    }
+    if (
+      typeof value.operator !== 'string' ||
+      !(QUERY_OPERATORS as readonly string[]).includes(value.operator)
+    ) {
+      throw new JimoError('INVALID_PAYLOAD', 'View filter predicate has an invalid operator')
+    }
+    return
+  }
+  throw new JimoError('INVALID_PAYLOAD', `Unknown view filter node kind: ${String(value.kind)}`)
+}
+
+function validateViewConfig(config: unknown): NamedViewConfig {
+  if (!isPlainObject(config)) {
+    throw new JimoError('INVALID_PAYLOAD', 'View config must be an object')
+  }
+  validateFilterNode(config.filter, 1)
+  assertSortSpecArray(config.sorts, 'View sorts')
+  if (config.groups !== undefined) {
+    if (assertSortSpecArray(config.groups, 'View groups').length > 3) {
+      throw new JimoError('INVALID_PAYLOAD', 'A view supports at most 3 group fields')
+    }
+  }
+  if (!Array.isArray(config.hiddenFieldIds) || config.hiddenFieldIds.some((id) => typeof id !== 'string')) {
+    throw new JimoError('INVALID_PAYLOAD', 'View hiddenFieldIds must be an array of field ids')
+  }
+  if (!isPlainObject(config.columnWidths)) {
+    throw new JimoError('INVALID_PAYLOAD', 'View columnWidths must be an object')
+  }
+  for (const width of Object.values(config.columnWidths)) {
+    if (typeof width !== 'number' || !Number.isFinite(width) || width < 0) {
+      throw new JimoError('INVALID_PAYLOAD', 'View column widths must be non-negative numbers')
+    }
+  }
+  if (config.density !== undefined && !DENSITIES.has(config.density as WorkspaceDensity)) {
+    throw new JimoError('INVALID_PAYLOAD', 'View density must be compact, standard, or comfortable')
+  }
+  let serialized: string
+  try {
+    serialized = JSON.stringify(config)
+  } catch {
+    throw new JimoError('INVALID_PAYLOAD', 'View config must be JSON serializable')
+  }
+  if (serialized.length > MAX_VIEW_CONFIG_LENGTH) {
+    throw new JimoError('INVALID_PAYLOAD', 'View config exceeds the maximum size')
+  }
+  return config as unknown as NamedViewConfig
+}
+
+/** Stores per-table named views and keeps a single default view per table. */
+export class NamedViewStore {
+  constructor(
+    private readonly db: SyncDatabase,
+    private readonly catalog: CatalogStore
+  ) {}
+
+  listViews(baseId: string, tableId: string): NamedView[] {
+    this.catalog.getTable(baseId, tableId, { includeDeleted: true })
+    return this.db
+      .all<ViewRow>(
+        'SELECT * FROM jt_views WHERE base_id = ? AND table_id = ? ORDER BY display_order ASC, created_at ASC',
+        baseId,
+        tableId
+      )
+      .map((row) => this.mapView(row))
+  }
+
+  saveView(input: SaveViewInput): NamedView {
+    this.catalog.getTable(input.baseId, input.tableId, { includeDeleted: true })
+    const displayName = assertDisplayName(input.displayName)
+    const config = validateViewConfig(input.config)
+    let viewId = input.viewId
+    this.db.transaction(() => {
+      const existing =
+        viewId !== undefined ? this.getView(input.baseId, input.tableId, viewId) : null
+      const isDefault =
+        input.isDefault === undefined ? (existing?.isDefault ?? false) : input.isDefault === true
+      if (viewId === undefined) {
+        viewId = generateEntityId('view')
+      }
+      if (isDefault) {
+        this.db.run(
+          `UPDATE jt_views SET is_default = 0, updated_at = ?
+           WHERE table_id = ? AND view_id <> ?`,
+          nowIso(),
+          input.tableId,
+          viewId
+        )
+      }
+      const now = nowIso()
+      if (existing) {
+        this.db.run(
+          `UPDATE jt_views
+           SET display_name = ?, is_default = ?, config_json = ?, updated_at = ?
+           WHERE view_id = ?`,
+          displayName,
+          isDefault ? 1 : 0,
+          JSON.stringify(config),
+          now,
+          viewId
+        )
+      } else {
+        const orderRow = this.db.get<{ next_order: number }>(
+          'SELECT COALESCE(MAX(display_order), -1) + 1 AS next_order FROM jt_views WHERE table_id = ?',
+          input.tableId
+        )
+        this.db.run(
+          `INSERT INTO jt_views
+            (view_id, base_id, table_id, display_name, display_order, is_default, config_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          viewId,
+          input.baseId,
+          input.tableId,
+          displayName,
+          Number(orderRow?.next_order ?? 0),
+          isDefault ? 1 : 0,
+          JSON.stringify(config),
+          now,
+          now
+        )
+      }
+    })
+    return this.getView(input.baseId, input.tableId, viewId as string)
+  }
+
+  deleteView(baseId: string, tableId: string, viewId: string): void {
+    this.getView(baseId, tableId, viewId)
+    this.db.run('DELETE FROM jt_views WHERE view_id = ?', viewId)
+  }
+
+  private getView(baseId: string, tableId: string, viewId: string): NamedView {
+    const row = this.db.get<ViewRow>(
+      'SELECT * FROM jt_views WHERE view_id = ? AND base_id = ? AND table_id = ?',
+      viewId,
+      baseId,
+      tableId
+    )
+    if (!row) {
+      throw new JimoError('NOT_FOUND', `View not found: ${viewId}`)
+    }
+    return this.mapView(row)
+  }
+
+  private mapView(row: ViewRow): NamedView {
+    let parsedConfig: unknown
+    try {
+      parsedConfig = JSON.parse(row.config_json)
+    } catch {
+      throw new JimoError('STORAGE_ERROR', `Stored view config is corrupt: ${row.view_id}`)
+    }
+    return {
+      viewId: row.view_id,
+      baseId: row.base_id,
+      tableId: row.table_id,
+      displayName: row.display_name,
+      displayOrder: Number(row.display_order),
+      isDefault: Number(row.is_default) === 1,
+      config: validateViewConfig(parsedConfig),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    }
+  }
+}

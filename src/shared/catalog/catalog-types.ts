@@ -1,0 +1,195 @@
+import type { QueryFilterNode, QueryGroupSpec, QuerySortSpec } from '../query-dsl/query-dsl-types'
+
+export const FIELD_TYPES = [
+  'short_text',
+  'long_text',
+  'integer',
+  'decimal',
+  'boolean',
+  'date',
+  'datetime',
+  'single_select',
+  'multi_select',
+  'url',
+  'email',
+  'json',
+  'relation',
+  'attachment'
+] as const
+
+export type FieldType = (typeof FIELD_TYPES)[number]
+
+export const SELECT_COLORS = [
+  'gray',
+  'red',
+  'orange',
+  'amber',
+  'yellow',
+  'lime',
+  'green',
+  'teal',
+  'cyan',
+  'blue',
+  'purple',
+  'pink'
+] as const
+
+export type SelectColor = (typeof SELECT_COLORS)[number]
+
+export interface SelectOptionDefinition {
+  key: string
+  label: string
+  color: SelectColor
+}
+
+export interface RelationFieldConfig {
+  cardinality: 'SINGLE' | 'MULTIPLE'
+  targetTableId: string
+  labelFieldId: string
+  onDelete: 'RESTRICT' | 'SET_NULL'
+}
+
+export interface AttachmentItemMetadata {
+  attachmentId: string
+  fileName: string
+  mimeType: string
+  sizeBytes: number
+  sha256: string
+  createdAt: string
+}
+
+export type FieldDefinition =
+  | {
+      type: 'single_select' | 'multi_select'
+      config: { options: SelectOptionDefinition[] }
+      nullable: boolean
+      defaultValue: string | string[] | null
+    }
+  | {
+      type: 'relation'
+      config: RelationFieldConfig
+      nullable: boolean
+      defaultValue: null
+    }
+  | {
+      type: 'attachment'
+      config: { maxFiles?: number }
+      nullable: boolean
+      defaultValue: null
+    }
+  | {
+      type: Exclude<FieldType, 'single_select' | 'multi_select' | 'relation' | 'attachment'>
+      config: Record<string, unknown>
+      nullable: boolean
+      defaultValue: unknown
+    }
+
+export interface CatalogBase {
+  baseId: string
+  displayName: string
+  schemaVersion: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CatalogTable {
+  tableId: string
+  baseId: string
+  displayName: string
+  displayOrder: number
+  schemaVersion: number
+  deletedAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CatalogField {
+  fieldId: string
+  tableId: string
+  baseId: string
+  displayName: string
+  fieldType: FieldType
+  ordinal: number
+  unique: boolean
+  definition: FieldDefinition
+  createdAt: string
+  updatedAt: string
+}
+
+export interface BaseSchemaSnapshot {
+  base: CatalogBase
+  tables: CatalogTable[]
+  fieldsByTableId: Record<string, CatalogField[]>
+}
+
+export type WorkspaceDensity = 'compact' | 'standard' | 'comfortable'
+
+export interface NamedViewConfig {
+  filter: QueryFilterNode
+  sorts: QuerySortSpec[]
+  groups?: QueryGroupSpec[]
+  hiddenFieldIds: string[]
+  columnWidths: Record<string, number>
+  density?: WorkspaceDensity
+}
+
+export interface NamedView {
+  viewId: string
+  baseId: string
+  tableId: string
+  displayName: string
+  displayOrder: number
+  isDefault: boolean
+  config: NamedViewConfig
+  createdAt: string
+  updatedAt: string
+}
+
+export interface TrashRecordItem {
+  recordId: string
+  baseId: string
+  tableId: string
+  tableDisplayName: string
+  version: number
+  fields: Record<string, unknown>
+  deletedAt: string
+}
+
+export interface TrashTableItem {
+  tableId: string
+  baseId: string
+  displayName: string
+  deletedAt: string
+}
+
+export type TabularFormat = 'csv' | 'xlsx'
+
+export interface TabularImportColumnMapping {
+  sourceHeader: string
+  targetFieldId: string | null
+  createField?: {
+    displayName: string
+    fieldType: Exclude<FieldType, 'relation' | 'attachment'>
+  }
+}
+
+export interface TabularImportPreview {
+  headers: string[]
+  sampleRows: Record<string, string>[]
+  totalRowsEstimate: number
+}
+
+export interface TabularImportRequest {
+  baseId: string
+  tableId: string
+  format: TabularFormat
+  fileBytesBase64: string
+  mappings: TabularImportColumnMapping[]
+  upsertUniqueFieldId?: string
+}
+
+export interface TabularImportResult {
+  insertedCount: number
+  updatedCount: number
+  createdFieldIds: string[]
+}

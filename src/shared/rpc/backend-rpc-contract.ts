@@ -1,0 +1,180 @@
+import type {
+  AttachmentItemMetadata,
+  BaseSchemaSnapshot,
+  CatalogBase,
+  CatalogField,
+  CatalogTable,
+  FieldDefinition,
+  FieldType,
+  NamedView,
+  NamedViewConfig,
+  TabularFormat,
+  TabularImportPreview,
+  TabularImportRequest,
+  TabularImportResult,
+  TrashRecordItem,
+  TrashTableItem
+} from '../catalog/catalog-types'
+import type {
+  CommitChangeSetRequest,
+  CommitChangeSetResponse,
+  DataRecord,
+  RecordQueryRequest,
+  RecordQueryResponse
+} from '../query-dsl/query-dsl-types'
+import type { JimoErrorPayload } from '../errors/jimo-error'
+import type {
+  DetectedMcpClientStatus,
+  McpClientAgentId,
+  RuntimeStatusSnapshot,
+  UpdateLocalAccessConfigInput
+} from '../runtime-config/access-config-types'
+
+export interface CreateBaseInput {
+  displayName: string
+}
+
+export interface UpdateBaseInput {
+  baseId: string
+  displayName: string
+}
+
+export interface CreateTableInput {
+  baseId: string
+  displayName: string
+  initialFields?: CreateFieldInputWithoutTable[]
+}
+
+export interface CreateFieldInputWithoutTable {
+  displayName: string
+  fieldType: FieldType
+  unique?: boolean
+  definition?: FieldDefinition
+}
+
+export interface CreateFieldInput extends CreateFieldInputWithoutTable {
+  baseId: string
+  tableId: string
+}
+
+export interface UpdateFieldInput {
+  baseId: string
+  tableId: string
+  fieldId: string
+  displayName?: string
+  ordinal?: number
+  unique?: boolean
+  definition?: FieldDefinition
+}
+
+export interface SaveViewInput {
+  baseId: string
+  tableId: string
+  viewId?: string
+  displayName: string
+  isDefault?: boolean
+  config: NamedViewConfig
+}
+
+export interface UploadAttachmentInput {
+  fileName: string
+  mimeType: string
+  bytesBase64: string
+}
+
+export interface ExportTabularInput {
+  baseId: string
+  tableId: string
+  format: TabularFormat
+  query?: RecordQueryRequest
+  /**
+   * Requested export columns, in order. Omit entirely to export every table
+   * field; an empty array is rejected (IMPORT_INVALID) and entries must be
+   * unique, because an empty selection would produce a headerless file.
+   */
+  fieldIds?: string[]
+}
+
+export interface ExportTabularOutput {
+  fileName: string
+  mimeType: string
+  bytesBase64: string
+  rowCount: number
+}
+
+export interface BackendIpcSuccessEnvelope {
+  ok: true
+  result: unknown
+}
+
+export interface BackendIpcFailureEnvelope {
+  ok: false
+  error: JimoErrorPayload
+}
+
+export type BackendIpcEnvelope = BackendIpcSuccessEnvelope | BackendIpcFailureEnvelope
+
+/**
+ * Unified backend contract shared across Electron IPC (`window.jimoDesktop`),
+ * Fastify HTTP (`/api/v1/...`), and MCP Server tools (`jimo_*`).
+ */
+export interface JimoBackendApi {
+  // Runtime & Access Control
+  getRuntimeStatus(): Promise<RuntimeStatusSnapshot>
+  updateAccessConfig(input: UpdateLocalAccessConfigInput): Promise<RuntimeStatusSnapshot>
+  injectMcpClientConfig(agentId: McpClientAgentId): Promise<DetectedMcpClientStatus>
+  removeMcpClientConfig(agentId: McpClientAgentId): Promise<DetectedMcpClientStatus>
+  exportWorkspaceBackup(destinationFilePath: string): Promise<{ exportedPath: string }>
+  importWorkspaceBackup(sourceFilePath: string): Promise<{ restoredBasesCount: number }>
+
+  // Catalog & Schema (Synchronous SQLite DDL under the hood)
+  listBases(): Promise<CatalogBase[]>
+  createBase(input: CreateBaseInput): Promise<CatalogBase>
+  updateBase(input: UpdateBaseInput): Promise<CatalogBase>
+  deleteBase(baseId: string): Promise<void>
+  getBaseSchema(baseId: string): Promise<BaseSchemaSnapshot>
+
+  createTable(input: CreateTableInput): Promise<CatalogTable>
+  renameTable(baseId: string, tableId: string, displayName: string): Promise<CatalogTable>
+  softDeleteTable(baseId: string, tableId: string): Promise<void>
+  restoreTable(baseId: string, tableId: string): Promise<CatalogTable>
+  purgeTable(baseId: string, tableId: string): Promise<void>
+
+  createField(input: CreateFieldInput): Promise<CatalogField>
+  updateField(input: UpdateFieldInput): Promise<CatalogField>
+  deleteField(baseId: string, tableId: string, fieldId: string): Promise<void>
+
+  // Named Views
+  listViews(baseId: string, tableId: string): Promise<NamedView[]>
+  saveView(input: SaveViewInput): Promise<NamedView>
+  deleteView(baseId: string, tableId: string, viewId: string): Promise<void>
+
+  // Records & Query DSL
+  queryRecords(
+    baseId: string,
+    tableId: string,
+    query: RecordQueryRequest
+  ): Promise<RecordQueryResponse>
+  getRecord(baseId: string, tableId: string, recordId: string): Promise<DataRecord>
+  commitChangeSet(
+    baseId: string,
+    tableId: string,
+    request: CommitChangeSetRequest
+  ): Promise<CommitChangeSetResponse>
+
+  // Trash & Purge
+  listTrashTables(baseId: string): Promise<TrashTableItem[]>
+  listTrashRecords(baseId: string, tableId?: string): Promise<TrashRecordItem[]>
+  purgeRecord(baseId: string, tableId: string, recordId: string): Promise<void>
+  emptyBaseTrash(baseId: string): Promise<{ purgedTables: number; purgedRecords: number }>
+
+  // Import / Export & Local Attachments (Phase 4)
+  previewTabularImport(format: TabularFormat, fileBytesBase64: string): Promise<TabularImportPreview>
+  executeTabularImport(input: TabularImportRequest): Promise<TabularImportResult>
+  exportTabular(input: ExportTabularInput): Promise<ExportTabularOutput>
+  saveAttachment(input: UploadAttachmentInput): Promise<AttachmentItemMetadata>
+  readAttachmentBytes(attachmentId: string): Promise<{
+    metadata: AttachmentItemMetadata
+    bytesBase64: string
+  }>
+}

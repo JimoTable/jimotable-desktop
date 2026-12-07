@@ -1,0 +1,88 @@
+{
+  "name": "jimotable-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.22.0",
+  "description": "JimoTable — local-first high-density data table desktop client with built-in MCP Server and LAN API",
+  "license": "GPL-3.0-only",
+  "homepage": "https://jimotable.jimo.studio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JimoTable/jimotable-desktop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/JimoTable/jimotable-desktop/issues"
+  },
+  "author": "xiaohuodui",
+  "keywords": [
+    "jimotable",
+    "local-first",
+    "sqlite",
+    "spreadsheet",
+    "database",
+    "mcp",
+    "model-context-protocol",
+    "electron",
+    "vue"
+  ],
+  "type": "module",
+  "main": "./out/main/index.cjs",
+  "bin": {
+    "jimotable": "./out/cli/index.cjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "dev": "node scripts/run-electron-dev.mjs dev",
+    "dev:web": "vite --config vite.web.config.ts --host 127.0.0.1",
+    "build:renderer-And-main": "electron-vite build",
+    "build:backend": "node scripts/build-backend-entry.mjs",
+    "build:web": "vite build --config vite.web.config.ts",
+    "build:cli": "node scripts/build-cli.mjs",
+    "build": "pnpm run typecheck && pnpm run build:renderer-And-main && pnpm run build:backend && pnpm run build:web && pnpm run build:cli",
+    "build:unpack": "pnpm run build && electron-builder --dir",
+    "build:linux": "pnpm run build && electron-builder --linux AppImage --publish never",
+    "build:mac": "pnpm run build && electron-builder --mac dmg zip --arm64 --x64 --publish never",
+    "build:win": "pnpm run build && electron-builder --win nsis --publish never",
+    "generate:mac-icon": "node scripts/build-macos-icns.mjs",
+    "preview": "node scripts/run-electron-dev.mjs preview",
+    "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
+    "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json",
+    "typecheck": "pnpm run typecheck:node && pnpm run typecheck:web",
+    "lint": "oxlint src --deny-warnings",
+    "format": "oxfmt --write src",
+    "test": "vitest run",
+    "check": "pnpm run lint && pnpm run typecheck && pnpm run test"
+  },
+  "dependencies": {
+    "@arco-design/web-vue": "^2.57.0",
+    "@fastify/cors": "^11.0.0",
+    "@fastify/multipart": "^9.0.3",
+    "@fastify/static": "^10.1.12",
+    "@modelcontextprotocol/sdk": "^1.27.0",
+    "decimal.js": "^10.6.0",
+    "fastify": "^5.3.3",
+    "fflate": "^0.8.3",
+    "pinia": "^2.3.1",
+    "vue": "^3.5.13",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electron-toolkit/tsconfig": "^1.0.1",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-vue": "^5.2.4",
+    "@vue/test-utils": "^2.4.6",
+    "electron": "^36.3.2",
+    "electron-builder": "^26.0.12",
+    "electron-vite": "^3.1.0",
+    "esbuild": "^0.25.4",
+    "jsdom": "^26.1.0",
+    "oxfmt": "^0.79.0",
+    "oxlint": "^1.94.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.2.4",
+    "vue-tsc": "^2.2.10"
+  }
+}

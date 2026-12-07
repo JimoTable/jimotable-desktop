@@ -1,0 +1,408 @@
+import type { FastifyInstance, FastifyRequest } from 'fastify'
+import { JimoError } from '@shared/errors/jimo-error'
+import { MCP_CLIENT_AGENTS, type McpClientAgentId } from '@shared/runtime-config/access-config-types'
+import type { LocalAccessConfig, RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
+import type {
+  CommitChangeSetRequest,
+  RecordQueryRequest
+} from '@shared/query-dsl/query-dsl-types'
+import type {
+  CreateFieldInput,
+  JimoBackendApi,
+  SaveViewInput,
+  UpdateFieldInput
+} from '@shared/rpc/backend-rpc-contract'
+import type { UpdateLocalAccessConfigInput } from '@shared/runtime-config/access-config-types'
+import type { ExportTabularInput } from '@shared/rpc/backend-rpc-contract'
+import type { TabularFormat, TabularImportRequest } from '@shared/catalog/catalog-types'
+import { buildDynamicOpenApiDocument } from './dynamic-openapi-document'
+import { isLoopbackAddress, resolveRemoteAddress } from './lan-auth-guard'
+
+export interface V1ApiRouteContext {
+  version: string
+  getAccessConfig: () => LocalAccessConfig
+  resolveRemoteAddress?: (request: FastifyRequest) => string | undefined
+  prepareAccessConfigForHttp: (
+    input: UpdateLocalAccessConfigInput
+  ) => Promise<RuntimeStatusSnapshot>
+  rebindHttpServer: () => Promise<void>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function bodyObject(request: FastifyRequest): Record<string, unknown> {
+  if (!isRecord(request.body)) {
+    throw new JimoError('INVALID_PAYLOAD', 'Request body must be a JSON object')
+  }
+  return request.body
+}
+
+function requiredString(
+  body: Record<string, unknown>,
+  key: string,
+  label = key
+): string {
+  const value = body[key]
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new JimoError('INVALID_PAYLOAD', `${label} is required`)
+  }
+  return value
+}
+
+function pathParam(request: FastifyRequest, key: string): string {
+  const params = request.params as Record<string, string | undefined>
+  const value = params[key]
+  if (!value) {
+    throw new JimoError('INVALID_PAYLOAD', `Missing path parameter: ${key}`)
+  }
+  return value
+}
+
+function loopbackFor(request: FastifyRequest, context: V1ApiRouteContext): boolean {
+  return isLoopbackAddress(resolveRemoteAddress(request, context.resolveRemoteAddress))
+}
+
+function assertLoopback(request: FastifyRequest, context: V1ApiRouteContext): void {
+  if (loopbackFor(request, context)) {
+    return
+  }
+  throw new JimoError(
+    'UNAUTHORIZED_LAN',
+    'This operation is only available from the loopback interface',
+    { reason: 'loopback_required' }
+  )
+}
+
+function redactRuntimeStatus(status: RuntimeStatusSnapshot): RuntimeStatusSnapshot {
+  return {
+    ...status,
+    userDataDir: '',
+    sqlitePath: '',
+    attachmentsDir: '',
+    mcpClients: [],
+    mcpStdioCommand: { command: '', args: [] },
+    accessConfig: {
+      ...status.accessConfig,
+      userDataDir: '',
+      lanAccessKey: ''
+    }
+  }
+}
+
+function parseTabularFormat(value: unknown): TabularFormat {
+  if (value === 'csv' || value === 'xlsx') {
+    return value
+  }
+  throw new JimoError('INVALID_PAYLOAD', 'format must be csv or xlsx')
+}
+
+function optionalStringArray(body: Record<string, unknown>, key: string): string[] | undefined {
+  const value = body[key]
+  if (value === undefined) {
+    return undefined
+  }
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || entry.length === 0)) {
+    throw new JimoError('INVALID_PAYLOAD', `${key} must be an array of non-empty strings`)
+  }
+  return value as string[]
+}
+
+function requiredBase64(body: Record<string, unknown>, key: string): string {
+  const value = body[key]
+  if (typeof value !== 'string') {
+    throw new JimoError('INVALID_PAYLOAD', `${key} must be a base64 string`)
+  }
+  return value
+}
+
+function safeHeaderFileName(fileName: string): string {
+  return fileName.replace(/["\r\n]/g, '_').slice(0, 200)
+}
+
+function parseAgentId(value: string): McpClientAgentId {
+  if (!(MCP_CLIENT_AGENTS as readonly string[]).includes(value)) {
+    throw new JimoError('INVALID_PAYLOAD', `Unknown MCP client agent: ${value}`)
+  }
+  return value as McpClientAgentId
+}
+
+export function registerV1ApiRoutes(
+  app: FastifyInstance,
+  api: JimoBackendApi,
+  context: V1ApiRouteContext
+): void {
+  const ok = { ok: true }
+
+  app.get('/api/v1/runtime/status', async (request) => {
+    const status = await api.getRuntimeStatus()
+    return loopbackFor(request, context) ? status : redactRuntimeStatus(status)
+  })
+
+  app.patch('/api/v1/runtime/access-config', async (request, reply) => {
+    assertLoopback(request, context)
+    const input = bodyObject(request) as UpdateLocalAccessConfigInput
+    const status = await context.prepareAccessConfigForHttp(input)
+    // Rebind after the response flushes so closing this server cannot await its own request.
+    let rebindScheduled = false
+    const scheduleRebind = (): void => {
+      if (rebindScheduled) {
+        return
+      }
+      rebindScheduled = true
+      void context.rebindHttpServer().catch((error: unknown) => {
+        process.stderr.write(
+          `jimotable: access-config rebind failed: ${
+            error instanceof Error ? error.message : String(error)
+          }\n`
+        )
+      })
+    }
+    reply.raw.once('finish', scheduleRebind)
+    reply.raw.once('close', scheduleRebind)
+    return status
+  })
+
+  app.post('/api/v1/runtime/mcp-clients/:agentId/inject', async (request) => {
+    assertLoopback(request, context)
+    return api.injectMcpClientConfig(parseAgentId(pathParam(request, 'agentId')))
+  })
+
+  app.delete('/api/v1/runtime/mcp-clients/:agentId', async (request) => {
+    assertLoopback(request, context)
+    return api.removeMcpClientConfig(parseAgentId(pathParam(request, 'agentId')))
+  })
+
+  const exportBackup = async (request: FastifyRequest) => {
+    assertLoopback(request, context)
+    const destinationFilePath = requiredString(
+      bodyObject(request),
+      'destinationFilePath',
+      'destinationFilePath'
+    )
+    return api.exportWorkspaceBackup(destinationFilePath)
+  }
+  const importBackup = async (request: FastifyRequest) => {
+    assertLoopback(request, context)
+    const sourceFilePath = requiredString(bodyObject(request), 'sourceFilePath', 'sourceFilePath')
+    return api.importWorkspaceBackup(sourceFilePath)
+  }
+  for (const prefix of ['/api/v1/runtime/backup', '/api/v1/runtime/workspace']) {
+    app.post(`${prefix}/export`, exportBackup)
+    app.post(`${prefix}/import`, importBackup)
+  }
+
+  app.post('/api/v1/tabular/preview', async (request) => {
+    const body = bodyObject(request)
+    return api.previewTabularImport(
+      parseTabularFormat(body.format),
+      requiredBase64(body, 'fileBytesBase64')
+    )
+  })
+
+  app.post('/api/v1/bases/:baseId/tables/:tableId/tabular/import', async (request) => {
+    const body = bodyObject(request)
+    return api.executeTabularImport({
+      ...body,
+      baseId: pathParam(request, 'baseId'),
+      tableId: pathParam(request, 'tableId'),
+      format: parseTabularFormat(body.format),
+      fileBytesBase64: requiredBase64(body, 'fileBytesBase64')
+    } as unknown as TabularImportRequest)
+  })
+
+  app.post('/api/v1/bases/:baseId/tables/:tableId/tabular/export', async (request) => {
+    const body = bodyObject(request)
+    const fieldIds = optionalStringArray(body, 'fieldIds')
+    return api.exportTabular({
+      ...body,
+      baseId: pathParam(request, 'baseId'),
+      tableId: pathParam(request, 'tableId'),
+      format: parseTabularFormat(body.format),
+      ...(fieldIds === undefined ? {} : { fieldIds })
+    } as unknown as ExportTabularInput)
+  })
+
+  app.post('/api/v1/attachments', async (request) =>
+    api.saveAttachment({
+      fileName: requiredString(bodyObject(request), 'fileName', 'Attachment fileName'),
+      mimeType: requiredString(bodyObject(request), 'mimeType', 'Attachment MIME type'),
+      bytesBase64: requiredBase64(bodyObject(request), 'bytesBase64')
+    })
+  )
+
+  app.get('/api/v1/attachments/:attachmentId/metadata', async (request) => {
+    const attachment = await api.readAttachmentBytes(pathParam(request, 'attachmentId'))
+    return attachment.metadata
+  })
+
+  app.get('/api/v1/attachments/:attachmentId', async (request, reply) => {
+    const attachment = await api.readAttachmentBytes(pathParam(request, 'attachmentId'))
+    const bytes = Buffer.from(attachment.bytesBase64, 'base64')
+    const safeName = safeHeaderFileName(attachment.metadata.fileName)
+    const asciiName = safeName.replace(/[^\x20-\x7e]/g, '_')
+    reply.header('Content-Type', attachment.metadata.mimeType)
+    reply.header(
+      'Content-Disposition',
+      `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(attachment.metadata.fileName)}`
+    )
+    reply.header('X-Content-Type-Options', 'nosniff')
+    reply.header('Content-Length', String(bytes.length))
+    reply.header('X-Jimo-Attachment-Id', attachment.metadata.attachmentId)
+    reply.header('X-Jimo-Attachment-Sha256', attachment.metadata.sha256)
+    return reply.send(bytes)
+  })
+
+  app.get('/api/v1/openapi.json', async () => buildDynamicOpenApiDocument(api, context.version))
+
+  app.get('/api/v1/bases', async () => api.listBases())
+  app.post('/api/v1/bases', async (request) => {
+    const displayName = requiredString(bodyObject(request), 'displayName', 'Base display name')
+    return api.createBase({ displayName })
+  })
+  app.patch('/api/v1/bases/:baseId', async (request) => {
+    const baseId = pathParam(request, 'baseId')
+    const displayName = requiredString(bodyObject(request), 'displayName', 'Base display name')
+    return api.updateBase({ baseId, displayName })
+  })
+  app.delete('/api/v1/bases/:baseId', async (request) => {
+    await api.deleteBase(pathParam(request, 'baseId'))
+    return ok
+  })
+  app.get('/api/v1/bases/:baseId/schema', async (request) =>
+    api.getBaseSchema(pathParam(request, 'baseId'))
+  )
+
+  app.post('/api/v1/bases/:baseId/tables', async (request) => {
+    const baseId = pathParam(request, 'baseId')
+    const body = bodyObject(request)
+    const displayName = requiredString(body, 'displayName', 'Table display name')
+    const initialFields = Array.isArray(body.initialFields)
+      ? (body.initialFields as never[])
+      : undefined
+    return api.createTable({ baseId, displayName, initialFields })
+  })
+  app.patch('/api/v1/bases/:baseId/tables/:tableId', async (request) => {
+    const baseId = pathParam(request, 'baseId')
+    const tableId = pathParam(request, 'tableId')
+    const displayName = requiredString(bodyObject(request), 'displayName', 'Table display name')
+    return api.renameTable(baseId, tableId, displayName)
+  })
+  app.delete('/api/v1/bases/:baseId/tables/:tableId', async (request) => {
+    await api.softDeleteTable(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
+    return ok
+  })
+  app.post('/api/v1/bases/:baseId/tables/:tableId/restore', async (request) =>
+    api.restoreTable(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
+  )
+  app.delete('/api/v1/bases/:baseId/tables/:tableId/purge', async (request) => {
+    await api.purgeTable(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
+    return ok
+  })
+
+  app.post('/api/v1/bases/:baseId/tables/:tableId/fields', async (request) => {
+    const baseId = pathParam(request, 'baseId')
+    const tableId = pathParam(request, 'tableId')
+    return api.createField({
+      ...bodyObject(request),
+      baseId,
+      tableId
+    } as unknown as CreateFieldInput)
+  })
+  app.patch('/api/v1/bases/:baseId/tables/:tableId/fields/:fieldId', async (request) => {
+    const baseId = pathParam(request, 'baseId')
+    const tableId = pathParam(request, 'tableId')
+    return api.updateField({
+      ...bodyObject(request),
+      baseId,
+      tableId,
+      fieldId: pathParam(request, 'fieldId')
+    } as unknown as UpdateFieldInput)
+  })
+  app.delete('/api/v1/bases/:baseId/tables/:tableId/fields/:fieldId', async (request) => {
+    await api.deleteField(
+      pathParam(request, 'baseId'),
+      pathParam(request, 'tableId'),
+      pathParam(request, 'fieldId')
+    )
+    return ok
+  })
+
+  app.get('/api/v1/bases/:baseId/tables/:tableId/views', async (request) =>
+    api.listViews(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
+  )
+  app.post('/api/v1/bases/:baseId/tables/:tableId/views', async (request) => {
+    const baseId = pathParam(request, 'baseId')
+    const tableId = pathParam(request, 'tableId')
+    return api.saveView({
+      ...bodyObject(request),
+      baseId,
+      tableId
+    } as unknown as SaveViewInput)
+  })
+  app.delete(
+    '/api/v1/bases/:baseId/tables/:tableId/views/:viewId',
+    async (request) => {
+      await api.deleteView(
+        pathParam(request, 'baseId'),
+        pathParam(request, 'tableId'),
+        pathParam(request, 'viewId')
+      )
+      return ok
+    }
+  )
+
+  app.post(
+    '/api/v1/bases/:baseId/tables/:tableId/records/query',
+    async (request) => {
+      const body = bodyObject(request)
+      return api.queryRecords(
+        pathParam(request, 'baseId'),
+        pathParam(request, 'tableId'),
+        body as unknown as RecordQueryRequest
+      )
+    }
+  )
+  app.get(
+    '/api/v1/bases/:baseId/tables/:tableId/records/:recordId',
+    async (request) =>
+      api.getRecord(
+        pathParam(request, 'baseId'),
+        pathParam(request, 'tableId'),
+        pathParam(request, 'recordId')
+      )
+  )
+  app.post(
+    '/api/v1/bases/:baseId/tables/:tableId/records/change-sets:commit',
+    async (request) =>
+      api.commitChangeSet(
+        pathParam(request, 'baseId'),
+        pathParam(request, 'tableId'),
+        bodyObject(request) as unknown as CommitChangeSetRequest
+      )
+  )
+
+  app.get('/api/v1/bases/:baseId/trash/tables', async (request) =>
+    api.listTrashTables(pathParam(request, 'baseId'))
+  )
+  app.get('/api/v1/bases/:baseId/trash/records', async (request) => {
+    const query = isRecord(request.query) ? request.query : {}
+    const tableId = typeof query.tableId === 'string' ? query.tableId : undefined
+    return api.listTrashRecords(pathParam(request, 'baseId'), tableId)
+  })
+  app.delete(
+    '/api/v1/bases/:baseId/tables/:tableId/trash/:recordId',
+    async (request) => {
+      await api.purgeRecord(
+        pathParam(request, 'baseId'),
+        pathParam(request, 'tableId'),
+        pathParam(request, 'recordId')
+      )
+      return ok
+    }
+  )
+  app.delete('/api/v1/bases/:baseId/trash', async (request) =>
+    api.emptyBaseTrash(pathParam(request, 'baseId'))
+  )
+}

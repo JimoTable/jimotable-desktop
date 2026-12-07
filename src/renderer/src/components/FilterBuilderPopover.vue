@@ -1,0 +1,419 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import type { CatalogField } from '@shared/catalog/catalog-types'
+import type {
+  QueryFilterNode,
+  QueryOperator
+} from '@shared/query-dsl/query-dsl-types'
+import {
+  buildTypedQueryValue,
+  operatorNeedsValue,
+  operatorsForField
+} from '../query/field-query-value'
+
+interface DraftCondition {
+  id: number
+  fieldId: string
+  operator: QueryOperator
+  value: string
+}
+
+let conditionSeed = 0
+
+const props = defineProps<{
+  fields: CatalogField[]
+  filter: QueryFilterNode
+}>()
+
+const emit = defineEmits<{ update: [filter: QueryFilterNode] }>()
+
+const visible = ref(false)
+const logic = ref<'AND' | 'OR'>('AND')
+const conditions = ref<DraftCondition[]>([])
+const error = ref<string | null>(null)
+
+const logicOptions = [
+  { label: '且 (AND)', value: 'AND' as const },
+  { label: '或 (OR)', value: 'OR' as const }
+]
+
+const fieldById = computed(
+  () => new Map(props.fields.map((field) => [field.fieldId, field]))
+)
+
+function newCondition(fieldId = props.fields[0]?.fieldId ?? ''): DraftCondition {
+  conditionSeed += 1
+  const field = fieldById.value.get(fieldId)
+  const operator = field ? operatorsForField(field)[0] : 'EQ'
+  return {
+    id: conditionSeed,
+    fieldId,
+    operator: operator ?? 'EQ',
+    value: field?.fieldType === 'boolean' ? 'true' : ''
+  }
+}
+
+function parseFilter(filter: QueryFilterNode): void {
+  if (filter.kind === 'matchAll') {
+    conditions.value = []
+    logic.value = 'AND'
+    return
+  }
+  if (filter.kind === 'predicate') {
+    constraintsFromPredicates([filter])
+    return
+  }
+  logic.value = filter.kind === 'or' ? 'OR' : 'AND'
+  conditions.value = filter.children
+    .filter(
+      (child): child is Extract<QueryFilterNode, { kind: 'predicate' }> =>
+        child.kind === 'predicate'
+    )
+    .map((child) => {
+      conditionSeed += 1
+      const raw = child.value?.value
+      return {
+        id: conditionSeed,
+        fieldId: child.fieldId,
+        operator: child.operator,
+        value:
+          raw === undefined || raw === null
+            ? ''
+            : Array.isArray(raw)
+              ? raw.join(', ')
+              : typeof raw === 'object'
+                ? JSON.stringify(raw)
+                : String(raw)
+      }
+    })
+}
+
+function constraintsFromPredicates(
+  predicates: Array<Extract<QueryFilterNode, { kind: 'predicate' }>>
+): void {
+  conditions.value = predicates.map((child) => {
+    conditionSeed += 1
+    const raw = child.value?.value
+    return {
+      id: conditionSeed,
+      fieldId: child.fieldId,
+      operator: child.operator,
+      value:
+        raw === undefined || raw === null
+          ? ''
+          : Array.isArray(raw)
+            ? raw.join(', ')
+            : typeof raw === 'object'
+              ? JSON.stringify(raw)
+              : String(raw)
+    }
+  })
+}
+
+watch(
+  () => props.filter,
+  (filter) => parseFilter(filter),
+  { immediate: true, deep: true }
+)
+
+watch(visible, (open) => {
+  if (open) {
+    error.value = null
+    parseFilter(props.filter)
+  }
+})
+
+const activeCount = computed(() => {
+  const countNodes = (node: QueryFilterNode): number => {
+    if (node.kind === 'predicate') {
+      return 1
+    }
+    if (node.kind === 'matchAll') {
+      return 0
+    }
+    return node.children.reduce((total, child) => total + countNodes(child), 0)
+  }
+  return countNodes(props.filter)
+})
+
+function addCondition(): void {
+  conditions.value = [...conditions.value, newCondition()]
+}
+
+function removeCondition(id: number): void {
+  conditions.value = conditions.value.filter((condition) => condition.id !== id)
+}
+
+function fieldOptions() {
+  return props.fields.map((field) => ({ label: field.displayName, value: field.fieldId }))
+}
+
+function operatorOptions(condition: DraftCondition) {
+  const field = fieldById.value.get(condition.fieldId)
+  if (!field) {
+    return []
+  }
+  return operatorsForField(field).map((operator) => ({
+    label: operatorLabel(operator),
+    value: operator
+  }))
+}
+
+function operatorLabel(operator: QueryOperator): string {
+  const labels: Record<QueryOperator, string> = {
+    EQ: '等于',
+    NE: '不等于',
+    LT: '小于',
+    LTE: '小于等于',
+    GT: '大于',
+    GTE: '大于等于',
+    IS_NULL: '为空',
+    IS_NOT_NULL: '不为空',
+    CONTAINS: '包含',
+    STARTS_WITH: '开头是',
+    ENDS_WITH: '结尾是'
+  }
+  return labels[operator]
+}
+
+function conditionField(condition: DraftCondition): CatalogField | undefined {
+  return fieldById.value.get(condition.fieldId)
+}
+
+function isNumericField(condition: DraftCondition): boolean {
+  const field = conditionField(condition)
+  return field?.fieldType === 'integer' || field?.fieldType === 'decimal'
+}
+
+function isDateField(condition: DraftCondition): boolean {
+  return conditionField(condition)?.fieldType === 'date'
+}
+
+function fieldChanged(condition: DraftCondition): void {
+  const field = fieldById.value.get(condition.fieldId)
+  if (!field) {
+    return
+  }
+  const operators = operatorsForField(field)
+  if (!operators.includes(condition.operator)) {
+    condition.operator = operators[0] ?? 'EQ'
+  }
+  condition.value = field.fieldType === 'boolean' ? 'true' : ''
+}
+
+function selectOptions(condition: DraftCondition) {
+  const field = fieldById.value.get(condition.fieldId)
+  if (!field) {
+    return []
+  }
+  if (field.fieldType === 'boolean') {
+    return [
+      { label: '是', value: 'true' },
+      { label: '否', value: 'false' }
+    ]
+  }
+  if (
+    field.definition.type === 'single_select' ||
+    field.definition.type === 'multi_select'
+  ) {
+    return field.definition.config.options.map((option) => ({
+      label: option.label,
+      value: option.key
+    }))
+  }
+  return []
+}
+
+function apply(): void {
+  try {
+    error.value = null
+    if (conditions.value.length === 0) {
+      emit('update', { kind: 'matchAll' })
+      visible.value = false
+      return
+    }
+    const predicates = conditions.value.map((condition) => {
+      const field = fieldById.value.get(condition.fieldId)
+      if (!field) {
+        throw new Error('请选择筛选字段')
+      }
+      const typed = operatorNeedsValue(condition.operator)
+        ? buildTypedQueryValue(field, condition.operator, condition.value)
+        : undefined
+      return {
+        kind: 'predicate' as const,
+        fieldId: condition.fieldId,
+        operator: condition.operator,
+        ...(typed ? { value: typed } : {})
+      }
+    })
+    const combined: QueryFilterNode =
+      predicates.length === 1
+        ? (predicates[0] as QueryFilterNode)
+        : {
+            kind: logic.value === 'AND' ? 'and' : 'or',
+            children: predicates
+          }
+    emit('update', combined)
+    visible.value = false
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause)
+  }
+}
+
+function clearAll(): void {
+  conditions.value = []
+  emit('update', { kind: 'matchAll' })
+  visible.value = false
+}
+</script>
+
+<template>
+  <a-popover
+    v-model:popup-visible="visible"
+    trigger="click"
+    position="bl"
+    :content-style="{ padding: '0' }"
+  >
+    <button
+      type="button"
+      class="ghost-tool"
+      :class="{ active: activeCount > 0 }"
+      aria-label="筛选记录"
+    >
+      筛选
+      <span v-if="activeCount > 0" class="ghost-count">{{ activeCount }}</span>
+    </button>
+    <template #content>
+      <div class="jt-popover-panel filter-panel">
+        <header class="jt-popover-header">
+          <strong class="jt-popover-title">筛选条件</strong>
+          <div class="jt-segment" role="group" aria-label="筛选逻辑">
+            <button
+              v-for="option in logicOptions"
+              :key="option.value"
+              type="button"
+              class="jt-segment-button"
+              :class="{ active: logic === option.value }"
+              @click="logic = option.value"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+        </header>
+
+        <p v-if="conditions.length === 0" class="jt-popover-empty">
+          还没有筛选条件。匹配全部记录。
+        </p>
+        <div v-else class="condition-list">
+          <div v-for="condition in conditions" :key="condition.id" class="condition-row">
+            <a-select
+              v-model="condition.fieldId"
+              size="mini"
+              :options="fieldOptions()"
+              aria-label="筛选字段"
+              @change="fieldChanged(condition)"
+            />
+            <a-select
+              v-model="condition.operator"
+              size="mini"
+              :options="operatorOptions(condition)"
+              aria-label="筛选算子"
+            />
+            <span
+              v-if="!operatorNeedsValue(condition.operator)"
+              class="filter-value-empty"
+              aria-hidden="true"
+            />
+            <a-select
+              v-else-if="selectOptions(condition).length > 0"
+              v-model="condition.value"
+              size="mini"
+              class="filter-value-select"
+              :options="selectOptions(condition)"
+              aria-label="筛选值"
+              allow-clear
+            />
+            <input
+              v-else-if="isDateField(condition)"
+              v-model="condition.value"
+              type="date"
+              class="filter-native-input"
+              aria-label="筛选值"
+              @keydown.enter.prevent="apply"
+            />
+            <input
+              v-else-if="isNumericField(condition)"
+              v-model="condition.value"
+              type="number"
+              :step="conditionField(condition)?.fieldType === 'integer' ? '1' : 'any'"
+              class="filter-native-input tabular-nums"
+              aria-label="筛选值"
+              @keydown.enter.prevent="apply"
+            />
+            <a-input
+              v-else
+              v-model="condition.value"
+              size="mini"
+              class="filter-text-input"
+              placeholder="值"
+              aria-label="筛选值"
+              @press-enter="apply"
+            />
+            <button
+              type="button"
+              class="jt-icon-button"
+              aria-label="移除筛选条件"
+              @click="removeCondition(condition.id)"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+
+        <p v-if="error" class="filter-error">{{ error }}</p>
+        <footer class="jt-popover-footer">
+          <button type="button" class="jt-ghost-button" @click="addCondition">
+            + 条件
+          </button>
+          <button type="button" class="jt-ghost-button" @click="clearAll">清空</button>
+          <span class="jt-popover-spacer" />
+          <button type="button" class="jt-ghost-button jt-ghost-primary" @click="apply">
+            应用筛选
+          </button>
+        </footer>
+      </div>
+    </template>
+  </a-popover>
+</template>
+
+<style scoped>
+.filter-panel {
+  width: 600px;
+}
+
+.condition-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.condition-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.9fr) minmax(120px, 1fr) 26px;
+  gap: 6px;
+  align-items: center;
+}
+
+.filter-value-empty {
+  display: block;
+}
+
+.filter-error {
+  margin: 8px 0 0;
+  color: var(--destructive);
+  font-size: 11px;
+}
+</style>

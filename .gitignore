@@ -1,0 +1,16 @@
+node_modules/
+out/
+dist/
+release/
+.cache/
+*.tsbuildinfo
+*.log
+.DS_Store
+*.jimo.sqlite
+*.jimo.sqlite-shm
+*.jimo.sqlite-wal
+.env
+.env.local
+dev/
+# Local editor/agent workspace config (kept on disk, never published)
+orca.yaml

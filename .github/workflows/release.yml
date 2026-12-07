@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# Only the final draft-release job may write to the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tagged commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint, typecheck and unit tests
+        run: pnpm check
+
+      - name: Build bundles
+        run: pnpm run build
+
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org
+
+  build:
+    name: Package ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux
+            script: build:linux
+            artifacts: |
+              release/*.AppImage
+          - os: macos-latest
+            target: mac
+            script: build:mac
+            artifacts: |
+              release/*.dmg
+              release/*.zip
+          - os: windows-latest
+            target: win
+            script: build:win
+            artifacts: |
+              release/*.exe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Signing stays optional: without the secrets electron-builder produces unsigned artifacts.
+      # Each platform gets only its own credentials so a macOS identity can never reach Windows.
+      - name: Build Linux installers
+        if: matrix.target == 'linux'
+        shell: bash
+        run: pnpm run ${{ matrix.script }}
+
+      - name: Build macOS installers
+        if: matrix.target == 'mac'
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm run ${{ matrix.script }}
+
+      - name: Build Windows installers
+        if: matrix.target == 'win'
+        shell: bash
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: pnpm run ${{ matrix.script }}
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: node scripts/generate-release-checksums.mjs release release/SHA256SUMS-${{ matrix.target }}.txt ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            ${{ matrix.artifacts }}
+            release/SHA256SUMS-${{ matrix.target }}.txt
+
+  release:
+    name: Draft GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine platform checksums
+        run: cat artifacts/SHA256SUMS-*.txt > artifacts/SHA256SUMS.txt
+
+      - name: Verify checksums and every expected installer type
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum -c SHA256SUMS.txt
+          for pattern in '*.AppImage' '*.dmg' '*.zip' '*.exe'; do
+            compgen -G "$pattern" > /dev/null || { echo "missing expected installer: $pattern" >&2; exit 1; }
+          done
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: artifacts/**
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

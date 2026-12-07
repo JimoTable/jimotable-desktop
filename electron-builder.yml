@@ -1,0 +1,44 @@
+appId: cn.xiaohuodui.jimotable.desktop
+productName: JimoTable
+directories:
+  buildResources: resources
+  output: release
+# No electronDist: the packaged Electron runtime must match the target platform, so let
+# electron-builder resolve/download it. Offline local builds can pass --config.electronDist.
+files:
+  - out/**/*
+  - "!out/web/**/*"
+  - "!out/web/node_modules/**/*"
+  # Runtime code is fully bundled (Renderer, utilityProcess, CLI); nothing loads node_modules
+  # from the archive, so keep the installable small and out of dependency-update churn.
+  - "!node_modules/**/*"
+# Both spawned entry points run outside app.asar (plain Node / utilityProcess cannot resolve
+# requires from it) and are self-contained esbuild bundles, so no node_modules need unpacking.
+# The chunks glob keeps ?asset PNGs readable by nativeImage as real files.
+asarUnpack:
+  - out/backend/backend-entry.cjs
+  - out/cli/index.cjs
+  - out/main/chunks/**/*
+# The LAN web build is served by the utilityProcess from a plain directory: the backend cannot
+# read it from app.asar, and process.cwd() is the launch directory, not the installation.
+extraResources:
+  - from: out/web
+    to: web
+linux:
+  target:
+    - AppImage
+  category: Office
+mac:
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  category: public.app-category.productivity
+win:
+  target:
+    - nsis

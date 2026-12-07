@@ -1,0 +1,441 @@
+import { computed, ref } from 'vue'
+import { defineStore } from 'pinia'
+import type {
+  BaseSchemaSnapshot,
+  CatalogBase,
+  CatalogField,
+  CatalogTable,
+  FieldType
+} from '@shared/catalog/catalog-types'
+import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
+import type {
+  CreateFieldInputWithoutTable,
+  CreateTableInput,
+  UpdateFieldInput
+} from '@shared/rpc/backend-rpc-contract'
+import { readableJimoErrorMessage } from '../api/jimo-error-message'
+import { runtimeApi } from '../api/runtime-transport'
+
+const SIDEBAR_STORAGE_KEY = 'jimo.workspace.sidebarCollapsed'
+
+export type WorkspaceModule = 'records' | 'trash'
+export type SettingsSectionId = 'appearance' | 'general' | 'mcp' | 'network' | 'storage'
+
+// The 52px rail toggle was retired when AppTitlebar took over the titlebar
+// hide/show; clearing the old key keeps upgraded users from booting collapsed.
+function clearLegacySidebarCollapsedPreference(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(SIDEBAR_STORAGE_KEY)
+    }
+  } catch {
+    // Restricted storage (private mode, denied quota) must not block startup.
+  }
+}
+
+function sampleFields(): CreateFieldInputWithoutTable[] {
+  return [
+    {
+      displayName: '标题',
+      fieldType: 'short_text',
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    },
+    {
+      displayName: '状态',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: {
+          options: [
+            { key: 'todo', label: '待处理', color: 'blue' },
+            { key: 'doing', label: '进行中', color: 'amber' },
+            { key: 'done', label: '已完成', color: 'green' }
+          ]
+        },
+        nullable: false,
+        defaultValue: 'todo'
+      }
+    },
+    {
+      displayName: '截止日期',
+      fieldType: 'date',
+      definition: { type: 'date', config: {}, nullable: true, defaultValue: null }
+    },
+    {
+      displayName: '已完成',
+      fieldType: 'boolean',
+      definition: { type: 'boolean', config: {}, nullable: true, defaultValue: false }
+    },
+    {
+      displayName: '备注',
+      fieldType: 'long_text',
+      definition: { type: 'long_text', config: {}, nullable: true, defaultValue: null }
+    }
+  ]
+}
+
+export const useWorkspaceStore = defineStore('workspace', () => {
+  clearLegacySidebarCollapsedPreference()
+  const bases = ref<CatalogBase[]>([])
+  const activeBaseId = ref<string | null>(null)
+  const schema = ref<BaseSchemaSnapshot | null>(null)
+  const activeTableId = ref<string | null>(null)
+  const activeModule = ref<WorkspaceModule>('records')
+  const settingsOpen = ref(false)
+  const activeSettingsSection = ref<SettingsSectionId>('appearance')
+  const runtimeStatus = ref<RuntimeStatusSnapshot | null>(null)
+  const loading = ref(false)
+  const schemaLoading = ref(false)
+  const error = ref<string | null>(null)
+  let baseRequestSeq = 0
+
+  const activeBase = computed(
+    () => bases.value.find((base) => base.baseId === activeBaseId.value) ?? null
+  )
+  const tables = computed(() => schema.value?.tables ?? [])
+  const activeTable = computed(
+    () => tables.value.find((table) => table.tableId === activeTableId.value) ?? null
+  )
+  const fields = computed<CatalogField[]>(() =>
+    activeTableId.value ? (schema.value?.fieldsByTableId[activeTableId.value] ?? []) : []
+  )
+  const fieldsByTableId = computed<Record<string, CatalogField[]>>(
+    () => schema.value?.fieldsByTableId ?? {}
+  )
+
+  function clearSchema(): void {
+    schema.value = null
+    activeTableId.value = null
+  }
+
+  async function refreshRuntimeStatus(): Promise<void> {
+    try {
+      runtimeStatus.value = await runtimeApi.getRuntimeStatus()
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+    }
+  }
+
+  async function loadBases(): Promise<void> {
+    loading.value = true
+    error.value = null
+    try {
+      bases.value = await runtimeApi.listBases()
+      if (bases.value.length === 0) {
+        baseRequestSeq += 1
+        activeBaseId.value = null
+        clearSchema()
+        schemaLoading.value = false
+        return
+      }
+      const stillExists = bases.value.some((base) => base.baseId === activeBaseId.value)
+      if (!stillExists) {
+        await selectBase(bases.value[0]?.baseId ?? null)
+      }
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function initialize(): Promise<void> {
+    await refreshRuntimeStatus()
+    await loadBases()
+  }
+
+  async function selectBase(
+    baseId: string | null,
+    options: { preserveActiveTable?: boolean } = {}
+  ): Promise<void> {
+    const requestId = (baseRequestSeq += 1)
+    const previousTableId = activeTableId.value
+    activeBaseId.value = baseId
+    schema.value = null
+    if (!baseId) {
+      activeTableId.value = null
+      schemaLoading.value = false
+      return
+    }
+    if (!options.preserveActiveTable) {
+      activeTableId.value = null
+    }
+    schemaLoading.value = true
+    error.value = null
+    try {
+      const snapshot = await runtimeApi.getBaseSchema(baseId)
+      if (requestId !== baseRequestSeq || activeBaseId.value !== baseId) {
+        return
+      }
+      schema.value = snapshot
+      const preserved =
+        options.preserveActiveTable === true &&
+        previousTableId !== null &&
+        snapshot.tables.some((table) => table.tableId === previousTableId)
+      activeTableId.value = preserved ? previousTableId : (snapshot.tables[0]?.tableId ?? null)
+    } catch (cause) {
+      if (requestId !== baseRequestSeq || activeBaseId.value !== baseId) {
+        return
+      }
+      error.value = readableJimoErrorMessage(cause)
+    } finally {
+      if (requestId === baseRequestSeq && activeBaseId.value === baseId) {
+        schemaLoading.value = false
+      }
+    }
+  }
+
+  function selectTable(tableId: string | null): void {
+    activeTableId.value = tableId
+    if (tableId) {
+      activeModule.value = 'records'
+    }
+  }
+
+  function setModule(module: WorkspaceModule): void {
+    activeModule.value = module
+  }
+
+  function openSettings(section?: SettingsSectionId): void {
+    if (section) {
+      activeSettingsSection.value = section
+    }
+    settingsOpen.value = true
+  }
+
+  function closeSettings(): void {
+    settingsOpen.value = false
+  }
+
+  async function createBase(displayName: string): Promise<CatalogBase | null> {
+    loading.value = true
+    error.value = null
+    try {
+      const base = await runtimeApi.createBase({ displayName })
+      bases.value = [...bases.value, base]
+      await selectBase(base.baseId)
+      return base
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+      return null
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function renameBase(baseId: string, displayName: string): Promise<void> {
+    try {
+      const updated = await runtimeApi.updateBase({ baseId, displayName })
+      bases.value = bases.value.map((base) => (base.baseId === baseId ? updated : base))
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+    }
+  }
+
+  async function deleteBase(baseId: string): Promise<void> {
+    // A deletion invalidates any in-flight schema load for the removed Base.
+    const invalidationId = (baseRequestSeq += 1)
+    try {
+      await runtimeApi.deleteBase(baseId)
+      bases.value = bases.value.filter((base) => base.baseId !== baseId)
+      if (activeBaseId.value === baseId) {
+        await selectBase(bases.value[0]?.baseId ?? null)
+      } else if (invalidationId === baseRequestSeq) {
+        schemaLoading.value = false
+      }
+    } catch (cause) {
+      if (activeBaseId.value === baseId) {
+        error.value = readableJimoErrorMessage(cause)
+      }
+      if (invalidationId === baseRequestSeq) {
+        schemaLoading.value = false
+      }
+    }
+  }
+
+  async function reloadSchema(): Promise<void> {
+    if (activeBaseId.value) {
+      await selectBase(activeBaseId.value, { preserveActiveTable: true })
+    }
+  }
+
+  async function createTable(
+    input: Omit<CreateTableInput, 'baseId'>
+  ): Promise<CatalogTable | null> {
+    if (!activeBaseId.value) {
+      return null
+    }
+    try {
+      const table = await runtimeApi.createTable({
+        ...input,
+        baseId: activeBaseId.value
+      })
+      await selectBase(activeBaseId.value)
+      activeTableId.value = table.tableId
+      activeModule.value = 'records'
+      return table
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+      return null
+    }
+  }
+
+  async function renameTable(tableId: string, displayName: string): Promise<void> {
+    if (!activeBaseId.value) {
+      return
+    }
+    try {
+      await runtimeApi.renameTable(activeBaseId.value, tableId, displayName)
+      await reloadSchema()
+      activeTableId.value = tableId
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+    }
+  }
+
+  async function softDeleteTable(tableId: string): Promise<void> {
+    if (!activeBaseId.value) {
+      return
+    }
+    try {
+      await runtimeApi.softDeleteTable(activeBaseId.value, tableId)
+      await reloadSchema()
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+    }
+  }
+
+  async function createField(
+    tableId: string,
+    field: CreateFieldInputWithoutTable
+  ): Promise<CatalogField | null> {
+    if (!activeBaseId.value) {
+      return null
+    }
+    try {
+      const created = await runtimeApi.createField({
+        ...field,
+        baseId: activeBaseId.value,
+        tableId
+      })
+      await reloadSchema()
+      activeTableId.value = tableId
+      return created
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+      return null
+    }
+  }
+
+  async function updateField(input: UpdateFieldInput): Promise<CatalogField | null> {
+    try {
+      const updated = await runtimeApi.updateField(input)
+      await reloadSchema()
+      activeTableId.value = input.tableId
+      return updated
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+      return null
+    }
+  }
+
+  async function deleteField(tableId: string, fieldId: string): Promise<void> {
+    if (!activeBaseId.value) {
+      return
+    }
+    try {
+      await runtimeApi.deleteField(activeBaseId.value, tableId, fieldId)
+      await reloadSchema()
+      activeTableId.value = tableId
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+    }
+  }
+
+  async function createSampleWorkspace(): Promise<void> {
+    loading.value = true
+    error.value = null
+    try {
+      const base = await runtimeApi.createBase({ displayName: '示例工作区' })
+      bases.value = [...bases.value, base]
+      const table = await runtimeApi.createTable({
+        baseId: base.baseId,
+        displayName: '任务',
+        initialFields: sampleFields()
+      })
+      await selectBase(base.baseId)
+      activeTableId.value = table.tableId
+      const tableFields = schema.value?.fieldsByTableId[table.tableId] ?? []
+      const fieldByName = new Map(tableFields.map((field) => [field.displayName, field]))
+      const title = fieldByName.get('标题')
+      const status = fieldByName.get('状态')
+      const due = fieldByName.get('截止日期')
+      const done = fieldByName.get('已完成')
+      const note = fieldByName.get('备注')
+      if (title && status) {
+        const samples = [
+          { title: '梳理本地优先的数据模型', status: 'doing', due: '2026-01-10', done: false, note: 'Phase 3 前端工作台联调' },
+          { title: '验证 MCP 一键接入', status: 'todo', due: '2026-01-12', done: false, note: 'Claude Code / Codex / Cursor' },
+          { title: '完成局域网访问口令', status: 'done', due: '2026-01-05', done: true, note: 'Access Key + Web 工作台' }
+        ]
+        await runtimeApi.commitChangeSet(base.baseId, table.tableId, {
+          operations: samples.map((sample) => ({
+            kind: 'CREATE' as const,
+            fields: {
+              [title.fieldId]: sample.title,
+              ...(status ? { [status.fieldId]: sample.status } : {}),
+              ...(due ? { [due.fieldId]: sample.due } : {}),
+              ...(done ? { [done.fieldId]: sample.done } : {}),
+              ...(note ? { [note.fieldId]: sample.note } : {})
+            }
+          }))
+        })
+      }
+      activeModule.value = 'records'
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+    } finally {
+      loading.value = false
+    }
+  }
+
+  return {
+    bases,
+    activeBaseId,
+    schema,
+    activeTableId,
+    activeModule,
+    settingsOpen,
+    activeSettingsSection,
+    runtimeStatus,
+    loading,
+    schemaLoading,
+    error,
+    activeBase,
+    tables,
+    activeTable,
+    fields,
+    fieldsByTableId,
+    initialize,
+    refreshRuntimeStatus,
+    loadBases,
+    selectBase,
+    selectTable,
+    setModule,
+    openSettings,
+    closeSettings,
+    createBase,
+    renameBase,
+    deleteBase,
+    reloadSchema,
+    createTable,
+    renameTable,
+    softDeleteTable,
+    createField,
+    updateField,
+    deleteField,
+    createSampleWorkspace
+  }
+})
+
+export type FieldTypeOption = { value: FieldType; label: string }

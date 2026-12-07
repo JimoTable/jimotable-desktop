@@ -1,0 +1,15 @@
+supportedArchitectures:
+  os:
+    - current
+  cpu:
+    - current
+
+allowBuilds:
+  electron: true
+  esbuild: true
+  vue-demi: true
+  electron-winstaller: false
+
+# app-builder-lib 26.18.0 uses ElectronDownloadCacheMode, restored in @electron/get 3.1.0.
+overrides:
+  app-builder-lib>@electron/get: 3.1.0

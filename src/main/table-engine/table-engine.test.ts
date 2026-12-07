@@ -1,0 +1,2690 @@
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  FIELD_TYPES,
+  type AttachmentItemMetadata,
+  type CatalogField,
+  type FieldDefinition,
+  type FieldType,
+  type SelectOptionDefinition
+} from '@shared/catalog/catalog-types'
+import type { JimoErrorCode } from '@shared/errors/jimo-error'
+import {
+  toPhysicalColumnName,
+  toPhysicalTableName
+} from '@shared/identifiers/sql-identifier-guard'
+import type {
+  DataRecord,
+  QueryFilterNode,
+  QueryOperator,
+  RecordQueryRequest,
+  TypedQueryValue
+} from '@shared/query-dsl/query-dsl-types'
+import { SyncDatabase } from '../sqlite/sync-database'
+import { uniqueFieldIndexName } from './physical-table-ddl'
+import { TableEngine } from './table-engine'
+
+const temporaryDirectories: string[] = []
+const engines: TableEngine[] = []
+
+function createTempDirectory(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'jimo-test-'))
+  temporaryDirectories.push(directory)
+  return directory
+}
+
+function createEngine(databasePath?: string): TableEngine {
+  const path = databasePath ?? join(createTempDirectory(), 'workspace.jimo.sqlite')
+  const engine = new TableEngine({ databasePath: path })
+  engines.push(engine)
+  return engine
+}
+
+afterEach(() => {
+  for (const engine of engines.splice(0)) {
+    try {
+      engine.close()
+    } catch {
+      // A restore test may already have swapped the connection.
+    }
+  }
+  for (const directory of temporaryDirectories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+const SELECT_OPTIONS: SelectOptionDefinition[] = [
+  { key: 'open', label: 'Open', color: 'blue' },
+  { key: 'done', label: 'Done', color: 'green' }
+]
+
+const ATTACHMENT: AttachmentItemMetadata = {
+  attachmentId: 'att_abc123',
+  fileName: 'report.pdf',
+  mimeType: 'application/pdf',
+  sizeBytes: 1024,
+  sha256: 'a'.repeat(64),
+  createdAt: '2026-01-01T00:00:00.000Z'
+}
+
+function stringValue(value: string): TypedQueryValue {
+  return { type: 'STRING', value }
+}
+
+function integerValue(value: number): TypedQueryValue {
+  return { type: 'INTEGER', value }
+}
+
+function booleanValue(value: boolean): TypedQueryValue {
+  return { type: 'BOOLEAN', value }
+}
+
+function filter(
+  fieldId: string,
+  operator: QueryOperator,
+  value?: TypedQueryValue
+): QueryFilterNode {
+  return value === undefined
+    ? { kind: 'predicate', fieldId, operator }
+    : { kind: 'predicate', fieldId, operator, value }
+}
+
+function firstOf<T>(items: T[]): T {
+  const item = items[0]
+  if (item === undefined) {
+    throw new Error('Expected at least one item')
+  }
+  return item
+}
+
+async function expectJimoCode(promise: Promise<unknown>, code: JimoErrorCode): Promise<void> {
+  await expect(promise).rejects.toMatchObject({ code })
+}
+
+async function expectImportInvalid(
+  promise: Promise<unknown>,
+  messagePart: string
+): Promise<void> {
+  const error = await promise.then(
+    () => null,
+    (reason: unknown) => reason
+  )
+  expect(error).toMatchObject({ code: 'IMPORT_INVALID' })
+  expect((error as Error).message).toContain(messagePart)
+}
+
+async function expectInvalidPayload(
+  promise: Promise<unknown>,
+  fieldLabel: string
+): Promise<void> {
+  const error = await promise.then(
+    () => null,
+    (reason: unknown) => reason
+  )
+  expect(error).toMatchObject({ code: 'INVALID_PAYLOAD' })
+  expect((error as Error).message).toContain(fieldLabel)
+}
+
+function relationDefinition(
+  targetTableId: string,
+  labelFieldId: string,
+  onDelete: 'RESTRICT' | 'SET_NULL',
+  cardinality: 'SINGLE' | 'MULTIPLE' = 'SINGLE'
+): FieldDefinition {
+  return {
+    type: 'relation',
+    config: { cardinality, targetTableId, labelFieldId, onDelete },
+    nullable: true,
+    defaultValue: null
+  }
+}
+
+interface BaseTableFixture {
+  baseId: string
+  tableId: string
+}
+
+async function createBaseWithTable(
+  engine: TableEngine,
+  baseName = 'Operations',
+  tableName = 'Tasks'
+): Promise<BaseTableFixture> {
+  const base = await engine.createBase({ displayName: baseName })
+  const table = await engine.createTable({ baseId: base.baseId, displayName: tableName })
+  return { baseId: base.baseId, tableId: table.tableId }
+}
+
+async function addField(
+  engine: TableEngine,
+  fixture: BaseTableFixture,
+  displayName: string,
+  fieldType: FieldType,
+  options: { unique?: boolean; definition?: FieldDefinition } = {}
+): Promise<CatalogField> {
+  return engine.createField({
+    baseId: fixture.baseId,
+    tableId: fixture.tableId,
+    displayName,
+    fieldType,
+    unique: options.unique,
+    definition: options.definition
+  })
+}
+
+async function createRecord(
+  engine: TableEngine,
+  fixture: BaseTableFixture,
+  fields: Record<string, unknown>
+): Promise<DataRecord> {
+  const response = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+    operations: [{ kind: 'CREATE', fields }]
+  })
+  return firstOf(response.records)
+}
+
+interface RelationFixture extends BaseTableFixture {
+  target: BaseTableFixture
+  labelField: CatalogField
+  titleField: CatalogField
+  relationField: CatalogField
+}
+
+async function createRelationFixture(
+  engine: TableEngine,
+  onDelete: 'RESTRICT' | 'SET_NULL',
+  cardinality: 'SINGLE' | 'MULTIPLE' = 'SINGLE',
+  nullable = true
+): Promise<RelationFixture> {
+  const base = await engine.createBase({ displayName: 'Relation test' })
+  const targetTable = await engine.createTable({ baseId: base.baseId, displayName: 'Targets' })
+  const target: BaseTableFixture = { baseId: base.baseId, tableId: targetTable.tableId }
+  const labelField = await addField(engine, target, 'Label', 'short_text', {
+    definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+  })
+  const sourceTable = await engine.createTable({ baseId: base.baseId, displayName: 'Sources' })
+  const source: BaseTableFixture = { baseId: base.baseId, tableId: sourceTable.tableId }
+  const titleField = await addField(engine, source, 'Title', 'short_text')
+  const relationField = await addField(engine, source, 'Target', 'relation', {
+    definition: {
+      type: 'relation',
+      config: {
+        cardinality,
+        targetTableId: targetTable.tableId,
+        labelFieldId: labelField.fieldId,
+        onDelete
+      },
+      nullable,
+      defaultValue: null
+    }
+  })
+  return { ...source, target, labelField, titleField, relationField }
+}
+
+function countOpenFileDescriptors(): number {
+  return process.platform === 'linux' ? readdirSync('/proc/self/fd').length : -1
+}
+
+async function queryNames(
+  engine: TableEngine,
+  fixture: BaseTableFixture,
+  nameFieldId: string,
+  request: RecordQueryRequest
+): Promise<string[]> {
+  const response = await engine.queryRecords(fixture.baseId, fixture.tableId, request)
+  return response.records.map((record) => String(record.fields[nameFieldId]))
+}
+
+describe('TableEngine catalog lifecycle', () => {
+  it('creates, renames, soft deletes, restores and purges bases, tables and fields', async () => {
+    const engine = createEngine()
+    expect(await engine.listBases()).toEqual([])
+
+    const base = await engine.createBase({ displayName: '  Operations  ' })
+    expect(base.displayName).toBe('Operations')
+    const table = await engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Tasks',
+      initialFields: [
+        { displayName: 'Title', fieldType: 'short_text' },
+        { displayName: 'Priority', fieldType: 'integer' }
+      ]
+    })
+
+    let snapshot = await engine.getBaseSchema(base.baseId)
+    expect(snapshot.tables.map((item) => item.tableId)).toEqual([table.tableId])
+    expect(snapshot.fieldsByTableId[table.tableId]).toHaveLength(2)
+    expect(snapshot.base.schemaVersion).toBeGreaterThan(base.schemaVersion)
+
+    const renamed = await engine.renameTable(base.baseId, table.tableId, 'Task board')
+    expect(renamed.displayName).toBe('Task board')
+    expect(renamed.schemaVersion).toBeGreaterThan(table.schemaVersion)
+
+    const field = await addField(engine, { baseId: base.baseId, tableId: table.tableId }, 'Notes', 'long_text')
+    const updatedField = await engine.updateField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      fieldId: field.fieldId,
+      displayName: 'Description',
+      ordinal: 0
+    })
+    expect(updatedField.displayName).toBe('Description')
+    expect(updatedField.ordinal).toBe(0)
+
+    await engine.deleteField(base.baseId, table.tableId, field.fieldId)
+    snapshot = await engine.getBaseSchema(base.baseId)
+    expect(snapshot.fieldsByTableId[table.tableId]).toHaveLength(2)
+
+    await engine.softDeleteTable(base.baseId, table.tableId)
+    const trashTables = await engine.listTrashTables(base.baseId)
+    expect(trashTables.map((item) => item.tableId)).toEqual([table.tableId])
+    expect((await engine.getBaseSchema(base.baseId)).tables).toEqual([])
+
+    const restored = await engine.restoreTable(base.baseId, table.tableId)
+    expect(restored.deletedAt).toBeNull()
+    expect((await engine.getBaseSchema(base.baseId)).tables.map((item) => item.tableId)).toEqual([
+      table.tableId
+    ])
+    expect(await engine.listTrashTables(base.baseId)).toEqual([])
+
+    await engine.purgeTable(base.baseId, table.tableId)
+    expect(await engine.listTrashTables(base.baseId)).toEqual([])
+    expect((await engine.getBaseSchema(base.baseId)).tables).toEqual([])
+    await expectJimoCode(
+      engine.queryRecords(base.baseId, table.tableId, {}),
+      'NOT_FOUND'
+    )
+
+    await engine.deleteBase(base.baseId)
+    expect(await engine.listBases()).toEqual([])
+    await expectJimoCode(engine.getBaseSchema(base.baseId), 'NOT_FOUND')
+  })
+
+  it('tracks schema versions for every table and field mutation', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const createdField = await addField(engine, fixture, 'Title', 'short_text')
+    await engine.updateField({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      fieldId: createdField.fieldId,
+      displayName: 'Title 2'
+    })
+    const snapshot = await engine.getBaseSchema(fixture.baseId)
+    expect(snapshot.tables[0]?.schemaVersion).toBeGreaterThanOrEqual(3)
+    expect(snapshot.base.schemaVersion).toBeGreaterThanOrEqual(4)
+  })
+})
+
+describe('TableEngine field ordering and relation validation', () => {
+  it('keeps field ordinals contiguous when a field is moved', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const first = await addField(engine, fixture, 'First', 'short_text')
+    const second = await addField(engine, fixture, 'Second', 'short_text')
+    const third = await addField(engine, fixture, 'Third', 'short_text')
+
+    await engine.updateField({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      fieldId: third.fieldId,
+      ordinal: 0
+    })
+    let snapshot = await engine.getBaseSchema(fixture.baseId)
+    let fields = snapshot.fieldsByTableId[fixture.tableId] ?? []
+    expect(fields.map((field) => field.fieldId)).toEqual([
+      third.fieldId,
+      first.fieldId,
+      second.fieldId
+    ])
+    expect(fields.map((field) => field.ordinal)).toEqual([0, 1, 2])
+
+    await engine.updateField({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      fieldId: first.fieldId,
+      ordinal: 999
+    })
+    snapshot = await engine.getBaseSchema(fixture.baseId)
+    fields = snapshot.fieldsByTableId[fixture.tableId] ?? []
+    expect(fields.map((field) => field.fieldId)).toEqual([
+      third.fieldId,
+      second.fieldId,
+      first.fieldId
+    ])
+    expect(fields.map((field) => field.ordinal)).toEqual([0, 1, 2])
+  })
+
+  it('validates relation targets and rolls back a failed table creation', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const physicalBefore = engine.database.all(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'jtd_%'"
+    ).length
+
+    await expectJimoCode(
+      engine.createField({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Bad relation',
+        fieldType: 'relation',
+        definition: {
+          type: 'relation',
+          config: {
+            cardinality: 'SINGLE',
+            targetTableId: 'tbl_missing',
+            labelFieldId: 'fld_missing',
+            onDelete: 'RESTRICT'
+          },
+          nullable: true,
+          defaultValue: null
+        }
+      }),
+      'INVALID_SCHEMA'
+    )
+
+    const target = await engine.createTable({
+      baseId: fixture.baseId,
+      displayName: 'Target',
+      initialFields: [{ displayName: 'Label', fieldType: 'short_text' }]
+    })
+    const labelField = firstOf(
+      (await engine.getBaseSchema(fixture.baseId)).fieldsByTableId[target.tableId] ?? []
+    )
+    await expectJimoCode(
+      engine.createField({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Bad label',
+        fieldType: 'relation',
+        definition: {
+          type: 'relation',
+          config: {
+            cardinality: 'SINGLE',
+            targetTableId: target.tableId,
+            labelFieldId: 'fld_missing',
+            onDelete: 'RESTRICT'
+          },
+          nullable: true,
+          defaultValue: null
+        }
+      }),
+      'INVALID_SCHEMA'
+    )
+
+    const tablesBefore = (await engine.getBaseSchema(fixture.baseId)).tables.length
+    await expectJimoCode(
+      engine.createTable({
+        baseId: fixture.baseId,
+        displayName: 'Broken',
+        initialFields: [{ displayName: 'Relation without target', fieldType: 'relation' }]
+      }),
+      'INVALID_SCHEMA'
+    )
+    const afterFailedCreate = await engine.getBaseSchema(fixture.baseId)
+    expect(afterFailedCreate.tables).toHaveLength(tablesBefore)
+    expect(afterFailedCreate.tables.map((table) => table.displayName)).not.toContain('Broken')
+    expect(
+      engine.database.all(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'jtd_%'"
+      ).length
+    ).toBe(physicalBefore + 1)
+
+    const validRelation = await engine.createField({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Good relation',
+      fieldType: 'relation',
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: target.tableId,
+          labelFieldId: labelField.fieldId,
+          onDelete: 'RESTRICT'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    expect(validRelation.fieldType).toBe('relation')
+  })
+
+  it('increments the version even for an empty update body', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const titleField = await addField(engine, fixture, 'Title', 'short_text')
+    const record = await createRecord(engine, fixture, { [titleField.fieldId]: 'one' })
+    const noop = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'UPDATE', recordId: record.id, expectedVersion: 1, fields: {} }]
+    })
+    expect(noop.records[0]?.version).toBe(2)
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [{ kind: 'UPDATE', recordId: record.id, expectedVersion: 1, fields: {} }]
+      }),
+      'VERSION_CONFLICT'
+    )
+  })
+})
+
+describe('TableEngine field codec', () => {
+  it('round-trips all frozen field types', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'Catalog' })
+    const targetTable = await engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Targets',
+      initialFields: [{ displayName: 'Label', fieldType: 'short_text' }]
+    })
+    const labelField = firstOf(
+      (await engine.getBaseSchema(base.baseId)).fieldsByTableId[targetTable.tableId] ?? []
+    )
+    const targetRecord = await createRecord(
+      engine,
+      { baseId: base.baseId, tableId: targetTable.tableId },
+      { [labelField.fieldId]: 'Target one' }
+    )
+    const mainTable = await engine.createTable({ baseId: base.baseId, displayName: 'Rows' })
+    const main: BaseTableFixture = { baseId: base.baseId, tableId: mainTable.tableId }
+    const shortField = await addField(engine, main, 'Short', 'short_text')
+    const longField = await addField(engine, main, 'Long', 'long_text')
+    const integerField = await addField(engine, main, 'Integer', 'integer')
+    const decimalField = await addField(engine, main, 'Decimal', 'decimal')
+    const booleanField = await addField(engine, main, 'Boolean', 'boolean')
+    const dateField = await addField(engine, main, 'Date', 'date')
+    const datetimeField = await addField(engine, main, 'Datetime', 'datetime')
+    const singleSelectField = await addField(engine, main, 'Single', 'single_select', {
+      definition: {
+        type: 'single_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const multiSelectField = await addField(engine, main, 'Multi', 'multi_select', {
+      definition: {
+        type: 'multi_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const urlField = await addField(engine, main, 'Url', 'url')
+    const emailField = await addField(engine, main, 'Email', 'email')
+    const jsonField = await addField(engine, main, 'Json', 'json')
+    const relationField = await addField(engine, main, 'Relation', 'relation', {
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: targetTable.tableId,
+          labelFieldId: labelField.fieldId,
+          onDelete: 'RESTRICT'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const attachmentField = await addField(engine, main, 'Attachment', 'attachment')
+
+    expect(
+      new Set([
+        shortField.fieldType,
+        longField.fieldType,
+        integerField.fieldType,
+        decimalField.fieldType,
+        booleanField.fieldType,
+        dateField.fieldType,
+        datetimeField.fieldType,
+        singleSelectField.fieldType,
+        multiSelectField.fieldType,
+        urlField.fieldType,
+        emailField.fieldType,
+        jsonField.fieldType,
+        relationField.fieldType,
+        attachmentField.fieldType
+      ])
+    ).toEqual(new Set(FIELD_TYPES))
+
+    const longText = 'a'.repeat(5_000)
+    const jsonValue = { nested: [1, 2], ok: true }
+    const created = await createRecord(engine, main, {
+      [shortField.fieldId]: 'hello',
+      [longField.fieldId]: longText,
+      [integerField.fieldId]: 42,
+      [decimalField.fieldId]: 12.34,
+      [booleanField.fieldId]: true,
+      [dateField.fieldId]: '2026-01-02',
+      [datetimeField.fieldId]: '2026-01-02T03:04:05.000Z',
+      [singleSelectField.fieldId]: 'open',
+      [multiSelectField.fieldId]: ['open', 'done'],
+      [urlField.fieldId]: 'https://example.com/path?q=1',
+      [emailField.fieldId]: 'agent@example.com',
+      [jsonField.fieldId]: jsonValue,
+      [relationField.fieldId]: targetRecord.id,
+      [attachmentField.fieldId]: [ATTACHMENT]
+    })
+
+    expect(created.fields).toEqual({
+      [shortField.fieldId]: 'hello',
+      [longField.fieldId]: longText,
+      [integerField.fieldId]: 42,
+      [decimalField.fieldId]: 12.34,
+      [booleanField.fieldId]: true,
+      [dateField.fieldId]: '2026-01-02',
+      [datetimeField.fieldId]: '2026-01-02T03:04:05.000Z',
+      [singleSelectField.fieldId]: 'open',
+      [multiSelectField.fieldId]: ['open', 'done'],
+      [urlField.fieldId]: 'https://example.com/path?q=1',
+      [emailField.fieldId]: 'agent@example.com',
+      [jsonField.fieldId]: jsonValue,
+      [relationField.fieldId]: targetRecord.id,
+      [attachmentField.fieldId]: [ATTACHMENT]
+    })
+
+    const fetched = await engine.getRecord(main.baseId, main.tableId, created.id)
+    expect(fetched.fields).toEqual(created.fields)
+    expect(fetched.version).toBe(1)
+  })
+
+  it('applies defaults and rejects invalid payloads with INVALID_PAYLOAD', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const shortField = await addField(engine, fixture, 'Title', 'short_text')
+    const defaulted = await addField(engine, fixture, 'Status', 'short_text', {
+      definition: { type: 'short_text', config: {}, nullable: true, defaultValue: 'draft' }
+    })
+    const required = await addField(engine, fixture, 'Required', 'short_text', {
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    })
+    const selectDefault = await addField(engine, fixture, 'Kind', 'single_select', {
+      definition: {
+        type: 'single_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: 'open'
+      }
+    })
+
+    const withDefaults = await createRecord(engine, fixture, {
+      [shortField.fieldId]: 'first',
+      [required.fieldId]: 'present'
+    })
+    expect(withDefaults.fields[defaulted.fieldId]).toBe('draft')
+    expect(withDefaults.fields[selectDefault.fieldId]).toBe('open')
+
+    const explicitNull = await createRecord(engine, fixture, {
+      [shortField.fieldId]: 'second',
+      [required.fieldId]: 'present',
+      [defaulted.fieldId]: null
+    })
+    expect(explicitNull.fields[defaulted.fieldId]).toBe('draft')
+
+    const cleared = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [
+        {
+          kind: 'UPDATE',
+          recordId: explicitNull.id,
+          expectedVersion: 1,
+          fields: { [defaulted.fieldId]: null }
+        }
+      ]
+    })
+    expect(cleared.records[0]?.fields[defaulted.fieldId]).toBeNull()
+
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [{ kind: 'CREATE', fields: { [shortField.fieldId]: 'missing required' } }]
+      }),
+      'INVALID_PAYLOAD'
+    )
+
+    const integerField = await addField(engine, fixture, 'Integer', 'integer')
+    const decimalField = await addField(engine, fixture, 'Decimal', 'decimal')
+    const booleanField = await addField(engine, fixture, 'Boolean', 'boolean')
+    const dateField = await addField(engine, fixture, 'Date', 'date')
+    const datetimeField = await addField(engine, fixture, 'Datetime', 'datetime')
+    const urlField = await addField(engine, fixture, 'Url', 'url')
+    const emailField = await addField(engine, fixture, 'Email', 'email')
+    const multiField = await addField(engine, fixture, 'Multi', 'multi_select', {
+      definition: {
+        type: 'multi_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const jsonField = await addField(engine, fixture, 'Json', 'json')
+    const relationField = await addField(engine, fixture, 'Relation', 'relation', {
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: fixture.tableId,
+          labelFieldId: shortField.fieldId,
+          onDelete: 'SET_NULL'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const attachmentField = await addField(engine, fixture, 'Attachment', 'attachment')
+
+    const control = await createRecord(engine, fixture, {
+      [shortField.fieldId]: 'control target',
+      [required.fieldId]: 'present'
+    })
+    const validPayload: Record<string, unknown> = {
+      [shortField.fieldId]: 'valid',
+      [required.fieldId]: 'present',
+      [defaulted.fieldId]: 'draft',
+      [selectDefault.fieldId]: 'open',
+      [integerField.fieldId]: 7,
+      [decimalField.fieldId]: 1.25,
+      [booleanField.fieldId]: false,
+      [dateField.fieldId]: '2026-01-02',
+      [datetimeField.fieldId]: '2026-01-02T03:04:05.000Z',
+      [urlField.fieldId]: 'https://example.com',
+      [emailField.fieldId]: 'agent@example.com',
+      [multiField.fieldId]: ['open'],
+      [jsonField.fieldId]: { ok: true },
+      [relationField.fieldId]: control.id,
+      [attachmentField.fieldId]: [ATTACHMENT]
+    }
+    const validRecord = await createRecord(engine, fixture, validPayload)
+    expect(validRecord.fields[integerField.fieldId]).toBe(7)
+    const recordsBeforeInvalid = (
+      await engine.queryRecords(fixture.baseId, fixture.tableId, {})
+    ).totalCount
+
+    const invalidCases: Array<{ fieldLabel: string; fields: Record<string, unknown> }> = [
+      { fieldLabel: 'Title', fields: { [shortField.fieldId]: 42 } },
+      { fieldLabel: 'Title', fields: { [shortField.fieldId]: 'x'.repeat(2_001) } },
+      { fieldLabel: 'Integer', fields: { [integerField.fieldId]: '5' } },
+      { fieldLabel: 'Integer', fields: { [integerField.fieldId]: 1.5 } },
+      { fieldLabel: 'Decimal', fields: { [decimalField.fieldId]: 'not-a-number' } },
+      { fieldLabel: 'Boolean', fields: { [booleanField.fieldId]: 1 } },
+      { fieldLabel: 'Date', fields: { [dateField.fieldId]: '2026-02-30' } },
+      { fieldLabel: 'Datetime', fields: { [datetimeField.fieldId]: 'yesterday' } },
+      { fieldLabel: 'Url', fields: { [urlField.fieldId]: 'ftp://example.com' } },
+      { fieldLabel: 'Email', fields: { [emailField.fieldId]: 'not-an-email' } },
+      { fieldLabel: 'Kind', fields: { [selectDefault.fieldId]: 'missing-option' } },
+      { fieldLabel: 'Multi', fields: { [multiField.fieldId]: ['open', 'missing-option'] } },
+      { fieldLabel: 'Json', fields: { [jsonField.fieldId]: () => 1 } },
+      { fieldLabel: 'Relation', fields: { [relationField.fieldId]: 'not a record id!' } },
+      {
+        fieldLabel: 'Attachment',
+        fields: { [attachmentField.fieldId]: [{ attachmentId: 'att_only' }] }
+      },
+      { fieldLabel: 'unknown field id', fields: { fld_unknown: 'ghost' } }
+    ]
+    for (const invalidCase of invalidCases) {
+      // Every case keeps all required fields valid so the failure targets the field under test.
+      await expectInvalidPayload(
+        engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+          operations: [
+            {
+              kind: 'CREATE',
+              fields: { ...validPayload, ...invalidCase.fields }
+            }
+          ]
+        }),
+        invalidCase.fieldLabel
+      )
+    }
+    expect((await engine.queryRecords(fixture.baseId, fixture.tableId, {})).totalCount).toBe(
+      recordsBeforeInvalid
+    )
+  })
+})
+
+describe('TableEngine unique indexes and optimistic locking', () => {
+  it('does not report unique conflicts for soft-deleted rows', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const codeField = await addField(engine, fixture, 'Code', 'short_text', { unique: true })
+
+    const first = await createRecord(engine, fixture, { [codeField.fieldId]: 'same' })
+    await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'DELETE', recordId: first.id }]
+    })
+    const second = await createRecord(engine, fixture, { [codeField.fieldId]: 'same' })
+
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [{ kind: 'RESTORE', recordId: first.id }]
+      }),
+      'UNIQUE_VIOLATION'
+    )
+
+    await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'DELETE', recordId: second.id }]
+    })
+    const restored = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'RESTORE', recordId: first.id }]
+    })
+    expect(restored.records[0]?.deletedAt).toBeNull()
+
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [{ kind: 'CREATE', fields: { [codeField.fieldId]: 'same' } }]
+      }),
+      'UNIQUE_VIOLATION'
+    )
+    await engine.deleteField(fixture.baseId, fixture.tableId, codeField.fieldId)
+    const snapshot = await engine.getBaseSchema(fixture.baseId)
+    expect(snapshot.fieldsByTableId[fixture.tableId]).toEqual([])
+    const emptyRecord = await createRecord(engine, fixture, {})
+    expect(emptyRecord.fields).toEqual({})
+  })
+
+  it('rejects enabling a unique index over existing duplicate values', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const codeField = await addField(engine, fixture, 'Code', 'short_text')
+    await createRecord(engine, fixture, { [codeField.fieldId]: 'dup' })
+    await createRecord(engine, fixture, { [codeField.fieldId]: 'dup' })
+
+    await expectJimoCode(
+      engine.updateField({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        fieldId: codeField.fieldId,
+        unique: true
+      }),
+      'UNIQUE_VIOLATION'
+    )
+    const snapshot = await engine.getBaseSchema(fixture.baseId)
+    expect(firstOf(snapshot.fieldsByTableId[fixture.tableId] ?? []).unique).toBe(false)
+  })
+
+  it('uses expectedVersion as an atomic SQL predicate across connections', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const titleField = await addField(engine, fixture, 'Title', 'short_text')
+    const record = await createRecord(engine, fixture, { [titleField.fieldId]: 'one' })
+
+    const external = new SyncDatabase(engine.databasePath)
+    external.run(
+      `UPDATE "${toPhysicalTableName(fixture.tableId)}" SET "_version" = 2 WHERE "_id" = ?`,
+      record.id
+    )
+    external.close()
+
+    const error = await engine
+      .commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [
+          {
+            kind: 'UPDATE',
+            recordId: record.id,
+            expectedVersion: 1,
+            fields: { [titleField.fieldId]: 'stale' }
+          }
+        ]
+      })
+      .then(
+        () => null,
+        (reason: unknown) => reason
+      )
+    expect(error).toMatchObject({ code: 'VERSION_CONFLICT' })
+    expect((error as { details?: { actualVersion?: number } }).details?.actualVersion).toBe(2)
+    const unchanged = await engine.getRecord(fixture.baseId, fixture.tableId, record.id)
+    expect(unchanged.version).toBe(2)
+    expect(unchanged.fields[titleField.fieldId]).toBe('one')
+
+    const updated = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [
+        {
+          kind: 'UPDATE',
+          recordId: record.id,
+          expectedVersion: 2,
+          fields: { [titleField.fieldId]: 'two' }
+        }
+      ]
+    })
+    expect(updated.records[0]?.version).toBe(3)
+  })
+
+  it('enforces expectedVersion on update, delete and restore', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const titleField = await addField(engine, fixture, 'Title', 'short_text')
+    const created = await createRecord(engine, fixture, { [titleField.fieldId]: 'v1' })
+    expect(created.version).toBe(1)
+
+    const updated = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [
+        {
+          kind: 'UPDATE',
+          recordId: created.id,
+          expectedVersion: 1,
+          fields: { [titleField.fieldId]: 'v2' }
+        }
+      ]
+    })
+    expect(updated.records[0]?.version).toBe(2)
+
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [
+          {
+            kind: 'UPDATE',
+            recordId: created.id,
+            expectedVersion: 1,
+            fields: { [titleField.fieldId]: 'stale' }
+          }
+        ]
+      }),
+      'VERSION_CONFLICT'
+    )
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [{ kind: 'DELETE', recordId: created.id, expectedVersion: 1 }]
+      }),
+      'VERSION_CONFLICT'
+    )
+
+    const deleted = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'DELETE', recordId: created.id, expectedVersion: 2 }]
+    })
+    expect(deleted.deletedRecordIds).toEqual([created.id])
+
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [{ kind: 'RESTORE', recordId: created.id, expectedVersion: 1 }]
+      }),
+      'VERSION_CONFLICT'
+    )
+    const restored = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'RESTORE', recordId: created.id, expectedVersion: 3 }]
+    })
+    expect(restored.records[0]?.version).toBe(4)
+  })
+})
+
+describe('TableEngine ChangeSet atomicity', () => {
+  it('rolls back every row when one operation in the batch fails', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const codeField = await addField(engine, fixture, 'Code', 'short_text', { unique: true })
+
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [
+          { kind: 'CREATE', fields: { [codeField.fieldId]: 'same' } },
+          { kind: 'CREATE', fields: { [codeField.fieldId]: 'same' } }
+        ]
+      }),
+      'UNIQUE_VIOLATION'
+    )
+    expect((await engine.queryRecords(fixture.baseId, fixture.tableId, {})).totalCount).toBe(0)
+
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [
+          { kind: 'CREATE', fields: { [codeField.fieldId]: 'valid' } },
+          { kind: 'UPDATE', recordId: 'rec_missing', fields: { [codeField.fieldId]: 'x' } }
+        ]
+      }),
+      'NOT_FOUND'
+    )
+    expect((await engine.queryRecords(fixture.baseId, fixture.tableId, {})).totalCount).toBe(0)
+  })
+
+  it('applies create, update and delete sequentially inside one transaction', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const titleField = await addField(engine, fixture, 'Title', 'short_text')
+
+    const response = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [
+        { kind: 'CREATE', recordId: 'rec_manual_1', fields: { [titleField.fieldId]: 'one' } },
+        { kind: 'UPDATE', recordId: 'rec_manual_1', expectedVersion: 1, fields: { [titleField.fieldId]: 'two' } },
+        { kind: 'DELETE', recordId: 'rec_manual_1', expectedVersion: 2 }
+      ]
+    })
+    expect(response.records.map((record) => record.version)).toEqual([1, 2])
+    expect(response.deletedRecordIds).toEqual(['rec_manual_1'])
+    expect((await engine.queryRecords(fixture.baseId, fixture.tableId, {})).totalCount).toBe(0)
+    expect(await engine.listTrashRecords(fixture.baseId, fixture.tableId)).toHaveLength(1)
+
+    const tooMany = Array.from({ length: 1_001 }, () => ({
+      kind: 'DELETE' as const,
+      recordId: 'rec_missing'
+    }))
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, { operations: tooMany }),
+      'INVALID_PAYLOAD'
+    )
+  })
+})
+
+describe('TableEngine Query DSL', () => {
+  interface QueryFixture extends BaseTableFixture {
+    name: CatalogField
+    qty: CatalogField
+    price: CatalogField
+    active: CatalogField
+    due: CatalogField
+    tags: CatalogField
+    note: CatalogField
+  }
+
+  async function createQueryFixture(engine: TableEngine): Promise<QueryFixture> {
+    const fixture = await createBaseWithTable(engine)
+    const name = await addField(engine, fixture, 'Name', 'short_text')
+    const qty = await addField(engine, fixture, 'Qty', 'integer')
+    const price = await addField(engine, fixture, 'Price', 'decimal')
+    const active = await addField(engine, fixture, 'Active', 'boolean')
+    const due = await addField(engine, fixture, 'Due', 'date')
+    const tags = await addField(engine, fixture, 'Tags', 'multi_select', {
+      definition: {
+        type: 'multi_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const note = await addField(engine, fixture, 'Note', 'long_text')
+    await createRecord(engine, fixture, {
+      [name.fieldId]: 'Alpha 100%',
+      [qty.fieldId]: 10,
+      [price.fieldId]: 1.5,
+      [active.fieldId]: true,
+      [due.fieldId]: '2026-01-01',
+      [tags.fieldId]: ['open', 'done']
+    })
+    await createRecord(engine, fixture, {
+      [name.fieldId]: 'Beta_50',
+      [qty.fieldId]: 20,
+      [price.fieldId]: 2.5,
+      [active.fieldId]: false,
+      [due.fieldId]: '2026-02-01',
+      [tags.fieldId]: ['done']
+    })
+    await createRecord(engine, fixture, {
+      [name.fieldId]: 'Gamma\\slash',
+      [qty.fieldId]: 30,
+      [price.fieldId]: 3.5,
+      [active.fieldId]: true,
+      [due.fieldId]: '2026-03-01',
+      [tags.fieldId]: ['done']
+    })
+    return { ...fixture, name, qty, price, active, due, tags, note }
+  }
+
+  function names(
+    engine: TableEngine,
+    fixture: QueryFixture,
+    request: RecordQueryRequest
+  ): Promise<string[]> {
+    return queryNames(engine, fixture, fixture.name.fieldId, {
+      sorts: [{ fieldId: fixture.qty.fieldId, direction: 'ASC' }],
+      ...request
+    })
+  }
+
+  it('supports all eleven operators, boolean composition and keyword search', async () => {
+    const engine = createEngine()
+    const fixture = await createQueryFixture(engine)
+
+    expect(await names(engine, fixture, { filter: filter(fixture.qty.fieldId, 'EQ', integerValue(20)) })).toEqual(['Beta_50'])
+    expect(await names(engine, fixture, { filter: filter(fixture.qty.fieldId, 'NE', integerValue(20)) })).toEqual(['Alpha 100%', 'Gamma\\slash'])
+    expect(await names(engine, fixture, { filter: filter(fixture.qty.fieldId, 'LT', integerValue(20)) })).toEqual(['Alpha 100%'])
+    expect(await names(engine, fixture, { filter: filter(fixture.qty.fieldId, 'LTE', integerValue(20)) })).toEqual(['Alpha 100%', 'Beta_50'])
+    expect(await names(engine, fixture, { filter: filter(fixture.qty.fieldId, 'GT', integerValue(20)) })).toEqual(['Gamma\\slash'])
+    expect(await names(engine, fixture, { filter: filter(fixture.qty.fieldId, 'GTE', integerValue(20)) })).toEqual(['Beta_50', 'Gamma\\slash'])
+
+    expect(
+      await names(engine, fixture, { filter: filter(fixture.note.fieldId, 'IS_NULL') })
+    ).toHaveLength(3)
+    expect(
+      await names(engine, fixture, { filter: filter(fixture.note.fieldId, 'IS_NOT_NULL') })
+    ).toEqual([])
+
+    expect(
+      await names(engine, fixture, {
+        filter: filter(fixture.name.fieldId, 'CONTAINS', stringValue('100%'))
+      })
+    ).toEqual(['Alpha 100%'])
+    expect(
+      await names(engine, fixture, {
+        filter: filter(fixture.name.fieldId, 'CONTAINS', stringValue('Beta_'))
+      })
+    ).toEqual(['Beta_50'])
+    expect(
+      await names(engine, fixture, {
+        filter: filter(fixture.name.fieldId, 'CONTAINS', stringValue('\\slash'))
+      })
+    ).toEqual(['Gamma\\slash'])
+    expect(
+      await names(engine, fixture, {
+        filter: filter(fixture.name.fieldId, 'STARTS_WITH', stringValue('Al'))
+      })
+    ).toEqual(['Alpha 100%'])
+    expect(
+      await names(engine, fixture, {
+        filter: filter(fixture.name.fieldId, 'ENDS_WITH', stringValue('slash'))
+      })
+    ).toEqual(['Gamma\\slash'])
+    expect(
+      await names(engine, fixture, {
+        filter: filter(fixture.tags.fieldId, 'CONTAINS', stringValue('open'))
+      })
+    ).toEqual(['Alpha 100%'])
+    expect(
+      await names(engine, fixture, {
+        filter: filter(fixture.tags.fieldId, 'CONTAINS', {
+          type: 'STRING_ARRAY',
+          value: ['open']
+        })
+      })
+    ).toEqual(['Alpha 100%'])
+
+    expect(
+      await names(engine, fixture, {
+        filter: {
+          kind: 'and',
+          children: [
+            filter(fixture.active.fieldId, 'EQ', booleanValue(true)),
+            filter(fixture.tags.fieldId, 'CONTAINS', stringValue('done'))
+          ]
+        }
+      })
+    ).toEqual(['Alpha 100%', 'Gamma\\slash'])
+    expect(
+      await names(engine, fixture, {
+        filter: {
+          kind: 'or',
+          children: [
+            filter(fixture.name.fieldId, 'STARTS_WITH', stringValue('Al')),
+            filter(fixture.name.fieldId, 'STARTS_WITH', stringValue('Ga'))
+          ]
+        }
+      })
+    ).toEqual(['Alpha 100%', 'Gamma\\slash'])
+    expect(await names(engine, fixture, { filter: { kind: 'matchAll' } })).toHaveLength(3)
+
+    expect(await names(engine, fixture, { searchKeyword: 'gamma' })).toEqual(['Gamma\\slash'])
+    expect(await names(engine, fixture, { searchKeyword: '100%' })).toEqual(['Alpha 100%'])
+    expect(await names(engine, fixture, { searchKeyword: '_' })).toEqual(['Beta_50'])
+    expect(await names(engine, fixture, { searchKeyword: 'done' })).toEqual(['Alpha 100%', 'Beta_50', 'Gamma\\slash'])
+  })
+
+  it('supports sorting, pagination, grouping and enforces DSL limits', async () => {
+    const engine = createEngine()
+    const fixture = await createQueryFixture(engine)
+
+    const page = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      sorts: [{ fieldId: fixture.qty.fieldId, direction: 'DESC' }],
+      limit: 2,
+      offset: 1
+    })
+    expect(page.records.map((record) => record.fields[fixture.qty.fieldId])).toEqual([20, 10])
+    expect(page.totalCount).toBe(3)
+    expect(page.limit).toBe(2)
+    expect(page.offset).toBe(1)
+    expect(page.hasMore).toBe(false)
+
+    const grouped = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      groups: [{ fieldId: fixture.active.fieldId, direction: 'DESC' }]
+    })
+    expect(grouped.groupBuckets).toEqual([
+      { groupValue: true, count: 2 },
+      { groupValue: false, count: 1 }
+    ])
+
+    const twoGroups = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      groups: [
+        { fieldId: fixture.active.fieldId, direction: 'ASC' },
+        { fieldId: fixture.qty.fieldId, direction: 'ASC' }
+      ]
+    })
+    expect(twoGroups.groupBuckets).toHaveLength(3)
+    expect(twoGroups.groupBuckets?.[0]?.groupValue).toEqual([false, 20])
+
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, { limit: 501 }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, { limit: 0 }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, { offset: -1 }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        filter: {
+          kind: 'and',
+          children: Array.from({ length: 51 }, () => ({ kind: 'matchAll' as const }))
+        }
+      }),
+      'INVALID_QUERY'
+    )
+    let deep: QueryFilterNode = { kind: 'matchAll' }
+    for (let level = 0; level < 9; level += 1) {
+      deep = { kind: 'and', children: [deep] }
+    }
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, { filter: deep }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        sorts: Array.from({ length: 6 }, () => ({
+          fieldId: fixture.qty.fieldId,
+          direction: 'ASC' as const
+        }))
+      }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        groups: Array.from({ length: 4 }, () => ({
+          fieldId: fixture.qty.fieldId,
+          direction: 'ASC' as const
+        }))
+      }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        filter: filter('fld_unknown', 'EQ', stringValue('x'))
+      }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        filter: filter(fixture.qty.fieldId, 'CONTAINS', integerValue(1))
+      }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        filter: { kind: 'predicate', fieldId: fixture.qty.fieldId, operator: 'EQ' }
+      }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        filter: filter(fixture.qty.fieldId, 'EQ', { type: 'INTEGER', value: null })
+      }),
+      'INVALID_QUERY'
+    )
+  })
+
+
+  it('orders records contiguously by the group tuple before user sorts', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const team = await addField(engine, fixture, 'Team', 'single_select', {
+      definition: {
+        type: 'single_select',
+        config: {
+          options: [
+            { key: 'alpha', label: 'Alpha', color: 'blue' },
+            { key: 'beta', label: 'Beta', color: 'green' }
+          ]
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const stage = await addField(engine, fixture, 'Stage', 'short_text')
+    const name = await addField(engine, fixture, 'Name', 'short_text')
+    const score = await addField(engine, fixture, 'Score', 'integer')
+    const rows: Array<[string, string, string, number]> = [
+      ['beta', 'x', 'b1', 5],
+      ['alpha', 'x', 'a3', 30],
+      ['beta', 'y', 'b3', 15],
+      ['alpha', 'x', 'a1', 10],
+      ['beta', 'x', 'b2', 25],
+      ['alpha', 'y', 'a2', 20]
+    ]
+    for (const [teamKey, stageValue, nameValue, scoreValue] of rows) {
+      await createRecord(engine, fixture, {
+        [team.fieldId]: teamKey,
+        [stage.fieldId]: stageValue,
+        [name.fieldId]: nameValue,
+        [score.fieldId]: scoreValue
+      })
+    }
+
+    const grouped = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      groups: [
+        { fieldId: team.fieldId, direction: 'ASC' },
+        { fieldId: stage.fieldId, direction: 'ASC' }
+      ],
+      // A conflicting sort on a grouped field must not break tuple contiguity.
+      sorts: [
+        { fieldId: team.fieldId, direction: 'DESC' },
+        { fieldId: score.fieldId, direction: 'DESC' }
+      ]
+    })
+
+    expect(grouped.records.map((record) => record.fields[name.fieldId])).toEqual([
+      'a3',
+      'a1',
+      'a2',
+      'b2',
+      'b1',
+      'b3'
+    ])
+    expect(grouped.records.map((record) => record.fields[score.fieldId])).toEqual([
+      30, 10, 20, 25, 5, 15
+    ])
+    expect(grouped.groupBuckets).toEqual([
+      { groupValue: ['alpha', 'x'], count: 2 },
+      { groupValue: ['alpha', 'y'], count: 1 },
+      { groupValue: ['beta', 'x'], count: 2 },
+      { groupValue: ['beta', 'y'], count: 1 }
+    ])
+  })
+
+  it('reads records correctly after DDL adds and drops physical columns', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const firstField = await addField(engine, fixture, 'First', 'short_text')
+    const secondField = await addField(engine, fixture, 'Second', 'short_text')
+    const record = await createRecord(engine, fixture, {
+      [firstField.fieldId]: 'one',
+      [secondField.fieldId]: 'two'
+    })
+    expect((await engine.getRecord(fixture.baseId, fixture.tableId, record.id)).fields).toEqual({
+      [firstField.fieldId]: 'one',
+      [secondField.fieldId]: 'two'
+    })
+
+    await engine.deleteField(fixture.baseId, fixture.tableId, secondField.fieldId)
+    expect((await engine.getRecord(fixture.baseId, fixture.tableId, record.id)).fields).toEqual({
+      [firstField.fieldId]: 'one'
+    })
+    await expectJimoCode(
+      engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+        operations: [
+          { kind: 'CREATE', fields: { [secondField.fieldId]: 'stale', [firstField.fieldId]: 'three' } }
+        ]
+      }),
+      'INVALID_PAYLOAD'
+    )
+
+    const thirdField = await addField(engine, fixture, 'Third', 'integer')
+    expect((await engine.getRecord(fixture.baseId, fixture.tableId, record.id)).fields[thirdField.fieldId]).toBeNull()
+    await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [
+        {
+          kind: 'UPDATE',
+          recordId: record.id,
+          fields: { [thirdField.fieldId]: 7 }
+        }
+      ]
+    })
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      filter: filter(thirdField.fieldId, 'GTE', integerValue(7))
+    })
+    expect(response.records).toHaveLength(1)
+    expect(response.records[0]?.fields[thirdField.fieldId]).toBe(7)
+  })
+})
+
+describe('TableEngine relations', () => {
+  it('expands relation labels and protects RESTRICT targets', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'Relations' })
+    const targetTable = await engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Targets',
+      initialFields: [{ displayName: 'Label', fieldType: 'short_text' }]
+    })
+    const targetSnapshot = await engine.getBaseSchema(base.baseId)
+    const labelField = firstOf(targetSnapshot.fieldsByTableId[targetTable.tableId] ?? [])
+    const targetA = await engine.commitChangeSet(base.baseId, targetTable.tableId, {
+      operations: [{ kind: 'CREATE', fields: { [labelField.fieldId]: 'First target' } }]
+    })
+    const targetB = await engine.commitChangeSet(base.baseId, targetTable.tableId, {
+      operations: [{ kind: 'CREATE', fields: { [labelField.fieldId]: 'Second target' } }]
+    })
+    const recordA = firstOf(targetA.records)
+    const recordB = firstOf(targetB.records)
+
+    const sourceTable = await engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Sources',
+      initialFields: [{ displayName: 'Title', fieldType: 'short_text' }]
+    })
+    const sourceSnapshot = await engine.getBaseSchema(base.baseId)
+    const sourceFields = sourceSnapshot.fieldsByTableId[sourceTable.tableId] ?? []
+    const titleField = firstOf(sourceFields)
+    const relationField = await engine.createField({
+      baseId: base.baseId,
+      tableId: sourceTable.tableId,
+      displayName: 'Target',
+      fieldType: 'relation',
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: targetTable.tableId,
+          labelFieldId: labelField.fieldId,
+          onDelete: 'RESTRICT'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+
+    const source = await engine.commitChangeSet(base.baseId, sourceTable.tableId, {
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: { [titleField.fieldId]: 'Source one', [relationField.fieldId]: recordA.id }
+        }
+      ]
+    })
+    const expanded = await engine.queryRecords(base.baseId, sourceTable.tableId, {
+      expands: [{ fieldId: relationField.fieldId }]
+    })
+    expect(firstOf(expanded.records).expandedRelations?.[relationField.fieldId]).toEqual([
+      { recordId: recordA.id, label: 'First target', deleted: false }
+    ])
+
+    await expectJimoCode(
+      engine.commitChangeSet(base.baseId, targetTable.tableId, {
+        operations: [{ kind: 'DELETE', recordId: recordA.id }]
+      }),
+      'RELATION_RESTRICTED'
+    )
+    await expectJimoCode(
+      engine.purgeRecord(base.baseId, targetTable.tableId, recordA.id),
+      'RELATION_RESTRICTED'
+    )
+
+    await engine.commitChangeSet(base.baseId, sourceTable.tableId, {
+      operations: [{ kind: 'DELETE', recordId: firstOf(source.records).id }]
+    })
+    const deletedTarget = await engine.commitChangeSet(base.baseId, targetTable.tableId, {
+      operations: [{ kind: 'DELETE', recordId: recordA.id }]
+    })
+    expect(deletedTarget.deletedRecordIds).toEqual([recordA.id])
+    expect(recordB.id).not.toBe(recordA.id)
+  })
+
+  it('supports multiple relations and SET_NULL cleanup', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'Multiple' })
+    const targetTable = await engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Targets',
+      initialFields: [{ displayName: 'Label', fieldType: 'short_text' }]
+    })
+    const labelField = firstOf(
+      (await engine.getBaseSchema(base.baseId)).fieldsByTableId[targetTable.tableId] ?? []
+    )
+    const firstTarget = firstOf(
+      (
+        await engine.commitChangeSet(base.baseId, targetTable.tableId, {
+          operations: [{ kind: 'CREATE', fields: { [labelField.fieldId]: 'One' } }]
+        })
+      ).records
+    )
+    const secondTarget = firstOf(
+      (
+        await engine.commitChangeSet(base.baseId, targetTable.tableId, {
+          operations: [{ kind: 'CREATE', fields: { [labelField.fieldId]: 'Two' } }]
+        })
+      ).records
+    )
+
+    const sourceTable = await engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Sources',
+      initialFields: [{ displayName: 'Title', fieldType: 'short_text' }]
+    })
+    const titleField = firstOf(
+      (await engine.getBaseSchema(base.baseId)).fieldsByTableId[sourceTable.tableId] ?? []
+    )
+    const multiRelation = await engine.createField({
+      baseId: base.baseId,
+      tableId: sourceTable.tableId,
+      displayName: 'Targets',
+      fieldType: 'relation',
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'MULTIPLE',
+          targetTableId: targetTable.tableId,
+          labelFieldId: labelField.fieldId,
+          onDelete: 'RESTRICT'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    await engine.commitChangeSet(base.baseId, sourceTable.tableId, {
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: {
+            [titleField.fieldId]: 'Links both',
+            [multiRelation.fieldId]: [firstTarget.id, secondTarget.id]
+          }
+        }
+      ]
+    })
+    const expanded = await engine.queryRecords(base.baseId, sourceTable.tableId, {
+      expands: [{ fieldId: multiRelation.fieldId }]
+    })
+    expect(firstOf(expanded.records).expandedRelations?.[multiRelation.fieldId]).toHaveLength(2)
+    await expectJimoCode(
+      engine.commitChangeSet(base.baseId, targetTable.tableId, {
+        operations: [{ kind: 'DELETE', recordId: secondTarget.id }]
+      }),
+      'RELATION_RESTRICTED'
+    )
+
+    const setNullBase = await engine.createBase({ displayName: 'Set null' })
+    const setNullTarget = await engine.createTable({
+      baseId: setNullBase.baseId,
+      displayName: 'Targets',
+      initialFields: [{ displayName: 'Label', fieldType: 'short_text' }]
+    })
+    const setNullLabel = firstOf(
+      (await engine.getBaseSchema(setNullBase.baseId)).fieldsByTableId[setNullTarget.tableId] ?? []
+    )
+    const setNullRecord = firstOf(
+      (
+        await engine.commitChangeSet(setNullBase.baseId, setNullTarget.tableId, {
+          operations: [{ kind: 'CREATE', fields: { [setNullLabel.fieldId]: 'Clear me' } }]
+        })
+      ).records
+    )
+    const setNullSource = await engine.createTable({
+      baseId: setNullBase.baseId,
+      displayName: 'Sources',
+      initialFields: [{ displayName: 'Title', fieldType: 'short_text' }]
+    })
+    const setNullTitle = firstOf(
+      (await engine.getBaseSchema(setNullBase.baseId)).fieldsByTableId[setNullSource.tableId] ?? []
+    )
+    const setNullRelation = await engine.createField({
+      baseId: setNullBase.baseId,
+      tableId: setNullSource.tableId,
+      displayName: 'Target',
+      fieldType: 'relation',
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: setNullTarget.tableId,
+          labelFieldId: setNullLabel.fieldId,
+          onDelete: 'SET_NULL'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    await engine.commitChangeSet(setNullBase.baseId, setNullSource.tableId, {
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: {
+            [setNullTitle.fieldId]: 'Referrer',
+            [setNullRelation.fieldId]: setNullRecord.id
+          }
+        }
+      ]
+    })
+    await engine.commitChangeSet(setNullBase.baseId, setNullTarget.tableId, {
+      operations: [{ kind: 'DELETE', recordId: setNullRecord.id }]
+    })
+    const referrer = await engine.queryRecords(setNullBase.baseId, setNullSource.tableId, {
+      expands: [{ fieldId: setNullRelation.fieldId }]
+    })
+    expect(firstOf(referrer.records).fields[setNullRelation.fieldId]).toBeNull()
+    expect(firstOf(referrer.records).expandedRelations?.[setNullRelation.fieldId]).toEqual([])
+  })
+})
+
+describe('TableEngine named views and trash', () => {
+  it('saves views with a single default and deletes them', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const field = await addField(engine, fixture, 'Title', 'short_text')
+    const config = {
+      filter: { kind: 'matchAll' as const },
+      sorts: [{ fieldId: field.fieldId, direction: 'ASC' as const }],
+      hiddenFieldIds: [],
+      columnWidths: { [field.fieldId]: 240 },
+      density: 'compact' as const
+    }
+
+    const firstView = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'All rows',
+      isDefault: true,
+      config
+    })
+    expect(firstView.isDefault).toBe(true)
+    const secondView = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Also default',
+      isDefault: true,
+      config
+    })
+    let views = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(views).toHaveLength(2)
+    expect(views.find((view) => view.viewId === firstView.viewId)?.isDefault).toBe(false)
+    expect(views.find((view) => view.viewId === secondView.viewId)?.isDefault).toBe(true)
+
+    const promoted = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      viewId: firstView.viewId,
+      displayName: 'All rows renamed',
+      isDefault: true,
+      config
+    })
+    expect(promoted.isDefault).toBe(true)
+    expect(promoted.displayName).toBe('All rows renamed')
+    views = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(views.filter((view) => view.isDefault)).toHaveLength(1)
+
+    const preserved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      viewId: firstView.viewId,
+      displayName: 'All rows again',
+      config
+    })
+    expect(preserved.isDefault).toBe(true)
+
+    await engine.deleteView(fixture.baseId, fixture.tableId, secondView.viewId)
+    expect(await engine.listViews(fixture.baseId, fixture.tableId)).toHaveLength(1)
+    await expectJimoCode(
+      engine.deleteView(fixture.baseId, fixture.tableId, secondView.viewId),
+      'NOT_FOUND'
+    )
+    await expectJimoCode(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Broken',
+        config: { ...config, filter: { kind: 'bogus' } as never }
+      }),
+      'INVALID_PAYLOAD'
+    )
+  })
+
+  it('lists trash entries, restores records and empties the base trash', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const titleField = await addField(engine, fixture, 'Title', 'short_text')
+    const first = await createRecord(engine, fixture, { [titleField.fieldId]: 'First' })
+    const second = await createRecord(engine, fixture, { [titleField.fieldId]: 'Second' })
+
+    await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'DELETE', recordId: first.id }]
+    })
+    const trashed = await engine.listTrashRecords(fixture.baseId, fixture.tableId)
+    expect(trashed).toHaveLength(1)
+    expect(trashed[0]?.recordId).toBe(first.id)
+    expect(trashed[0]?.fields[titleField.fieldId]).toBe('First')
+
+    const restored = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'RESTORE', recordId: first.id }]
+    })
+    expect(restored.records[0]?.deletedAt).toBeNull()
+
+    await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'DELETE', recordId: first.id }]
+    })
+    await engine.purgeRecord(fixture.baseId, fixture.tableId, first.id)
+    expect(await engine.listTrashRecords(fixture.baseId, fixture.tableId)).toEqual([])
+
+    await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'DELETE', recordId: second.id }]
+    })
+    await engine.softDeleteTable(fixture.baseId, fixture.tableId)
+    expect(await engine.listTrashTables(fixture.baseId)).toHaveLength(1)
+
+    const emptied = await engine.emptyBaseTrash(fixture.baseId)
+    expect(emptied.purgedTables).toBe(1)
+    expect(emptied.purgedRecords).toBe(0)
+    expect(await engine.listTrashTables(fixture.baseId)).toEqual([])
+    expect((await engine.getBaseSchema(fixture.baseId)).tables).toEqual([])
+
+    const secondFixture = await createBaseWithTable(engine, 'Second base', 'Second table')
+    const secondTitle = await addField(engine, secondFixture, 'Title', 'short_text')
+    const third = await createRecord(engine, secondFixture, { [secondTitle.fieldId]: 'Third' })
+    await engine.commitChangeSet(secondFixture.baseId, secondFixture.tableId, {
+      operations: [{ kind: 'DELETE', recordId: third.id }]
+    })
+    const secondEmpty = await engine.emptyBaseTrash(secondFixture.baseId)
+    expect(secondEmpty.purgedTables).toBe(0)
+    expect(secondEmpty.purgedRecords).toBe(1)
+    expect(await engine.listTrashRecords(secondFixture.baseId)).toEqual([])
+  })
+})
+
+describe('TableEngine backup safety regressions', () => {
+  it('keeps the original workspace when the backup catalog version is unsupported', async () => {
+    const directory = createTempDirectory()
+    const original = createEngine(join(directory, 'original.sqlite'))
+    const base = await original.createBase({ displayName: 'SURVIVOR' })
+    const table = await original.createTable({ baseId: base.baseId, displayName: 'Data' })
+    const fixture: BaseTableFixture = { baseId: base.baseId, tableId: table.tableId }
+    const titleField = await addField(original, fixture, 'Title', 'short_text')
+    const record = await createRecord(original, fixture, { [titleField.fieldId]: 'kept' })
+
+    const newer = createEngine(join(directory, 'newer.sqlite'))
+    await newer.createBase({ displayName: 'NEWER' })
+    newer.database.run(
+      "UPDATE jt_meta SET meta_value = '999' WHERE meta_key = 'catalog_schema_version'"
+    )
+
+    await expectJimoCode(original.importBackup(join(directory, 'newer.sqlite')), 'STORAGE_ERROR')
+    expect((await original.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+    expect(
+      (await original.getRecord(base.baseId, table.tableId, record.id)).fields[titleField.fieldId]
+    ).toBe('kept')
+    await original.createBase({ displayName: 'AFTER_FAILURE' })
+    expect(await original.listBases()).toHaveLength(2)
+    expect(readdirSync(directory).filter((name) => name.includes('.import-staging-'))).toEqual([])
+  })
+
+  it('imports a consistent snapshot from a live WAL source', async () => {
+    const directory = createTempDirectory()
+    const source = createEngine(join(directory, 'source.sqlite'))
+    const sourceBase = await source.createBase({ displayName: 'WAL_ONLY' })
+    const sourceTable = await source.createTable({
+      baseId: sourceBase.baseId,
+      displayName: 'Rows'
+    })
+    const sourceFixture: BaseTableFixture = {
+      baseId: sourceBase.baseId,
+      tableId: sourceTable.tableId
+    }
+    const titleField = await addField(source, sourceFixture, 'Title', 'short_text')
+    const record = await createRecord(source, sourceFixture, {
+      [titleField.fieldId]: 'from-wal'
+    })
+
+    const target = createEngine(join(directory, 'target.sqlite'))
+    await target.createBase({ displayName: 'OLD' })
+    const result = await target.importBackup(join(directory, 'source.sqlite'))
+    expect(result.restoredBasesCount).toBe(1)
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['WAL_ONLY'])
+    expect(
+      (
+        await target.getRecord(sourceBase.baseId, sourceTable.tableId, record.id)
+      ).fields[titleField.fieldId]
+    ).toBe('from-wal')
+    expect(await source.listBases()).toHaveLength(1)
+
+    await source.createBase({ displayName: 'SOURCE_STILL_OPEN' })
+    await target.createBase({ displayName: 'TARGET_WRITABLE' })
+    expect(readdirSync(directory).filter((name) => name.includes('.import-staging-'))).toEqual([])
+  })
+
+  it('preserves the live workspace when a backup lacks catalog structure', async () => {
+    const directory = createTempDirectory()
+    const engine = createEngine(join(directory, 'target.sqlite'))
+    await engine.createBase({ displayName: 'SURVIVOR' })
+
+    const invalidPath = join(directory, 'structure.sqlite')
+    const raw = new SyncDatabase(invalidPath)
+    raw.exec('CREATE TABLE jt_bases (base_id TEXT PRIMARY KEY)')
+    raw.close()
+
+    await expectJimoCode(engine.importBackup(invalidPath), 'IMPORT_INVALID')
+    expect((await engine.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+    await engine.createBase({ displayName: 'STILL_WRITABLE' })
+    expect(await engine.listBases()).toHaveLength(2)
+  })
+})
+
+describe('TableEngine relation integrity regressions', () => {
+  it('rejects missing or deleted relation targets and supports same-batch references', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'RESTRICT')
+    await expectJimoCode(
+      engine.commitChangeSet(fx.baseId, fx.tableId, {
+        operations: [
+          {
+            kind: 'CREATE',
+            fields: { [fx.titleField.fieldId]: 'bad', [fx.relationField.fieldId]: 'rec_missing' }
+          }
+        ]
+      }),
+      'INVALID_PAYLOAD'
+    )
+    expect((await engine.queryRecords(fx.baseId, fx.tableId, {})).totalCount).toBe(0)
+
+    const deletedTarget = await createRecord(engine, fx.target, {
+      [fx.labelField.fieldId]: 'Deleted target'
+    })
+    await engine.commitChangeSet(fx.target.baseId, fx.target.tableId, {
+      operations: [{ kind: 'DELETE', recordId: deletedTarget.id }]
+    })
+    await expectJimoCode(
+      engine.commitChangeSet(fx.baseId, fx.tableId, {
+        operations: [
+          {
+            kind: 'CREATE',
+            fields: {
+              [fx.titleField.fieldId]: 'deleted-target',
+              [fx.relationField.fieldId]: deletedTarget.id
+            }
+          }
+        ]
+      }),
+      'INVALID_PAYLOAD'
+    )
+
+    const multiFx = await createRelationFixture(engine, 'SET_NULL', 'MULTIPLE')
+    const liveTarget = await createRecord(engine, multiFx.target, {
+      [multiFx.labelField.fieldId]: 'Live target'
+    })
+    await expectJimoCode(
+      engine.commitChangeSet(multiFx.baseId, multiFx.tableId, {
+        operations: [
+          {
+            kind: 'CREATE',
+            fields: {
+              [multiFx.titleField.fieldId]: 'partial',
+              [multiFx.relationField.fieldId]: [liveTarget.id, 'rec_missing']
+            }
+          }
+        ]
+      }),
+      'INVALID_PAYLOAD'
+    )
+    expect((await engine.queryRecords(multiFx.baseId, multiFx.tableId, {})).totalCount).toBe(0)
+
+    const selfBase = await engine.createBase({ displayName: 'Self relation' })
+    const selfTable = await engine.createTable({
+      baseId: selfBase.baseId,
+      displayName: 'Nodes'
+    })
+    const selfFixture: BaseTableFixture = { baseId: selfBase.baseId, tableId: selfTable.tableId }
+    const selfLabel = await addField(engine, selfFixture, 'Label', 'short_text')
+    const selfRelation = await addField(engine, selfFixture, 'Parent', 'relation', {
+      definition: relationDefinition(selfTable.tableId, selfLabel.fieldId, 'SET_NULL')
+    })
+    const batch = await engine.commitChangeSet(selfBase.baseId, selfTable.tableId, {
+      operations: [
+        { kind: 'CREATE', recordId: 'rec_parent', fields: { [selfLabel.fieldId]: 'Parent' } },
+        {
+          kind: 'CREATE',
+          recordId: 'rec_child',
+          fields: { [selfLabel.fieldId]: 'Child', [selfRelation.fieldId]: 'rec_parent' }
+        }
+      ]
+    })
+    expect(batch.records).toHaveLength(2)
+    expect(batch.records[1]?.fields[selfRelation.fieldId]).toBe('rec_parent')
+  })
+
+  it('rejects SET_NULL relations that are not nullable', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'RESTRICT')
+    await expectJimoCode(
+      engine.createField({
+        baseId: fx.baseId,
+        tableId: fx.tableId,
+        displayName: 'Invalid null relation',
+        fieldType: 'relation',
+        definition: {
+          type: 'relation',
+          config: {
+            cardinality: 'SINGLE',
+            targetTableId: fx.target.tableId,
+            labelFieldId: fx.labelField.fieldId,
+            onDelete: 'SET_NULL'
+          },
+          nullable: false,
+          defaultValue: null
+        }
+      }),
+      'INVALID_SCHEMA'
+    )
+    const valid = await engine.createField({
+      baseId: fx.baseId,
+      tableId: fx.tableId,
+      displayName: 'Nullable set null',
+      fieldType: 'relation',
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: fx.target.tableId,
+          labelFieldId: fx.labelField.fieldId,
+          onDelete: 'SET_NULL'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    await expectJimoCode(
+      engine.updateField({
+        baseId: fx.baseId,
+        tableId: fx.tableId,
+        fieldId: valid.fieldId,
+        definition: {
+          type: 'relation',
+          config: {
+            cardinality: 'SINGLE',
+            targetTableId: fx.target.tableId,
+            labelFieldId: fx.labelField.fieldId,
+            onDelete: 'SET_NULL'
+          },
+          nullable: false,
+          defaultValue: null
+        }
+      }),
+      'INVALID_SCHEMA'
+    )
+    const snapshot = await engine.getBaseSchema(fx.baseId)
+    const stored = firstOf(
+      (snapshot.fieldsByTableId[fx.tableId] ?? []).filter(
+        (field) => field.fieldId === valid.fieldId
+      )
+    )
+    expect(stored.definition.type === 'relation' ? stored.definition.nullable : null).toBe(true)
+  })
+
+  it('blocks deleting label fields and tables that inbound relations depend on', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'RESTRICT')
+    await expectJimoCode(
+      engine.deleteField(fx.target.baseId, fx.target.tableId, fx.labelField.fieldId),
+      'RELATION_RESTRICTED'
+    )
+    await expectJimoCode(
+      engine.softDeleteTable(fx.target.baseId, fx.target.tableId),
+      'RELATION_RESTRICTED'
+    )
+    await expectJimoCode(
+      engine.purgeTable(fx.target.baseId, fx.target.tableId),
+      'RELATION_RESTRICTED'
+    )
+
+    await engine.softDeleteTable(fx.baseId, fx.tableId)
+    await expectJimoCode(
+      engine.deleteField(fx.target.baseId, fx.target.tableId, fx.labelField.fieldId),
+      'RELATION_RESTRICTED'
+    )
+    await engine.restoreTable(fx.baseId, fx.tableId)
+
+    await engine.deleteField(fx.baseId, fx.tableId, fx.relationField.fieldId)
+    await engine.deleteField(fx.target.baseId, fx.target.tableId, fx.labelField.fieldId)
+    expect(await engine.catalog.listFields(fx.target.tableId)).toEqual([])
+  })
+
+  it('purges trashed relation tables in dependency order', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'RESTRICT')
+    await engine.softDeleteTable(fx.baseId, fx.tableId)
+    await engine.softDeleteTable(fx.target.baseId, fx.target.tableId)
+    await expectJimoCode(
+      engine.purgeTable(fx.target.baseId, fx.target.tableId),
+      'RELATION_RESTRICTED'
+    )
+    const emptied = await engine.emptyBaseTrash(fx.baseId)
+    expect(emptied.purgedTables).toBe(2)
+    expect((await engine.getBaseSchema(fx.baseId)).tables).toEqual([])
+  })
+
+  it('rejects restoring a record whose RESTRICT target was purged', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'RESTRICT')
+    const target = await createRecord(engine, fx.target, { [fx.labelField.fieldId]: 'Target' })
+    const source = await createRecord(engine, fx, {
+      [fx.titleField.fieldId]: 'Source',
+      [fx.relationField.fieldId]: target.id
+    })
+    await engine.commitChangeSet(fx.baseId, fx.tableId, {
+      operations: [{ kind: 'DELETE', recordId: source.id }]
+    })
+    await engine.purgeRecord(fx.target.baseId, fx.target.tableId, target.id)
+    await expectJimoCode(
+      engine.commitChangeSet(fx.baseId, fx.tableId, {
+        operations: [{ kind: 'RESTORE', recordId: source.id }]
+      }),
+      'RELATION_RESTRICTED'
+    )
+    expect(await engine.listTrashRecords(fx.baseId, fx.tableId)).toHaveLength(1)
+  })
+
+  it('keeps a self-reference when restoring the same record', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'Self restore' })
+    const table = await engine.createTable({ baseId: base.baseId, displayName: 'Nodes' })
+    const fixture: BaseTableFixture = { baseId: base.baseId, tableId: table.tableId }
+    const label = await addField(engine, fixture, 'Label', 'short_text')
+    const relation = await addField(engine, fixture, 'Self', 'relation', {
+      definition: relationDefinition(table.tableId, label.fieldId, 'RESTRICT')
+    })
+    const record = await createRecord(engine, fixture, { [label.fieldId]: 'Self' })
+    await engine.commitChangeSet(base.baseId, table.tableId, {
+      operations: [
+        {
+          kind: 'UPDATE',
+          recordId: record.id,
+          expectedVersion: 1,
+          fields: { [relation.fieldId]: record.id }
+        }
+      ]
+    })
+    await engine.commitChangeSet(base.baseId, table.tableId, {
+      operations: [{ kind: 'DELETE', recordId: record.id }]
+    })
+    const restored = await engine.commitChangeSet(base.baseId, table.tableId, {
+      operations: [{ kind: 'RESTORE', recordId: record.id }]
+    })
+    expect(restored.records[0]?.fields[relation.fieldId]).toBe(record.id)
+  })
+
+  it('strips invalid SET_NULL references for SINGLE and MULTIPLE restores', async () => {
+    const engine = createEngine()
+    const single = await createRelationFixture(engine, 'SET_NULL', 'SINGLE')
+    const singleTarget = await createRecord(engine, single.target, {
+      [single.labelField.fieldId]: 'Single target'
+    })
+    const singleSource = await createRecord(engine, single, {
+      [single.titleField.fieldId]: 'Single source',
+      [single.relationField.fieldId]: singleTarget.id
+    })
+    await engine.commitChangeSet(single.baseId, single.tableId, {
+      operations: [{ kind: 'DELETE', recordId: singleSource.id }]
+    })
+    await engine.purgeRecord(single.target.baseId, single.target.tableId, singleTarget.id)
+    const restoredSingle = await engine.commitChangeSet(single.baseId, single.tableId, {
+      operations: [{ kind: 'RESTORE', recordId: singleSource.id }]
+    })
+    expect(restoredSingle.records[0]?.fields[single.relationField.fieldId]).toBeNull()
+
+    const multiple = await createRelationFixture(engine, 'SET_NULL', 'MULTIPLE')
+    const firstTarget = await createRecord(engine, multiple.target, {
+      [multiple.labelField.fieldId]: 'First'
+    })
+    const secondTarget = await createRecord(engine, multiple.target, {
+      [multiple.labelField.fieldId]: 'Second'
+    })
+    const multipleSource = await createRecord(engine, multiple, {
+      [multiple.titleField.fieldId]: 'Multiple source',
+      [multiple.relationField.fieldId]: [firstTarget.id, secondTarget.id]
+    })
+    await engine.commitChangeSet(multiple.baseId, multiple.tableId, {
+      operations: [{ kind: 'DELETE', recordId: multipleSource.id }]
+    })
+    await engine.purgeRecord(multiple.target.baseId, multiple.target.tableId, firstTarget.id)
+    const restoredMultiple = await engine.commitChangeSet(multiple.baseId, multiple.tableId, {
+      operations: [{ kind: 'RESTORE', recordId: multipleSource.id }]
+    })
+    expect(restoredMultiple.records[0]?.fields[multiple.relationField.fieldId]).toEqual([
+      secondTarget.id
+    ])
+  })
+})
+
+describe('TableEngine schema evolution regressions', () => {
+  it('backfills defaults for existing active and trashed records', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const titleField = await addField(engine, fixture, 'Title', 'short_text')
+    const active = await createRecord(engine, fixture, { [titleField.fieldId]: 'active' })
+    const trashed = await createRecord(engine, fixture, { [titleField.fieldId]: 'trashed' })
+    await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'DELETE', recordId: trashed.id }]
+    })
+
+    const backfilled = await addField(engine, fixture, 'Backfilled', 'integer', {
+      definition: { type: 'integer', config: {}, nullable: false, defaultValue: 42 }
+    })
+    expect((await engine.getRecord(fixture.baseId, fixture.tableId, active.id)).fields[backfilled.fieldId]).toBe(42)
+    const restored = await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [{ kind: 'RESTORE', recordId: trashed.id }]
+    })
+    expect(restored.records[0]?.fields[backfilled.fieldId]).toBe(42)
+  })
+
+  it('rejects non-null fields without defaults when records already exist', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const titleField = await addField(engine, fixture, 'Title', 'short_text')
+    await createRecord(engine, fixture, { [titleField.fieldId]: 'existing' })
+    await expectJimoCode(
+      engine.createField({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Required later',
+        fieldType: 'short_text',
+        definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+      }),
+      'INVALID_SCHEMA'
+    )
+    expect(await engine.catalog.listFields(fixture.tableId)).toHaveLength(1)
+  })
+
+  it('rolls back a unique default backfill conflict', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    await createRecord(engine, fixture, {})
+    await createRecord(engine, fixture, {})
+    await expectJimoCode(
+      engine.createField({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Unique default',
+        fieldType: 'short_text',
+        unique: true,
+        definition: { type: 'short_text', config: {}, nullable: false, defaultValue: 'same' }
+      }),
+      'UNIQUE_VIOLATION'
+    )
+    expect(await engine.catalog.listFields(fixture.tableId)).toEqual([])
+    expect((await engine.queryRecords(fixture.baseId, fixture.tableId, {})).totalCount).toBe(2)
+  })
+
+  it('migrates relation cardinality and forbids target changes', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'RESTRICT', 'SINGLE')
+    const target = await createRecord(engine, fx.target, { [fx.labelField.fieldId]: 'Target' })
+    const source = await createRecord(engine, fx, {
+      [fx.titleField.fieldId]: 'Source',
+      [fx.relationField.fieldId]: target.id
+    })
+
+    await engine.updateField({
+      baseId: fx.baseId,
+      tableId: fx.tableId,
+      fieldId: fx.relationField.fieldId,
+      definition: relationDefinition(fx.target.tableId, fx.labelField.fieldId, 'RESTRICT', 'MULTIPLE')
+    })
+    expect((await engine.getRecord(fx.baseId, fx.tableId, source.id)).fields[fx.relationField.fieldId]).toEqual([target.id])
+
+    const secondTarget = await createRecord(engine, fx.target, {
+      [fx.labelField.fieldId]: 'Second target'
+    })
+    await engine.commitChangeSet(fx.baseId, fx.tableId, {
+      operations: [
+        {
+          kind: 'UPDATE',
+          recordId: source.id,
+          expectedVersion: 1,
+          fields: { [fx.relationField.fieldId]: [target.id, secondTarget.id] }
+        }
+      ]
+    })
+    await expectJimoCode(
+      engine.updateField({
+        baseId: fx.baseId,
+        tableId: fx.tableId,
+        fieldId: fx.relationField.fieldId,
+        definition: relationDefinition(fx.target.tableId, fx.labelField.fieldId, 'RESTRICT', 'SINGLE')
+      }),
+      'INVALID_SCHEMA'
+    )
+    const snapshot = await engine.getBaseSchema(fx.baseId)
+    const stored = firstOf(
+      (snapshot.fieldsByTableId[fx.tableId] ?? []).filter(
+        (field) => field.fieldId === fx.relationField.fieldId
+      )
+    )
+    expect(stored.definition.type === 'relation' ? stored.definition.config.cardinality : null).toBe(
+      'MULTIPLE'
+    )
+    expect((await engine.getRecord(fx.baseId, fx.tableId, source.id)).fields[fx.relationField.fieldId]).toEqual([
+      target.id,
+      secondTarget.id
+    ])
+
+    await engine.commitChangeSet(fx.baseId, fx.tableId, {
+      operations: [
+        {
+          kind: 'UPDATE',
+          recordId: source.id,
+          expectedVersion: 2,
+          fields: { [fx.relationField.fieldId]: [target.id] }
+        }
+      ]
+    })
+    await engine.updateField({
+      baseId: fx.baseId,
+      tableId: fx.tableId,
+      fieldId: fx.relationField.fieldId,
+      definition: relationDefinition(fx.target.tableId, fx.labelField.fieldId, 'RESTRICT', 'SINGLE')
+    })
+    expect((await engine.getRecord(fx.baseId, fx.tableId, source.id)).fields[fx.relationField.fieldId]).toBe(target.id)
+
+    const otherTable = await engine.createTable({ baseId: fx.baseId, displayName: 'Other targets' })
+    const otherFixture: BaseTableFixture = { baseId: fx.baseId, tableId: otherTable.tableId }
+    const otherLabel = await addField(engine, otherFixture, 'Label', 'short_text')
+    await expectJimoCode(
+      engine.updateField({
+        baseId: fx.baseId,
+        tableId: fx.tableId,
+        fieldId: fx.relationField.fieldId,
+        definition: relationDefinition(otherTable.tableId, otherLabel.fieldId, 'RESTRICT', 'SINGLE')
+      }),
+      'INVALID_SCHEMA'
+    )
+  })
+
+  it('validates nullable when converting empty MULTIPLE relations to SINGLE', async () => {
+    const engine = createEngine()
+    const strict = await createRelationFixture(engine, 'RESTRICT', 'MULTIPLE', false)
+    const strictSource = await createRecord(engine, strict, {
+      [strict.titleField.fieldId]: 'empty strict',
+      [strict.relationField.fieldId]: []
+    })
+    await expectJimoCode(
+      engine.updateField({
+        baseId: strict.baseId,
+        tableId: strict.tableId,
+        fieldId: strict.relationField.fieldId,
+        definition: {
+          ...relationDefinition(
+            strict.target.tableId,
+            strict.labelField.fieldId,
+            'RESTRICT',
+            'SINGLE'
+          ),
+          nullable: false
+        } as FieldDefinition
+      }),
+      'INVALID_SCHEMA'
+    )
+    expect((await engine.getRecord(strict.baseId, strict.tableId, strictSource.id)).fields[strict.relationField.fieldId]).toEqual([])
+
+    const loose = await createRelationFixture(engine, 'RESTRICT', 'MULTIPLE', true)
+    const looseSource = await createRecord(engine, loose, {
+      [loose.titleField.fieldId]: 'empty loose',
+      [loose.relationField.fieldId]: []
+    })
+    await engine.updateField({
+      baseId: loose.baseId,
+      tableId: loose.tableId,
+      fieldId: loose.relationField.fieldId,
+      definition: relationDefinition(
+        loose.target.tableId,
+        loose.labelField.fieldId,
+        'RESTRICT',
+        'SINGLE'
+      )
+    })
+    expect((await engine.getRecord(loose.baseId, loose.tableId, looseSource.id)).fields[loose.relationField.fieldId]).toBeNull()
+  })
+})
+
+describe('TableEngine query regression guards', () => {
+  it('rejects mismatched TypedQueryValue types and fields', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const textField = await addField(engine, fixture, 'Text', 'short_text')
+    const integerField = await addField(engine, fixture, 'Integer', 'integer')
+    const booleanField = await addField(engine, fixture, 'Boolean', 'boolean')
+    const multiField = await addField(engine, fixture, 'Multi', 'multi_select', {
+      definition: {
+        type: 'multi_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const decimalField = await addField(engine, fixture, 'Decimal', 'decimal')
+    const dateField = await addField(engine, fixture, 'Date', 'date')
+    await createRecord(engine, fixture, {
+      [textField.fieldId]: 'hello',
+      [integerField.fieldId]: 7,
+      [booleanField.fieldId]: true,
+      [multiField.fieldId]: ['open'],
+      [decimalField.fieldId]: 1.5,
+      [dateField.fieldId]: '2026-01-02'
+    })
+
+    const invalidRequests: Array<RecordQueryRequest> = [
+      { filter: filter(textField.fieldId, 'EQ', { type: 'BOOLEAN', value: 'hello' }) },
+      {
+        filter: filter(textField.fieldId, 'EQ', {
+          type: 'NOT_A_TYPE',
+          value: 'hello'
+        } as unknown as TypedQueryValue)
+      },
+      { filter: filter(integerField.fieldId, 'EQ', { type: 'INTEGER', value: 1.5 }) },
+      {
+        filter: filter(booleanField.fieldId, 'EQ', {
+          type: 'BOOLEAN',
+          value: 1 as unknown as boolean
+        })
+      },
+      { filter: filter(integerField.fieldId, 'EQ', { type: 'STRING', value: '7' }) },
+      { filter: filter(multiField.fieldId, 'EQ', { type: 'STRING', value: 'open' }) },
+      { filter: filter(textField.fieldId, 'STARTS_WITH', { type: 'INTEGER', value: 1 }) },
+      {
+        filter: filter(multiField.fieldId, 'CONTAINS', {
+          type: 'STRING_ARRAY',
+          value: ['open', 1 as unknown as string]
+        })
+      },
+      { filter: filter(dateField.fieldId, 'EQ', stringValue('2026-01-02')) }
+    ]
+    for (const request of invalidRequests) {
+      await expectJimoCode(
+        engine.queryRecords(fixture.baseId, fixture.tableId, request),
+        'INVALID_QUERY'
+      )
+    }
+
+    const relationFx = await createRelationFixture(engine, 'RESTRICT')
+    const target = await createRecord(engine, relationFx.target, {
+      [relationFx.labelField.fieldId]: 'Target'
+    })
+    await createRecord(engine, relationFx, {
+      [relationFx.titleField.fieldId]: 'Source',
+      [relationFx.relationField.fieldId]: target.id
+    })
+    await expectJimoCode(
+      engine.queryRecords(relationFx.baseId, relationFx.tableId, {
+        filter: filter(relationFx.relationField.fieldId, 'EQ', {
+          type: 'STRING',
+          value: target.id
+        })
+      }),
+      'INVALID_QUERY'
+    )
+
+    expect(
+      (
+        await engine.queryRecords(fixture.baseId, fixture.tableId, {
+          filter: filter(integerField.fieldId, 'EQ', { type: 'INTEGER', value: 7 })
+        })
+      ).totalCount
+    ).toBe(1)
+    expect(
+      (
+        await engine.queryRecords(fixture.baseId, fixture.tableId, {
+          filter: filter(textField.fieldId, 'EQ', stringValue('hello'))
+        })
+      ).totalCount
+    ).toBe(1)
+    expect(
+      (
+        await engine.queryRecords(fixture.baseId, fixture.tableId, {
+          filter: filter(multiField.fieldId, 'CONTAINS', stringValue('open'))
+        })
+      ).totalCount
+    ).toBe(1)
+    expect(
+      (
+        await engine.queryRecords(fixture.baseId, fixture.tableId, {
+          filter: filter(decimalField.fieldId, 'EQ', { type: 'DECIMAL', value: '1.50' })
+        })
+      ).totalCount
+    ).toBe(1)
+    expect(
+      (
+        await engine.queryRecords(fixture.baseId, fixture.tableId, {
+          filter: filter(dateField.fieldId, 'EQ', { type: 'DATE', value: '2026-01-02' })
+        })
+      ).totalCount
+    ).toBe(1)
+  })
+
+  it('rejects a 20000-level filter without a stack overflow', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const textField = await addField(engine, fixture, 'Text', 'short_text')
+    await createRecord(engine, fixture, { [textField.fieldId]: 'hello' })
+
+    let deep: QueryFilterNode = { kind: 'matchAll' }
+    for (let level = 0; level < 20_000; level += 1) {
+      deep = { kind: 'and', children: [deep] }
+    }
+    const error = await engine
+      .queryRecords(fixture.baseId, fixture.tableId, { filter: deep })
+      .then(
+        () => null,
+        (reason: unknown) => reason
+      )
+    expect(error).toMatchObject({ code: 'INVALID_QUERY' })
+    expect((error as Error).message).toMatch(/depth/i)
+  })
+})
+
+describe('TableEngine constructor cleanup regressions', () => {
+  it('closes the database handle when initialization fails', async () => {
+    const directory = createTempDirectory()
+    const databasePath = join(directory, 'future-schema.sqlite')
+    const seed = new SyncDatabase(databasePath)
+    seed.exec(`
+      CREATE TABLE jt_meta (
+        meta_key TEXT PRIMARY KEY,
+        meta_value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `)
+    seed.run(
+      'INSERT INTO jt_meta (meta_key, meta_value, updated_at) VALUES (?, ?, ?)',
+      'catalog_schema_version',
+      '999',
+      new Date().toISOString()
+    )
+    seed.close()
+
+    const before = countOpenFileDescriptors()
+    expect(() => new TableEngine({ databasePath })).toThrowError(/newer than supported/i)
+    const after = countOpenFileDescriptors()
+    if (process.platform === 'linux') {
+      expect(after).toBe(before)
+    }
+
+    const repair = new SyncDatabase(databasePath)
+    repair.run("UPDATE jt_meta SET meta_value = '1' WHERE meta_key = 'catalog_schema_version'")
+    repair.close()
+    const recovered = createEngine(databasePath)
+    expect(await recovered.listBases()).toEqual([])
+
+    const brokenPath = join(directory, 'broken-catalog.sqlite')
+    const brokenSeed = new SyncDatabase(brokenPath)
+    brokenSeed.exec('CREATE TABLE jt_meta (meta_key TEXT PRIMARY KEY)')
+    brokenSeed.close()
+    const beforeBroken = countOpenFileDescriptors()
+    expect(() => new TableEngine({ databasePath: brokenPath })).toThrow()
+    if (process.platform === 'linux') {
+      expect(countOpenFileDescriptors()).toBe(beforeBroken)
+    }
+  })
+})
+
+describe('TableEngine backup physical integrity regressions', () => {
+  it('rejects backups whose catalog references missing physical structures', async () => {
+    const directory = createTempDirectory()
+    const target = createEngine(join(directory, 'target.sqlite'))
+    await target.createBase({ displayName: 'SURVIVOR' })
+
+    const createSource = async (name: string) => {
+      const source = createEngine(join(directory, `${name}.sqlite`))
+      const base = await source.createBase({ displayName: name })
+      const table = await source.createTable({ baseId: base.baseId, displayName: 'Data' })
+      const fixture: BaseTableFixture = { baseId: base.baseId, tableId: table.tableId }
+      const title = await addField(source, fixture, 'Title', 'short_text')
+      const code = await addField(source, fixture, 'Code', 'short_text', { unique: true })
+      await createRecord(source, fixture, {
+        [title.fieldId]: 'row',
+        [code.fieldId]: 'unique-value'
+      })
+      return { source, fixture, title, code }
+    }
+
+    const missingTable = await createSource('missing-table')
+    missingTable.source.database.exec(
+      `DROP TABLE "${toPhysicalTableName(missingTable.fixture.tableId)}"`
+    )
+    await expectImportInvalid(target.importBackup(missingTable.source.databasePath), 'no physical table')
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+
+    const missingColumn = await createSource('missing-column')
+    missingColumn.source.database.exec(
+      `ALTER TABLE "${toPhysicalTableName(missingColumn.fixture.tableId)}" DROP COLUMN "${toPhysicalColumnName(missingColumn.title.fieldId)}"`
+    )
+    await expectImportInvalid(
+      target.importBackup(missingColumn.source.databasePath),
+      'missing a field column'
+    )
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+
+    const missingSystemColumn = await createSource('missing-system-column')
+    missingSystemColumn.source.database.exec(
+      `ALTER TABLE "${toPhysicalTableName(missingSystemColumn.fixture.tableId)}" DROP COLUMN "_created_at"`
+    )
+    await expectImportInvalid(
+      target.importBackup(missingSystemColumn.source.databasePath),
+      'missing a system column'
+    )
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+
+    const badDefinition = await createSource('bad-definition')
+    badDefinition.source.database.run(
+      'UPDATE jt_fields SET definition_json = ? WHERE field_id = ?',
+      'null',
+      badDefinition.title.fieldId
+    )
+    await expectImportInvalid(
+      target.importBackup(badDefinition.source.databasePath),
+      'does not satisfy FieldDefinition'
+    )
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+
+    const missingIndex = await createSource('missing-index')
+    missingIndex.source.database.exec(
+      `DROP INDEX "${uniqueFieldIndexName(missingIndex.fixture.tableId, missingIndex.code.fieldId)}"`
+    )
+    await expectImportInvalid(
+      target.importBackup(missingIndex.source.databasePath),
+      'missing a required unique index'
+    )
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+
+    const compositeIndex = await createSource('composite-index')
+    const compositeName = uniqueFieldIndexName(
+      compositeIndex.fixture.tableId,
+      compositeIndex.code.fieldId
+    )
+    compositeIndex.source.database.exec(`DROP INDEX "${compositeName}"`)
+    compositeIndex.source.database.exec(
+      `CREATE UNIQUE INDEX "${compositeName}"
+       ON "${toPhysicalTableName(compositeIndex.fixture.tableId)}"
+       ("${toPhysicalColumnName(compositeIndex.code.fieldId)}", "_id")
+       WHERE "_deleted_at" IS NULL`
+    )
+    await expectImportInvalid(
+      target.importBackup(compositeIndex.source.databasePath),
+      'invalid definition'
+    )
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+
+    const wrongPredicate = await createSource('wrong-partial-index')
+    const wrongPredicateName = uniqueFieldIndexName(
+      wrongPredicate.fixture.tableId,
+      wrongPredicate.code.fieldId
+    )
+    wrongPredicate.source.database.exec(`DROP INDEX "${wrongPredicateName}"`)
+    wrongPredicate.source.database.exec(
+      `CREATE UNIQUE INDEX "${wrongPredicateName}"
+       ON "${toPhysicalTableName(wrongPredicate.fixture.tableId)}"
+       ("${toPhysicalColumnName(wrongPredicate.code.fieldId)}")
+       WHERE 0`
+    )
+    await expectImportInvalid(
+      target.importBackup(wrongPredicate.source.databasePath),
+      'invalid definition'
+    )
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+
+    const fullIndex = await createSource('full-unique-index')
+    const fullIndexName = uniqueFieldIndexName(fullIndex.fixture.tableId, fullIndex.code.fieldId)
+    fullIndex.source.database.exec(`DROP INDEX "${fullIndexName}"`)
+    fullIndex.source.database.exec(
+      `CREATE UNIQUE INDEX "${fullIndexName}"
+       ON "${toPhysicalTableName(fullIndex.fixture.tableId)}"
+       ("${toPhysicalColumnName(fullIndex.code.fieldId)}")`
+    )
+    await expectImportInvalid(
+      target.importBackup(fullIndex.source.databasePath),
+      'invalid definition'
+    )
+
+    expect((await target.listBases()).map((item) => item.displayName)).toEqual(['SURVIVOR'])
+    expect(readdirSync(directory).filter((name) => name.includes('.import-staging-'))).toEqual([])
+    await target.createBase({ displayName: 'STILL_WRITABLE' })
+    expect(await target.listBases()).toHaveLength(2)
+  })
+})
+
+describe('TableEngine destination connection ownership regressions', () => {
+  it('rejects import when an idle second connection owns the target database', async () => {
+    const directory = createTempDirectory()
+    const target = createEngine(join(directory, 'target.sqlite'))
+    await target.createBase({ displayName: 'SURVIVOR' })
+    const source = createEngine(join(directory, 'source.sqlite'))
+    await source.createBase({ displayName: 'NEW' })
+
+    const other = new SyncDatabase(target.databasePath)
+    try {
+      other.get('SELECT base_id FROM jt_bases LIMIT 1')
+      await expectJimoCode(target.importBackup(source.databasePath), 'STORAGE_ERROR')
+
+      other.run(
+        `INSERT INTO jt_bases (base_id, display_name, schema_version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        'base_committed_external',
+        'EXTERNAL_COMMITTED',
+        1,
+        new Date().toISOString(),
+        new Date().toISOString()
+      )
+      expect(
+        (await target.listBases()).map((item) => item.displayName).sort()
+      ).toEqual(['EXTERNAL_COMMITTED', 'SURVIVOR'])
+      await target.createBase({ displayName: 'TARGET_WRITES' })
+    } finally {
+      other.close()
+    }
+
+    target.close()
+    const reopened = createEngine(target.databasePath)
+    expect(
+      (await reopened.listBases()).map((item) => item.displayName).sort()
+    ).toEqual(['EXTERNAL_COMMITTED', 'SURVIVOR', 'TARGET_WRITES'])
+    expect(String(reopened.database.pragmaValue('integrity_check'))).toBe('ok')
+  })
+})
+
+describe('TableEngine restore dependency regressions', () => {
+  it('rejects restoring a source table while its target table is still trashed', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'RESTRICT')
+    await engine.softDeleteTable(fx.baseId, fx.tableId)
+    await engine.softDeleteTable(fx.target.baseId, fx.target.tableId)
+
+    const before = await engine.catalog.getTable(fx.baseId, fx.tableId, { includeDeleted: true })
+    await expectJimoCode(engine.restoreTable(fx.baseId, fx.tableId), 'RELATION_RESTRICTED')
+    const after = await engine.catalog.getTable(fx.baseId, fx.tableId, { includeDeleted: true })
+    expect(after.deletedAt).not.toBeNull()
+    expect(after.schemaVersion).toBe(before.schemaVersion)
+
+    await engine.restoreTable(fx.target.baseId, fx.target.tableId)
+    const restored = await engine.restoreTable(fx.baseId, fx.tableId)
+    expect(restored.deletedAt).toBeNull()
+    expect((await engine.getBaseSchema(fx.baseId)).tables).toHaveLength(2)
+  })
+
+  it('restores MULTIPLE relation records with a legal empty array', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'RESTRICT', 'MULTIPLE', false)
+    const record = await createRecord(engine, fx, {
+      [fx.titleField.fieldId]: 'empty multiple',
+      [fx.relationField.fieldId]: []
+    })
+    expect(record.fields[fx.relationField.fieldId]).toEqual([])
+    await engine.commitChangeSet(fx.baseId, fx.tableId, {
+      operations: [{ kind: 'DELETE', recordId: record.id, expectedVersion: 1 }]
+    })
+    const restored = await engine.commitChangeSet(fx.baseId, fx.tableId, {
+      operations: [{ kind: 'RESTORE', recordId: record.id, expectedVersion: 2 }]
+    })
+    expect(restored.records[0]?.fields[fx.relationField.fieldId]).toEqual([])
+    expect(restored.records[0]?.version).toBe(3)
+  })
+})
+
+describe('TableEngine backup', () => {
+  it('exports and restores a workspace snapshot', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const titleField = await addField(engine, fixture, 'Title', 'short_text')
+    const record = await createRecord(engine, fixture, { [titleField.fieldId]: 'persisted' })
+    const backupPath = join(
+      temporaryDirectories[temporaryDirectories.length - 1] as string,
+      'backup',
+      'workspace.jimo.sqlite'
+    )
+
+    const exported = await engine.exportBackup(backupPath)
+    expect(exported.exportedPath).toBe(backupPath)
+    await engine.createBase({ displayName: 'Added after backup' })
+    expect(await engine.listBases()).toHaveLength(2)
+
+    const restored = await engine.importBackup(backupPath)
+    expect(restored.restoredBasesCount).toBe(1)
+    expect(await engine.listBases()).toHaveLength(1)
+    expect((await engine.getRecord(fixture.baseId, fixture.tableId, record.id)).fields[titleField.fieldId]).toBe(
+      'persisted'
+    )
+
+    const afterImport = await engine.createBase({ displayName: 'Works after import' })
+    expect(afterImport.displayName).toBe('Works after import')
+  })
+
+  it('rejects unsafe or invalid backup operations', async () => {
+    const engine = createEngine()
+    await engine.createBase({ displayName: 'Base' })
+    await expectJimoCode(engine.exportBackup(engine.databasePath), 'STORAGE_ERROR')
+    await expectJimoCode(
+      engine.importBackup(join(temporaryDirectories[temporaryDirectories.length - 1] as string, 'missing.sqlite')),
+      'NOT_FOUND'
+    )
+    const brokenPath = join(
+      temporaryDirectories[temporaryDirectories.length - 1] as string,
+      'broken.jimo.sqlite'
+    )
+    writeFileSync(brokenPath, 'not a sqlite database')
+    await expectJimoCode(engine.importBackup(brokenPath), 'IMPORT_INVALID')
+
+    const randomDatabasePath = join(
+      temporaryDirectories[temporaryDirectories.length - 1] as string,
+      'random.jimo.sqlite'
+    )
+    const randomDatabase = new SyncDatabase(randomDatabasePath)
+    randomDatabase.exec('CREATE TABLE unrelated (value TEXT)')
+    randomDatabase.close()
+    await expectJimoCode(engine.importBackup(randomDatabasePath), 'IMPORT_INVALID')
+    expect(await engine.listBases()).toHaveLength(1)
+    expect(
+      engine.database.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", 'jt_bases')
+    ).toBeDefined()
+  })
+})
+
+describe('TableEngine physical table cleanup', () => {
+  it('drops physical tables when purging and when deleting a base', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const physicalName = toPhysicalTableName(fixture.tableId)
+    expect(
+      engine.database.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", physicalName)
+    ).toBeDefined()
+    await engine.purgeTable(fixture.baseId, fixture.tableId)
+    expect(
+      engine.database.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", physicalName)
+    ).toBeUndefined()
+
+    const second = await createBaseWithTable(engine, 'Second', 'Table two')
+    await engine.deleteBase(second.baseId)
+    expect(
+      engine.database.get(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        toPhysicalTableName(second.tableId)
+      )
+    ).toBeUndefined()
+  })
+})
