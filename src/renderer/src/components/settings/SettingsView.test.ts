@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance/appearance-settings-types'
-import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
+import type {
+  DetectedMcpClientStatus,
+  RuntimeStatusSnapshot,
+} from '@shared/runtime-config/access-config-types'
 import { presetsForBase } from '../../appearance/theme-preset-catalog'
 import {
   SETTINGS_CATALOG_ITEMS,
@@ -141,6 +144,51 @@ const components = {
   'a-input': InputStub,
 }
 
+function mcpClientsFixture(): DetectedMcpClientStatus[] {
+  return [
+    {
+      agentId: 'qwen-code',
+      displayName: 'Qwen Code',
+      configPath: '/home/user/.qwen/settings.json',
+      configFileExists: false,
+      installed: false,
+      detected: false,
+    },
+    {
+      agentId: 'dsh',
+      displayName: 'DeepSeek Harness',
+      configPath: '/home/user/.dsh/cordis.patch.yml',
+      configFileExists: true,
+      installed: true,
+      detected: true,
+    },
+    {
+      agentId: 'cursor',
+      displayName: 'Cursor',
+      configPath: '/home/user/.cursor/mcp.json',
+      configFileExists: true,
+      installed: false,
+      detected: true,
+    },
+    {
+      agentId: 'kimi-code',
+      displayName: 'Kimi Code',
+      configPath: '/home/user/.kimi-code/mcp.json',
+      configFileExists: false,
+      installed: false,
+      detected: true,
+    },
+    {
+      agentId: 'trae',
+      displayName: 'Trae',
+      configPath: '/home/user/.trae/mcp.json',
+      configFileExists: false,
+      installed: false,
+      detected: false,
+    },
+  ]
+}
+
 interface MountOverrides {
   runtimeStatus?: RuntimeStatusSnapshot
   isElectron?: boolean
@@ -189,6 +237,22 @@ function navItem(wrapper: VueWrapper, label: string) {
   return item
 }
 
+function stubClipboardWriteText(): ReturnType<typeof vi.fn> {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  })
+  return writeText
+}
+
+function stubClipboardDenial(): void {
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: vi.fn().mockRejectedValue(new Error('clipboard denied')) },
+  })
+}
+
 function visibleBanner(wrapper: VueWrapper, tone: 'error' | 'success'): string {
   return wrapper
     .findAll(`.settings-banner.${tone}, .section-banner.${tone}`)
@@ -201,6 +265,10 @@ async function openBackupModal(wrapper: VueWrapper): Promise<void> {
   await wrapper.find('button.settings-action').trigger('click')
   await nextTick()
 }
+
+afterEach(() => {
+  Reflect.deleteProperty(navigator, 'clipboard')
+})
 
 beforeEach(() => {
   document.body.innerHTML = ''
@@ -353,6 +421,17 @@ describe('SettingsView', () => {
   it('updates theme mode, slot presets and left sidebar tint', async () => {
     const { wrapper, updateAppearance } = mountView()
     const themeGroup = wrapper.find('[role="radiogroup"][aria-label="主题模式"]')
+    const themeRadios = themeGroup.findAll('[role="radio"]')
+    const downEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowDown',
+      bubbles: true,
+      cancelable: true,
+    })
+    themeRadios[0]?.element.dispatchEvent(downEvent)
+    await nextTick()
+    expect(downEvent.defaultPrevented).toBe(true)
+    expect(updateAppearance).toHaveBeenCalledWith({ theme: 'light' })
+
     const darkOption = themeGroup
       .findAll('[role="radio"]')
       .find((option) => option.text() === '深色')
@@ -403,6 +482,414 @@ describe('SettingsView', () => {
     await remove.trigger('click')
     await flushPromises()
     expect(fakeApi.removeMcpClientConfig).toHaveBeenCalledWith('claude-code')
+    wrapper.unmount()
+  })
+
+  it('filters MCP clients by the detected tab and ranks configured clients first', async () => {
+    const { wrapper } = mountView({
+      runtimeStatus: statusSnapshot({ mcpClients: mcpClientsFixture() }),
+    })
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    const tablist = wrapper.find(
+      '#settings-group-mcp-clients [role="tablist"][aria-label="MCP 客户端筛选"]'
+    )
+    expect(tablist.exists()).toBe(true)
+    const tabs = wrapper.findAll('#settings-group-mcp-clients [role="tab"]')
+    expect(tabs.map((tab) => tab.text())).toEqual(['全部 (5)', '已检测 (3)'])
+    expect(tabs[0]?.attributes('aria-selected')).toBe('true')
+    expect(tabs[1]?.attributes('aria-selected')).toBe('false')
+    expect(tabs[0]?.attributes('aria-controls')).toBe('settings-mcp-clients-panel')
+    expect(tabs[1]?.attributes('aria-controls')).toBe('settings-mcp-clients-panel')
+    expect(tabs[0]?.attributes('aria-checked')).toBeUndefined()
+
+    const panel = wrapper.find('#settings-mcp-clients-panel')
+    expect(panel.exists()).toBe(true)
+    expect(panel.attributes('role')).toBe('tabpanel')
+    expect(panel.attributes('aria-labelledby')).toBe('settings-mcp-client-filter-all')
+    expect(panel.findAll('.settings-row[id^="setting-mcp-client-"]')).toHaveLength(5)
+
+    const allRowIds = panel
+      .findAll('.settings-row[id^="setting-mcp-client-"]')
+      .map((row) => row.attributes('id'))
+    expect(allRowIds).toEqual([
+      'setting-mcp-client-dsh',
+      'setting-mcp-client-cursor',
+      'setting-mcp-client-kimi-code',
+      'setting-mcp-client-qwen-code',
+      'setting-mcp-client-trae',
+    ])
+
+    const installedPill = wrapper.find('#setting-mcp-client-dsh .status-pill')
+    expect(installedPill.text()).toBe('已配置')
+    expect(installedPill.attributes('data-installed')).toBe('true')
+    const installedDot = installedPill.find('.status-dot')
+    expect(installedDot.exists()).toBe(true)
+    expect(installedDot.attributes('aria-hidden')).toBe('true')
+    const detectedPill = wrapper.find('#setting-mcp-client-cursor .status-pill')
+    expect(detectedPill.text()).toBe('已检测')
+    expect(detectedPill.attributes('data-detected')).toBe('true')
+    expect(detectedPill.find('.status-dot').exists()).toBe(true)
+    expect(wrapper.find('#setting-mcp-client-trae .status-pill').text()).toBe('未配置')
+    expect(wrapper.find('#setting-mcp-client-trae .status-dot').exists()).toBe(true)
+
+    await tabs[1]?.trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('#settings-group-mcp-clients [role="tab"]')[1]?.attributes('aria-selected')).toBe(
+      'true'
+    )
+    expect(wrapper.find('#settings-mcp-clients-panel').attributes('aria-labelledby')).toBe(
+      'settings-mcp-client-filter-detected'
+    )
+    const detectedRowIds = wrapper
+      .findAll('#settings-mcp-clients-panel .settings-row[id^="setting-mcp-client-"]')
+      .map((row) => row.attributes('id'))
+    expect(detectedRowIds).toEqual([
+      'setting-mcp-client-dsh',
+      'setting-mcp-client-cursor',
+      'setting-mcp-client-kimi-code',
+    ])
+    expect(wrapper.find('#setting-mcp-client-qwen-code').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps roving tabindex and arrow-key navigation on the MCP filter tabs', async () => {
+    const { wrapper } = mountView({
+      runtimeStatus: statusSnapshot({ mcpClients: mcpClientsFixture() }),
+    })
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    const tabs = wrapper.findAll('#settings-group-mcp-clients [role="tab"]')
+    expect(tabs[0]?.attributes('tabindex')).toBe('0')
+    expect(tabs[1]?.attributes('tabindex')).toBe('-1')
+
+    // Vertical arrows belong to page scrolling while focus is in a horizontal tablist.
+    for (const key of ['ArrowDown', 'ArrowUp']) {
+      const event = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+      })
+      tabs[0]?.element.dispatchEvent(event)
+      await nextTick()
+      expect(event.defaultPrevented).toBe(false)
+      const currentTabs = wrapper.findAll('#settings-group-mcp-clients [role="tab"]')
+      expect(currentTabs[0]?.attributes('aria-selected')).toBe('true')
+      expect(currentTabs[1]?.attributes('aria-selected')).toBe('false')
+    }
+
+    await tabs[0]?.trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    const movedTabs = wrapper.findAll('#settings-group-mcp-clients [role="tab"]')
+    expect(movedTabs[0]?.attributes('aria-selected')).toBe('false')
+    expect(movedTabs[0]?.attributes('tabindex')).toBe('-1')
+    expect(movedTabs[1]?.attributes('aria-selected')).toBe('true')
+    expect(movedTabs[1]?.attributes('tabindex')).toBe('0')
+    expect(document.activeElement).toBe(movedTabs[1]?.element)
+    expect(wrapper.find('#settings-mcp-clients-panel').attributes('aria-labelledby')).toBe(
+      'settings-mcp-client-filter-detected'
+    )
+    wrapper.unmount()
+  })
+
+  it('hints how to switch back when the detected tab is empty', async () => {
+    const clients = mcpClientsFixture().map((client) => ({
+      ...client,
+      installed: false,
+      detected: false,
+      configFileExists: false,
+    }))
+    const { wrapper } = mountView({
+      runtimeStatus: statusSnapshot({ mcpClients: clients }),
+    })
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    const tabs = wrapper.findAll('#settings-group-mcp-clients [role="tab"]')
+    expect(tabs[1]?.text()).toBe('已检测 (0)')
+    await tabs[1]?.trigger('click')
+    await nextTick()
+    expect(wrapper.find('#settings-mcp-clients-panel').attributes('role')).toBe('tabpanel')
+    expect(wrapper.find('#settings-mcp-clients-panel').attributes('tabindex')).toBe('0')
+    expect(wrapper.find('#setting-mcp-clients-detected-empty').exists()).toBe(true)
+    expect(wrapper.find('#setting-mcp-clients-detected-empty').text()).toContain('切换到「全部」')
+    expect(wrapper.find('.settings-row[id^="setting-mcp-client-"]').exists()).toBe(false)
+
+    await tabs[0]?.trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('.settings-row[id^="setting-mcp-client-"]')).toHaveLength(5)
+    expect(wrapper.find('#setting-mcp-clients-detected-empty').exists()).toBe(false)
+    expect(wrapper.find('#settings-mcp-clients-panel').attributes('tabindex')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('injects and removes domestic MCP client configs', async () => {
+    const { wrapper } = mountView({
+      runtimeStatus: statusSnapshot({ mcpClients: mcpClientsFixture() }),
+    })
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    await wrapper.find('button[aria-label="注入 Qwen Code MCP 配置"]').trigger('click')
+    await flushPromises()
+    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('qwen-code')
+
+    await wrapper.find('button[aria-label="移除 DeepSeek Harness MCP 配置"]').trigger('click')
+    await flushPromises()
+    expect(fakeApi.removeMcpClientConfig).toHaveBeenCalledWith('dsh')
+    wrapper.unmount()
+  })
+
+  it('injects workbuddy and explains the restart and trust steps', async () => {
+    const clients: DetectedMcpClientStatus[] = [
+      ...mcpClientsFixture(),
+      {
+        agentId: 'workbuddy',
+        displayName: 'WorkBuddy',
+        configPath: '/home/user/.workbuddy/mcp.json',
+        configFileExists: true,
+        installed: false,
+        detected: true,
+      },
+    ]
+    const { wrapper } = mountView({ runtimeStatus: statusSnapshot({ mcpClients: clients }) })
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    const inject = wrapper.find('button[aria-label="注入 WorkBuddy MCP 配置"]')
+    expect(inject.exists()).toBe(true)
+    await inject.trigger('click')
+    await flushPromises()
+
+    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('workbuddy')
+    const notice = visibleBanner(wrapper, 'success')
+    expect(notice).toContain('WorkBuddy 配置已注入')
+    expect(notice).toContain('请重启 WorkBuddy')
+    expect(notice).toContain('信任启用')
+    wrapper.unmount()
+  })
+
+  it('copies the domestic office Streamable HTTP and stdio guides', async () => {
+    const writeText = stubClipboardWriteText()
+    const { wrapper } = mountView()
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    const officeGroup = wrapper.find('#settings-group-mcp-office')
+    expect(officeGroup.exists()).toBe(true)
+    expect(officeGroup.text()).toContain('国内办公智能体快捷接入')
+    const doubaoRow = wrapper.find('#setting-mcp-office-doubao')
+    expect(doubaoRow.text()).toContain('插件·技能·伙伴 → 添加自定义连接器')
+    expect(doubaoRow.text()).toContain('Streamable HTTP 并填入服务地址')
+    expect(doubaoRow.text()).toContain('复制服务地址')
+    expect(doubaoRow.text()).toContain('复制 JSON 配置')
+    expect(wrapper.find('#setting-mcp-office-qwenwork').text()).toContain(
+      '扩展 → 连接器 → + 添加'
+    )
+
+    await wrapper
+      .find('button[aria-label="复制豆包办公 Streamable HTTP 地址"]')
+      .trigger('click')
+    await flushPromises()
+    expect(writeText.mock.calls[0]?.[0]).toBe('http://127.0.0.1:18420/mcp')
+    expect(visibleBanner(wrapper, 'success')).toContain('豆包办公服务地址已复制')
+
+    await wrapper
+      .find('button[aria-label="复制豆包办公 Streamable HTTP 配置"]')
+      .trigger('click')
+    await flushPromises()
+    const doubaoText = writeText.mock.calls[1]?.[0] as string
+    expect(doubaoText).toContain('"type": "streamable-http"')
+    expect(JSON.parse(doubaoText)).toEqual({
+      mcpServers: { jimotable: { type: 'streamable-http', url: 'http://127.0.0.1:18420/mcp' } },
+    })
+    expect(visibleBanner(wrapper, 'success')).toContain('豆包办公 HTTP 配置已复制')
+
+    await wrapper
+      .find('button[aria-label="复制千问办公 Streamable HTTP 配置"]')
+      .trigger('click')
+    await flushPromises()
+    const qwenHttpText = writeText.mock.calls[2]?.[0] as string
+    expect(qwenHttpText).toContain('"type": "streamable-http"')
+    expect(qwenHttpText).toBe(doubaoText)
+    expect(visibleBanner(wrapper, 'success')).toContain('千问办公 HTTP 配置已复制')
+
+    await wrapper.find('button[aria-label="复制千问办公 stdio 配置"]').trigger('click')
+    await flushPromises()
+    const qwenStdioText = writeText.mock.calls[3]?.[0] as string
+    expect(qwenStdioText).not.toContain('streamable-http')
+    expect(JSON.parse(qwenStdioText)).toEqual({
+      mcpServers: { jimotable: { command: 'jimotable', args: ['mcp'] } },
+    })
+    expect(visibleBanner(wrapper, 'success')).toContain('千问办公 stdio 配置已复制')
+    expect(visibleBanner(wrapper, 'success')).not.toContain('请先开启')
+    wrapper.unmount()
+  })
+
+  it('uses the LAN MCP URL and access-key header in the remote view', async () => {
+    const writeText = stubClipboardWriteText()
+    const status = statusSnapshot({ userDataDir: '' })
+    status.accessConfig = {
+      ...status.accessConfig,
+      lanAccessKeyEnabled: true,
+      mcpHttpEnabled: false,
+    }
+    const { wrapper } = mountView({ runtimeStatus: status })
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    await wrapper
+      .find('button[aria-label="复制豆包办公 Streamable HTTP 地址"]')
+      .trigger('click')
+    await flushPromises()
+    expect(writeText.mock.calls[0]?.[0]).toBe('http://192.168.1.10:18420/mcp')
+    expect(wrapper.find('#setting-mcp-office-doubao').text()).toContain('X-Jimo-Access-Key')
+    expect(visibleBanner(wrapper, 'success')).toContain('X-Jimo-Access-Key')
+    expect(visibleBanner(wrapper, 'success')).toContain(
+      '请先在本机桌面客户端开启 Streamable HTTP MCP 端点'
+    )
+
+    await wrapper
+      .find('button[aria-label="复制豆包办公 Streamable HTTP 配置"]')
+      .trigger('click')
+    await flushPromises()
+    const remoteJson = writeText.mock.calls[1]?.[0] as string
+    expect(remoteJson).not.toContain('127.0.0.1')
+    expect(JSON.parse(remoteJson)).toEqual({
+      mcpServers: {
+        jimotable: {
+          type: 'streamable-http',
+          url: 'http://192.168.1.10:18420/mcp',
+          headers: { 'X-Jimo-Access-Key': '<你的局域网访问口令>' },
+        },
+      },
+    })
+    expect(visibleBanner(wrapper, 'success')).toContain(
+      '豆包办公 HTTP 配置已复制（请先在本机桌面客户端开启 Streamable HTTP MCP 端点）'
+    )
+
+    const stdioButton = wrapper.find('button[aria-label="复制千问办公 stdio 配置"]')
+    expect(stdioButton.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('prefers the connected LAN origin on multi-NIC hosts and keeps remote fallback stdio disabled', async () => {
+    const originalLocation = window.location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: new URL('http://192.168.1.10:18420/web-index.html'),
+    })
+    try {
+      stubClipboardDenial()
+      const status = statusSnapshot({
+        userDataDir: '',
+        lanApiUrls: ['http://10.8.0.1:18420', 'http://192.168.1.10:18420'],
+        mcpStdioCommand: { command: '', args: [] },
+      })
+      const { wrapper } = mountView({ runtimeStatus: status })
+      await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+      await nextTick()
+
+      await wrapper
+        .find('button[aria-label="复制豆包办公 Streamable HTTP 配置"]')
+        .trigger('click')
+      await flushPromises()
+
+      const fallbackBlock = wrapper.find('#settings-group-mcp-office .code-block').text()
+      expect(fallbackBlock).toContain('http://192.168.1.10:18420/mcp')
+      expect(fallbackBlock).not.toContain('10.8.0.1')
+
+      const fallbackTabs = wrapper.findAll('#settings-group-mcp-office [role="tab"]')
+      const stdioTab = fallbackTabs.find((tab) => tab.text() === 'stdio')
+      expect(stdioTab?.attributes('disabled')).toBeDefined()
+      await stdioTab?.trigger('click')
+      await nextTick()
+      expect(wrapper.find('#settings-group-mcp-office .code-block').text()).toContain(
+        '"type": "streamable-http"'
+      )
+      wrapper.unmount()
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      })
+    }
+  })
+
+  it('guides to the manual office snippet when the clipboard is denied', async () => {
+    stubClipboardDenial()
+    const { wrapper } = mountView()
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    await wrapper
+      .find('button[aria-label="复制豆包办公 Streamable HTTP 配置"]')
+      .trigger('click')
+    await flushPromises()
+
+    expect(visibleBanner(wrapper, 'error')).toContain(
+      '浏览器未授权剪贴板访问，请在下方手动配置片段中选择复制'
+    )
+    expect(visibleBanner(wrapper, 'success')).toBe('')
+    expect(wrapper.find('#settings-group-mcp-office .code-block').text()).toContain(
+      '"type": "streamable-http"'
+    )
+    // The shared tab switches so the manual protocol snippet shows the same transport.
+    expect(wrapper.find('#settings-group-mcp-protocol .code-block').text()).toContain(
+      '"type": "streamableHttp"'
+    )
+    wrapper.unmount()
+  })
+
+  it('jumps Doubao and QwenWork office searches to the office group', async () => {
+    const selectSection = vi.fn()
+    const { wrapper } = mountView({}, { onSelectSection: selectSection })
+    const input = wrapper.find<HTMLInputElement>('.settings-search-input')
+
+    for (const term of ['豆包办公', '千问办公']) {
+      await input.setValue(term)
+      await nextTick()
+      const results = wrapper.findAll('.settings-result')
+      expect(results[0]?.text()).toContain('国内办公智能体快捷接入')
+      await results[0]?.trigger('click')
+      await flushPromises()
+      expect(selectSection).toHaveBeenCalledWith('mcp')
+      expect(
+        document.getElementById('settings-group-mcp-office')?.classList.contains(
+          'settings-anchor-highlight'
+        )
+      ).toBe(true)
+    }
+
+    await input.setValue('workbuddy')
+    await nextTick()
+    expect(wrapper.findAll('.settings-result')[0]?.text()).toContain('本机 AI 客户端一键接入')
+    wrapper.unmount()
+  })
+
+  it('reminds to enable the HTTP endpoint when copying an office config while it is off', async () => {
+    const writeText = stubClipboardWriteText()
+    const status = statusSnapshot()
+    status.accessConfig = { ...status.accessConfig, mcpHttpEnabled: false }
+    const { wrapper } = mountView({ runtimeStatus: status })
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+
+    await wrapper
+      .find('button[aria-label="复制豆包办公 Streamable HTTP 配置"]')
+      .trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledTimes(1)
+    expect(visibleBanner(wrapper, 'success')).toContain(
+      '豆包办公 HTTP 配置已复制（请先开启上方 Streamable HTTP MCP 端点）'
+    )
+
+    await wrapper.find('button[aria-label="复制千问办公 stdio 配置"]').trigger('click')
+    await flushPromises()
+    expect(visibleBanner(wrapper, 'success')).toContain('千问办公 stdio 配置已复制')
+    expect(visibleBanner(wrapper, 'success')).not.toContain('请先开启')
     wrapper.unmount()
   })
 

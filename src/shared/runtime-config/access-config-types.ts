@@ -1,9 +1,18 @@
 export const MCP_CLIENT_AGENTS = [
+  'workbuddy',
   'claude-code',
   'codex',
   'cursor',
   'opencode',
-  'antigravity'
+  'antigravity',
+  'qwen-code',
+  'kimi-code',
+  'dsh',
+  'trae',
+  'qoder',
+  'codebuddy',
+  'iflow',
+  'openclaw'
 ] as const
 
 export type McpClientAgentId = (typeof MCP_CLIENT_AGENTS)[number]
@@ -14,6 +23,7 @@ export interface DetectedMcpClientStatus {
   configPath: string
   configFileExists: boolean
   installed: boolean
+  detected?: boolean
 }
 
 export interface LocalAccessConfig {

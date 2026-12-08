@@ -212,7 +212,7 @@ export class BackendCore implements JimoBackendApi {
   private pendingPortOverride: number | undefined
 
   constructor(options: BackendCoreOptions = {}) {
-    this.version = options.version ?? '0.1.0'
+    this.version = options.version ?? '0.1.1'
     this.userDataDir = resolve(
       options.userDataDir ?? process.env.JIMO_USER_DATA_DIR ?? defaultUserDataDir()
     )

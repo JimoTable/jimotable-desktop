@@ -173,8 +173,18 @@ export const SETTINGS_CATALOG_ITEMS: readonly SettingsCatalogItem[] = [
     sectionId: 'mcp',
     anchorId: 'settings-group-mcp-clients',
     title: '本机 AI 客户端一键接入',
-    description: 'Claude Code、Codex、Cursor 等客户端配置',
-    keywords: 'mcp claude codex cursor opencode antigravity 一键接入 客户端',
+    description: 'Claude Code、Codex、Cursor 及通义千问、Kimi、DeepSeek 等客户端配置',
+    keywords:
+      'mcp claude codex cursor opencode antigravity qwen kimi deepseek dsh trae qoder codebuddy iflow openclaw workbuddy 通义千问 月之暗面 心流 一键接入 客户端',
+  },
+  {
+    key: 'mcp-office',
+    sectionId: 'mcp',
+    anchorId: 'settings-group-mcp-office',
+    title: '国内办公智能体快捷接入',
+    description: '豆包办公、千问办公（QwenWork）快速接入配置',
+    keywords:
+      'mcp 豆包 豆包办公 doubao 千问办公 qwenwork qoderwork 办公 连接器 streamable-http',
   },
   {
     key: 'mcp-http',

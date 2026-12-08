@@ -293,20 +293,46 @@ pre {
   background: var(--primary-foreground);
 }
 
-.arco-tabs-ink-bar {
-  background-color: var(--primary) !important;
-}
-
-.arco-tabs-tab-active .arco-tabs-tab-title {
-  color: var(--foreground) !important;
-}
-
+.arco-tabs-ink-bar,
+.arco-tabs-nav-ink,
 .right-inspector .access-drawer .arco-tabs-ink-bar {
   background-color: var(--primary) !important;
 }
 
-.arco-tabs-nav-ink {
-  background-color: var(--primary) !important;
+/* Disabled Arco tabs keep Arco's own muted/greyed text; these overrides only
+   style interactive tabs, otherwise disabled tabs would look enabled. */
+.arco-tabs-tab:not(.arco-tabs-tab-disabled) {
+  color: var(--muted-foreground) !important;
+}
+
+.arco-tabs-tab:not(.arco-tabs-tab-disabled):hover,
+.arco-tabs-tab:not(.arco-tabs-tab-disabled):active,
+.arco-tabs-tab:not(.arco-tabs-tab-disabled):hover .arco-tabs-tab-title,
+.arco-tabs-tab:not(.arco-tabs-tab-disabled):active .arco-tabs-tab-title,
+.arco-tabs-tab-active:not(.arco-tabs-tab-disabled),
+.arco-tabs-tab-active:not(.arco-tabs-tab-disabled) .arco-tabs-tab-title {
+  color: var(--foreground) !important;
+}
+
+.arco-tabs-tab:not(.arco-tabs-tab-disabled):hover .arco-tabs-tab-title::before,
+.arco-tabs-tab:not(.arco-tabs-tab-disabled):active .arco-tabs-tab-title::before,
+.arco-tabs-tab-active:not(.arco-tabs-tab-disabled) .arco-tabs-tab-title::before {
+  background-color: var(--accent) !important;
+}
+
+.arco-tabs-tab:not(.arco-tabs-tab-disabled):focus-visible .arco-tabs-tab-title::before {
+  background-color: var(--accent) !important;
+  box-shadow: var(--jt-focus-ring);
+}
+
+/* Arco draws a blue focus border/outline on line, text, card and card-gutter
+   tabs; neutralize every variant so focus stays on our accent ring only. */
+.arco-tabs-tab:focus-visible,
+.arco-tabs-tab:focus-visible::before,
+.arco-tabs-tab:focus-visible .arco-tabs-tab-title,
+.arco-tabs-tab:focus-visible .arco-tabs-tab-title::before {
+  border-color: transparent !important;
+  outline: none !important;
 }
 
 /* Right inspector form baseline: all control text starts on the same 10px inset. */

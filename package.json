@@ -1,6 +1,6 @@
 {
   "name": "jimotable-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "packageManager": "pnpm@11.22.0",
   "description": "JimoTable — local-first high-density data table desktop client with built-in MCP Server and LAN API",
@@ -66,6 +66,7 @@
     "fflate": "^0.8.3",
     "pinia": "^2.3.1",
     "vue": "^3.5.13",
+    "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

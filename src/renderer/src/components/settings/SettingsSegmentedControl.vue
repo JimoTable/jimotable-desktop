@@ -6,19 +6,31 @@ interface SegmentedOption {
   label: string
 }
 
-const props = defineProps<{
-  modelValue: string
-  options: readonly SegmentedOption[]
-  ariaLabel: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    modelValue: string
+    options: readonly SegmentedOption[]
+    ariaLabel: string
+    variant?: 'radio' | 'tab' | 'tabs'
+    panelId?: string
+    optionIdPrefix?: string
+  }>(),
+  { variant: 'radio' }
+)
 
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 
 const optionRefs = ref<HTMLButtonElement[]>([])
 
+const isTab = computed(() => props.variant === 'tab' || props.variant === 'tabs')
+
 const activeIndex = computed(() =>
   props.options.findIndex((option) => option.value === props.modelValue)
 )
+
+function optionId(value: string): string | undefined {
+  return props.optionIdPrefix ? `${props.optionIdPrefix}-${value}` : undefined
+}
 
 function focusOption(index: number): void {
   void nextTick(() => optionRefs.value[index]?.focus())
@@ -40,9 +52,10 @@ function onKeydown(event: KeyboardEvent, index: number): void {
     return
   }
   let nextIndex: number | null = null
-  if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+  // Horizontal tabs only move left/right; vertical arrows stay available for page scrolling.
+  if (event.key === 'ArrowRight' || (event.key === 'ArrowDown' && !isTab.value)) {
     nextIndex = (index + 1) % count
-  } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+  } else if (event.key === 'ArrowLeft' || (event.key === 'ArrowUp' && !isTab.value)) {
     nextIndex = (index - 1 + count) % count
   } else if (event.key === 'Home') {
     nextIndex = 0
@@ -59,15 +72,22 @@ function onKeydown(event: KeyboardEvent, index: number): void {
 </script>
 
 <template>
-  <div class="settings-segmented" role="radiogroup" :aria-label="ariaLabel">
+  <div
+    class="settings-segmented"
+    :role="isTab ? 'tablist' : 'radiogroup'"
+    :aria-label="ariaLabel"
+  >
     <button
       v-for="(option, index) in options"
+      :id="isTab ? optionId(option.value) : undefined"
       :key="option.value"
       ref="optionRefs"
       type="button"
       class="settings-segmented-option"
-      role="radio"
-      :aria-checked="option.value === modelValue"
+      :role="isTab ? 'tab' : 'radio'"
+      :aria-selected="isTab ? option.value === modelValue : undefined"
+      :aria-controls="isTab ? panelId : undefined"
+      :aria-checked="isTab ? undefined : option.value === modelValue"
       :tabindex="index === (activeIndex >= 0 ? activeIndex : 0) ? 0 : -1"
       :data-active="option.value === modelValue"
       @click="select(index)"

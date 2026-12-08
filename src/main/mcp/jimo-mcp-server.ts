@@ -67,7 +67,7 @@ export function createJimoMcpServer(
 ): McpServer {
   const server = new McpServer({
     name: 'jimotable',
-    version: options.version ?? '0.1.0'
+    version: options.version ?? '0.1.1'
   })
   // The SDK's generic zod inference is very deep; runtime validation still comes from these schemas.
   const registerTool = server.registerTool.bind(server) as unknown as ToolRegistrar

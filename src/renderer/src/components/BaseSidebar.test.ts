@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
+import type { CatalogTable } from '@shared/catalog/catalog-types'
+import type { WorkspaceModule } from '../stores/workspace-store'
 import BaseSidebar from './BaseSidebar.vue'
 import baseSidebarSource from './BaseSidebar.vue?raw'
 import rightInspectorSource from './RightInspectorPane.vue?raw'
@@ -55,6 +57,9 @@ function mountSidebar(
     collapsed?: boolean
     runtimeStatus?: RuntimeStatusSnapshot | null
     width?: number
+    tables?: CatalogTable[]
+    activeTableId?: string | null
+    activeModule?: WorkspaceModule
   } = {},
   listeners: Record<string, unknown> = {}
 ) {
@@ -63,9 +68,9 @@ function mountSidebar(
     props: {
       bases: [],
       activeBaseId: null,
-      tables: [],
-      activeTableId: null,
-      activeModule: 'records',
+      tables: options.tables ?? [],
+      activeTableId: options.activeTableId ?? null,
+      activeModule: options.activeModule ?? 'records',
       collapsed: options.collapsed ?? false,
       loading: false,
       runtimeStatus: options.runtimeStatus ?? statusSnapshot(),
@@ -304,5 +309,52 @@ describe('BaseSidebar viewport containment below AppTitlebar', () => {
     expect(style).not.toMatch(/height:\s*100vh/)
     expect(style).toContain('top: var(--jt-titlebar-height, 38px)')
     expect(style).toContain('height: calc(100vh - var(--jt-titlebar-height, 38px))')
+  })
+})
+
+// Opening the Recycle Bin must not leave the previously active table highlighted:
+// two simultaneous active indicators read as a double selection bar.
+describe('BaseSidebar single active indicator', () => {
+  const now = '2026-01-01T00:00:00.000Z'
+  const table: CatalogTable = {
+    tableId: 'tbl_1',
+    baseId: 'base_1',
+    displayName: '客户',
+    displayOrder: 0,
+    schemaVersion: 1,
+    deletedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  }
+
+  it('drops the table current state while the trash module is active', () => {
+    const wrapper = mountSidebar({
+      tables: [table],
+      activeTableId: table.tableId,
+      activeModule: 'trash',
+    })
+    const row = wrapper.find('.table-row')
+    expect(row.exists()).toBe(true)
+    expect(row.attributes('data-current')).toBe('false')
+    expect(row.attributes('aria-current')).toBeUndefined()
+
+    const trashRow = wrapper
+      .findAll('.workspace-row')
+      .find((candidate) => candidate.text().includes('回收站'))
+    expect(trashRow?.attributes('data-current')).toBe('true')
+    expect(trashRow?.attributes('aria-current')).toBe('page')
+    wrapper.unmount()
+  })
+
+  it('keeps the table current state on the records module', () => {
+    const wrapper = mountSidebar({
+      tables: [table],
+      activeTableId: table.tableId,
+      activeModule: 'records',
+    })
+    const row = wrapper.find('.table-row')
+    expect(row.attributes('data-current')).toBe('true')
+    expect(row.attributes('aria-current')).toBe('page')
+    wrapper.unmount()
   })
 })

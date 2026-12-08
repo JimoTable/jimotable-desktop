@@ -10,6 +10,7 @@ import { runtimeApi } from '../../api/runtime-transport'
 import UiIcon from '../UiIcon.vue'
 import SettingsGroup from './SettingsGroup.vue'
 import SettingsRow from './SettingsRow.vue'
+import SettingsSegmentedControl from './SettingsSegmentedControl.vue'
 import { copyTextToClipboard } from './settings-clipboard'
 
 const props = defineProps<{
@@ -23,12 +24,100 @@ const configBusy = ref(false)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 const codeTab = ref<'stdio' | 'http'>('stdio')
+const officeFallbackVisible = ref(false)
 
 const remoteView = computed(
   () => props.runtimeStatus !== null && props.runtimeStatus.userDataDir === ''
 )
 const clients = computed<DetectedMcpClientStatus[]>(() => props.runtimeStatus?.mcpClients ?? [])
 const httpEnabled = computed(() => props.runtimeStatus?.accessConfig.mcpHttpEnabled === true)
+const lanAccessKeyRequired = computed(
+  () => remoteView.value && props.runtimeStatus?.accessConfig.lanAccessKeyEnabled === true
+)
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase()
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower === '[::1]'
+}
+
+// A remote LAN client must prefer the connected origin over another NIC or host loopback.
+const effectiveMcpHttpUrl = computed(() => {
+  if (remoteView.value) {
+    const lanUrls = props.runtimeStatus?.lanApiUrls ?? []
+    if (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)) {
+      const currentOrigin = window.location.origin.replace(/\/+$/, '')
+      const matchedLanUrl = lanUrls.find((url) => url.replace(/\/+$/, '') === currentOrigin)
+      if (matchedLanUrl) {
+        return `${matchedLanUrl.replace(/\/+$/, '')}/mcp`
+      }
+      if (!isLoopbackHost(window.location.hostname)) {
+        return `${currentOrigin}/mcp`
+      }
+    }
+    const lanUrl = lanUrls[0]
+    if (lanUrl) {
+      return `${lanUrl.replace(/\/+$/, '')}/mcp`
+    }
+  }
+  return props.runtimeStatus?.mcpHttpUrl ?? 'http://127.0.0.1:18420/mcp'
+})
+
+const doubaoDescription = computed(() =>
+  lanAccessKeyRequired.value
+    ? '在「插件·技能·伙伴 → 添加自定义连接器」选择 Streamable HTTP，填入服务地址并在请求头添加 X-Jimo-Access-Key 访问口令，或粘贴 JSON 配置'
+    : '在「插件·技能·伙伴 → 添加自定义连接器」选择 Streamable HTTP 并填入服务地址，或粘贴 JSON 配置'
+)
+
+type McpClientFilter = 'all' | 'detected'
+type McpClientStatusKind = 'installed' | 'detected' | 'absent'
+
+const clientFilter = ref<McpClientFilter>('all')
+
+function clientStatusKind(client: DetectedMcpClientStatus): McpClientStatusKind {
+  if (client.installed) {
+    return 'installed'
+  }
+  if (client.detected === true || client.configFileExists) {
+    return 'detected'
+  }
+  return 'absent'
+}
+
+const STATUS_KIND_LABELS: Record<McpClientStatusKind, string> = {
+  installed: '已配置',
+  detected: '已检测',
+  absent: '未配置'
+}
+
+function isClientPresent(client: DetectedMcpClientStatus): boolean {
+  return clientStatusKind(client) !== 'absent'
+}
+
+const detectedClientCount = computed(() => clients.value.filter(isClientPresent).length)
+
+const clientFilterOptions = computed(() => [
+  { value: 'all', label: `全部 (${clients.value.length})` },
+  { value: 'detected', label: `已检测 (${detectedClientCount.value})` }
+])
+
+function onClientFilterChange(value: string): void {
+  clientFilter.value = value === 'detected' ? 'detected' : 'all'
+}
+
+const visibleClients = computed<DetectedMcpClientStatus[]>(() => {
+  const source =
+    clientFilter.value === 'detected' ? clients.value.filter(isClientPresent) : clients.value
+  const rank = (client: DetectedMcpClientStatus): number => {
+    const kind = clientStatusKind(client)
+    return kind === 'installed' ? 0 : kind === 'detected' ? 1 : 2
+  }
+  return source
+    .map((client, index) => ({ client, index, rank: rank(client) }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map((entry) => entry.client)
+})
+
+const panelHasFocusableControls = computed(() => visibleClients.value.length > 0)
 
 const stdioJson = computed(() => {
   const command = props.runtimeStatus?.mcpStdioCommand
@@ -52,7 +141,7 @@ const httpJson = computed(() =>
       mcpServers: {
         jimotable: {
           type: 'streamableHttp',
-          url: props.runtimeStatus?.mcpHttpUrl ?? 'http://127.0.0.1:18420/mcp',
+          url: effectiveMcpHttpUrl.value,
         },
       },
     },
@@ -61,7 +150,32 @@ const httpJson = computed(() =>
   )
 )
 
+// WorkBuddy / 豆包办公 / 千问办公 official docs use the kebab-case transport name.
+const officeHttpJson = computed(() => {
+  const server = {
+    type: 'streamable-http',
+    url: effectiveMcpHttpUrl.value,
+    ...(lanAccessKeyRequired.value
+      ? { headers: { 'X-Jimo-Access-Key': '<你的局域网访问口令>' } }
+      : {}),
+  }
+  return JSON.stringify({ mcpServers: { jimotable: server } }, null, 2)
+})
+
 const activeSnippet = computed(() => (codeTab.value === 'stdio' ? stdioJson.value : httpJson.value))
+const officeFallbackMode = computed<'http' | 'stdio'>(() =>
+  remoteView.value ? 'http' : codeTab.value
+)
+const officeFallbackSnippet = computed(() =>
+  officeFallbackMode.value === 'http' ? officeHttpJson.value : stdioJson.value
+)
+
+function selectOfficeFallbackTab(mode: 'http' | 'stdio'): void {
+  if (mode === 'stdio' && remoteView.value) {
+    return
+  }
+  codeTab.value = mode
+}
 
 async function refreshStatus(): Promise<void> {
   try {
@@ -80,6 +194,37 @@ async function copyValue(value: string, label: string): Promise<void> {
   }
 }
 
+async function copyOfficeConfig(
+  value: string,
+  label: string,
+  mode: 'stdio' | 'http',
+  requiresHttpEndpoint: boolean,
+  requiresAccessKeyHint = false
+): Promise<void> {
+  const copied = await copyTextToClipboard(value)
+  officeFallbackVisible.value = !copied
+  if (!copied) {
+    // The office rows never render their own snippet, so reveal the manual panel instead.
+    codeTab.value = remoteView.value ? 'http' : mode
+    notice.value = null
+    error.value = '浏览器未授权剪贴板访问，请在下方手动配置片段中选择复制'
+    return
+  }
+  error.value = null
+  const hints: string[] = []
+  if (requiresAccessKeyHint && lanAccessKeyRequired.value) {
+    hints.push('需在请求头添加 X-Jimo-Access-Key 访问口令')
+  }
+  if (requiresHttpEndpoint && !httpEnabled.value) {
+    hints.push(
+      remoteView.value
+        ? '请先在本机桌面客户端开启 Streamable HTTP MCP 端点'
+        : '请先开启上方 Streamable HTTP MCP 端点'
+    )
+  }
+  notice.value = hints.length > 0 ? `${label}已复制（${hints.join('；')}）` : `${label}已复制`
+}
+
 async function toggleAgent(client: DetectedMcpClientStatus): Promise<void> {
   if (remoteView.value) {
     return
@@ -92,7 +237,10 @@ async function toggleAgent(client: DetectedMcpClientStatus): Promise<void> {
       notice.value = `${client.displayName} 配置已移除`
     } else {
       await runtimeApi.injectMcpClientConfig(client.agentId as McpClientAgentId)
-      notice.value = `${client.displayName} 配置已注入`
+      notice.value =
+        client.agentId === 'workbuddy'
+          ? 'WorkBuddy 配置已注入（请重启 WorkBuddy 并在「专家·技能·连接器」中信任启用）'
+          : `${client.displayName} 配置已注入`
     }
     await refreshStatus()
   } catch (cause) {
@@ -131,34 +279,63 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
     title="本机 AI 客户端一键接入"
     description="自动检测本机已安装的客户端，并把本地 SQLite 工作区注册为 MCP 服务"
   >
-    <SettingsRow
-      v-for="client in clients"
-      :key="client.agentId"
-      :row-id="`setting-mcp-client-${client.agentId}`"
-      :label="client.displayName"
-      :description="client.configPath"
+    <div class="mcp-client-filter" data-settings-row>
+      <SettingsSegmentedControl
+        :model-value="clientFilter"
+        :options="clientFilterOptions"
+        :ariaLabel="'MCP 客户端筛选'"
+        variant="tabs"
+        panel-id="settings-mcp-clients-panel"
+        option-id-prefix="settings-mcp-client-filter"
+        @update:model-value="onClientFilterChange"
+      />
+    </div>
+    <div
+      id="settings-mcp-clients-panel"
+      role="tabpanel"
+      :tabindex="panelHasFocusableControls ? undefined : 0"
+      :aria-labelledby="`settings-mcp-client-filter-${clientFilter}`"
     >
-      <template #control>
-        <span class="status-pill" :data-installed="client.installed">
-          {{ client.installed ? '已配置' : '未配置' }}
-        </span>
-        <button
-          type="button"
-          class="settings-action"
-          :disabled="remoteView || busyAgent === client.agentId"
-          :aria-label="`${client.installed ? '移除' : '注入'} ${client.displayName} MCP 配置`"
-          @click="toggleAgent(client)"
-        >
-          {{ client.installed ? '移除' : '一键注入' }}
-        </button>
-      </template>
-    </SettingsRow>
-    <SettingsRow
-      v-if="clients.length === 0"
-      row-id="setting-mcp-clients-empty"
-      label="未检测到本机客户端"
-      description="安装 Claude Code、Codex、Cursor、OpenCode 或 Antigravity 后重新打开设置即可"
-    />
+      <SettingsRow
+        v-for="client in visibleClients"
+        :key="client.agentId"
+        :row-id="`setting-mcp-client-${client.agentId}`"
+        :label="client.displayName"
+        :description="client.configPath"
+      >
+        <template #control>
+          <span
+            class="status-pill"
+            :data-installed="client.installed"
+            :data-detected="clientStatusKind(client) === 'detected'"
+          >
+            <span class="status-dot" aria-hidden="true" />
+            {{ STATUS_KIND_LABELS[clientStatusKind(client)] }}
+          </span>
+          <button
+            type="button"
+            class="settings-action"
+            :disabled="remoteView || busyAgent === client.agentId"
+            :aria-label="`${client.installed ? '移除' : '注入'} ${client.displayName} MCP 配置`"
+            @click="toggleAgent(client)"
+          >
+            {{ client.installed ? '移除' : '一键注入' }}
+          </button>
+        </template>
+      </SettingsRow>
+      <SettingsRow
+        v-if="visibleClients.length === 0 && clientFilter === 'detected'"
+        row-id="setting-mcp-clients-detected-empty"
+        label="暂未检测到本机 AI 客户端"
+        description="切换到「全部」即可手动为任意客户端注入 MCP 配置"
+      />
+      <SettingsRow
+        v-else-if="clients.length === 0"
+        row-id="setting-mcp-clients-empty"
+        label="未检测到本机客户端"
+        description="安装任意支持 MCP 的 AI 客户端后重新打开设置即可"
+      />
+    </div>
   </SettingsGroup>
 
   <SettingsGroup
@@ -226,6 +403,94 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
       <pre class="code-block">{{ activeSnippet }}</pre>
     </div>
   </SettingsGroup>
+
+  <SettingsGroup
+    group-id="settings-group-mcp-office"
+    title="国内办公智能体快捷接入"
+    description="豆包办公与千问办公通过界面添加自定义连接器，复制配置后按提示粘贴即可"
+  >
+    <SettingsRow
+      row-id="setting-mcp-office-doubao"
+      label="豆包办公"
+      :description="doubaoDescription"
+    >
+      <template #control>
+        <button
+          type="button"
+          class="settings-action"
+          aria-label="复制豆包办公 Streamable HTTP 地址"
+          @click="copyOfficeConfig(effectiveMcpHttpUrl, '豆包办公服务地址', 'http', true, true)"
+        >
+          <UiIcon name="copy" :size="12" />
+          复制服务地址
+        </button>
+        <button
+          type="button"
+          class="settings-action"
+          aria-label="复制豆包办公 Streamable HTTP 配置"
+          @click="copyOfficeConfig(officeHttpJson, '豆包办公 HTTP 配置', 'http', true)"
+        >
+          <UiIcon name="copy" :size="12" />
+          复制 JSON 配置
+        </button>
+      </template>
+    </SettingsRow>
+
+    <SettingsRow
+      row-id="setting-mcp-office-qwenwork"
+      label="千问办公（QwenWork）"
+      description="在「扩展 → 连接器 → + 添加」粘贴 JSON 配置，添加后需新建任务生效"
+    >
+      <template #control>
+        <button
+          type="button"
+          class="settings-action"
+          aria-label="复制千问办公 Streamable HTTP 配置"
+          @click="copyOfficeConfig(officeHttpJson, '千问办公 HTTP 配置', 'http', true)"
+        >
+          <UiIcon name="copy" :size="12" />
+          复制 HTTP 配置
+        </button>
+        <button
+          type="button"
+          class="settings-action"
+          :disabled="remoteView"
+          aria-label="复制千问办公 stdio 配置"
+          @click="copyOfficeConfig(stdioJson, '千问办公 stdio 配置', 'stdio', false)"
+        >
+          <UiIcon name="copy" :size="12" />
+          复制 stdio 配置
+        </button>
+      </template>
+    </SettingsRow>
+
+    <div v-if="officeFallbackVisible" class="code-panel" data-settings-row>
+      <div class="code-tabs" role="tablist" aria-label="办公接入配置模式">
+        <button
+          type="button"
+          class="code-tab"
+          role="tab"
+          :aria-selected="officeFallbackMode === 'http'"
+          :data-active="officeFallbackMode === 'http'"
+          @click="selectOfficeFallbackTab('http')"
+        >
+          Streamable HTTP
+        </button>
+        <button
+          type="button"
+          class="code-tab"
+          role="tab"
+          :disabled="remoteView"
+          :aria-selected="officeFallbackMode === 'stdio'"
+          :data-active="officeFallbackMode === 'stdio'"
+          @click="selectOfficeFallbackTab('stdio')"
+        >
+          stdio
+        </button>
+      </div>
+      <pre class="code-block">{{ officeFallbackSnippet }}</pre>
+    </div>
+  </SettingsGroup>
 </template>
 
 <style scoped>
@@ -257,6 +522,9 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
 }
 
 .status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 1px 8px;
   border: 1px solid var(--border);
   border-radius: var(--jt-radius-round);
@@ -265,10 +533,30 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
   white-space: nowrap;
 }
 
+.status-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 .status-pill[data-installed='true'] {
   border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
   background: var(--jt-success-bg);
   color: var(--jt-success-strong);
+}
+
+.status-pill[data-detected='true'] {
+  border-color: color-mix(in srgb, var(--jt-accent) 25%, transparent);
+  background: color-mix(in srgb, var(--jt-accent) 10%, transparent);
+  color: var(--jt-accent);
+}
+
+.mcp-client-filter {
+  display: flex;
+  align-items: center;
+  padding-block: 10px;
 }
 
 .settings-action {
@@ -337,6 +625,11 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
 .code-tab:focus-visible {
   outline: none;
   box-shadow: var(--jt-focus-ring);
+}
+
+.code-tab:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .code-block {

@@ -16,21 +16,35 @@ export const useTrashStore = defineStore('trash', () => {
   const activeTab = ref<TrashTab>('records')
   const loading = ref(false)
   const error = ref<string | null>(null)
+  /** Base whose trash is currently shown and fully loaded; null until a load succeeds. */
+  const loadedBaseId = ref<string | null>(null)
   let trashRequestSeq = 0
 
   const totalCount = computed(
     () => trashTables.value.length + trashRecords.value.length
   )
 
+  const isActiveBaseLoaded = computed(
+    () => Boolean(workspace.activeBaseId) && loadedBaseId.value === workspace.activeBaseId
+  )
+
   async function loadTrash(): Promise<void> {
     const requestId = (trashRequestSeq += 1)
-    if (!workspace.activeBaseId) {
+    const baseId = workspace.activeBaseId
+    if (!baseId) {
       trashTables.value = []
       trashRecords.value = []
+      loadedBaseId.value = null
       loading.value = false
       return
     }
-    const baseId = workspace.activeBaseId
+    // Never show Base A's rows under Base B: they stay cleared unless this load
+    // succeeds, so a failed switch cannot leave stale deletable items behind.
+    if (loadedBaseId.value !== baseId) {
+      trashTables.value = []
+      trashRecords.value = []
+      loadedBaseId.value = null
+    }
     loading.value = true
     error.value = null
     try {
@@ -43,6 +57,7 @@ export const useTrashStore = defineStore('trash', () => {
       }
       trashTables.value = tables
       trashRecords.value = records
+      loadedBaseId.value = baseId
     } catch (cause) {
       if (requestId === trashRequestSeq && workspace.activeBaseId === baseId) {
         error.value = readableJimoErrorMessage(cause)
@@ -134,6 +149,8 @@ export const useTrashStore = defineStore('trash', () => {
     activeTab,
     loading,
     error,
+    loadedBaseId,
+    isActiveBaseLoaded,
     totalCount,
     loadTrash,
     restoreRecord,

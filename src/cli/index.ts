@@ -3,7 +3,7 @@ import { BackendCore } from '../main/backend/core-runtime'
 import { runJimoMcpStdio } from '../main/mcp/mcp-stdio-runner'
 import { parseCliOptions, type ParsedCliOptions } from './cli-options'
 
-const VERSION = '0.1.0'
+const VERSION = '0.1.1'
 const DEFAULT_PORT = 18420
 
 function printHelp(): void {

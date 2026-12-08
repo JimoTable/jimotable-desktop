@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### Added
+- Expanded MCP one-click client registry from 5 to 14 agents, adding 9 domestic clients (WorkBuddy, Qwen Code, Kimi Code, DeepSeek Harness, Trae, Qoder, CodeBuddy, iFlow CLI, OpenClaw) with platform/env path resolution, YAML 1.2 AST editing for DeepSeek Harness, comment-preserving JSON5/JSONC editing, and symlink-safe atomic writes.
+- Added All/Detected filter tabs and domestic office agent quick-setup guides (Doubao Work and QwenWork) with LAN origin detection and access-key hints in MCP Settings.
+
+### Changed
+- Redesigned Trash workspace UI to align with JimoTable's monochrome design system and neutralized Arco tab hover/focus blue styles.
+
+### Fixed
+- Fixed double-active sidebar state when navigating to Trash and guarded against stale Base trash mutations and double-clicks.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

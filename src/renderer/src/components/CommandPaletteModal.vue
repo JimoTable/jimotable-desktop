@@ -33,7 +33,7 @@ const staticItems: PaletteItem[] = [
   { id: 'new-record', label: '新增记录', group: '快捷命令', keywords: 'new record 创建', action: { kind: 'new-record' } },
   { id: 'open-settings', label: '打开设置', group: '设置', keywords: 'settings 设置 偏好', action: { kind: 'open-settings' } },
   { id: 'settings-appearance', label: '外观与主题设置', group: '设置', keywords: 'appearance theme sidebar 外观 主题 侧栏', action: { kind: 'open-settings', section: 'appearance' } },
-  { id: 'settings-mcp', label: 'AI 智能体 MCP 接入设置', group: '设置', keywords: 'mcp claude codex cursor opencode antigravity 接入', action: { kind: 'open-settings', section: 'mcp' } },
+  { id: 'settings-mcp', label: 'AI 智能体 MCP 接入设置', group: '设置', keywords: 'mcp claude codex cursor opencode antigravity qwen kimi deepseek dsh trae qoder codebuddy iflow openclaw workbuddy 通义千问 月之暗面 心流 豆包 豆包办公 doubao 千问办公 qwenwork qoderwork 接入', action: { kind: 'open-settings', section: 'mcp' } },
   { id: 'settings-network', label: '局域网与 API 设置', group: '设置', keywords: 'lan api port access key 局域网 端口 口令', action: { kind: 'open-settings', section: 'network' } },
   { id: 'settings-storage', label: '数据目录与存储设置', group: '设置', keywords: 'storage sqlite backup 数据 存储 备份', action: { kind: 'open-settings', section: 'storage' } },
   { id: 'open-transfer', label: '导入 / 导出当前表', group: '操作', keywords: 'csv xlsx import export 导入 导出 下载', action: { kind: 'open-transfer' } },
