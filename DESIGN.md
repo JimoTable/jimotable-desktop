@@ -109,7 +109,7 @@
 - **分区内容**：
   1. **外观**：主题模式（跟随系统 / 浅色 / 深色，`SettingsSegmentedControl` 支持方向键漫游）、浅色与深色独立预设槽位色块选择、左侧边栏默认灰阶 / 自定义着色（取色器 + 色值 + `4%–36%` 混入强度滑块）。
   2. **通用与桌面**：关闭窗口最小化到系统托盘、导出工作区备份、从备份恢复（Electron 原生保存/打开框，浏览器回退为内联路径输入）、只读快捷键速查表。
-  3. **AI 智能体 MCP**：Claude Code / Codex / Cursor / OpenCode / Antigravity 检测列表（`已配置` / `未配置` + 一键注入 / 移除）、Streamable HTTP MCP 端点开关、`stdio` 与 `Streamable HTTP` 双 Tab JSON 片段 + 复制。
+  3. **AI 智能体 MCP**：MCP 接入方式分段选择（`Streamable HTTP（推荐）` / `本地 stdio`，默认取运行环境推荐值）；Claude Code / Codex / Cursor / OpenCode / Antigravity 检测列表（`已配置 · HTTP` / `已配置 · stdio` / `未配置`，未配置可一键注入，已配置可移除或切换为当前传输方式）；AppImage 临时挂载路径与 HTTP 端点未启用时展示黄色提示条；Streamable HTTP MCP 端点开关、`stdio` 与 `Streamable HTTP` 双 Tab JSON 片段 + 复制。
   4. **局域网与 API**：监听端口（`1024–65535` + 应用端口，端口冲突时展示后端回滚报错）、局域网共享开关、Access Key 开关与口令复制/重新生成（关闭口令时展示黄色安全提示条）、REST / OpenAPI / 局域网工作台地址复制。
   5. **数据与存储**：本地数据目录（复制 + Electron 打开目录）、SQLite 数据库文件、本地附件目录、运行环境（版本 / PID / 绑定监听地址）。
 - **反馈与跳转**：远端局域网视图顶部展示只读提示条；分区内联成功/错误提示；搜索跳转自动滚动到锚点并播放短暂高亮。

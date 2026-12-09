@@ -1,5 +1,6 @@
 import type { CatalogField } from '@shared/catalog/catalog-types'
 import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
+import { MCP_CLIENT_AGENTS } from '@shared/runtime-config/access-config-types'
 
 type JsonSchema = Record<string, unknown>
 
@@ -93,6 +94,64 @@ export async function buildDynamicOpenApiDocument(
         summary: 'Runtime status',
         responses: {
           '200': jsonResponse('Runtime status', '#/components/schemas/RuntimeStatus')
+        }
+      }
+    },
+    '/api/v1/events': {
+      get: {
+        operationId: 'subscribeWorkspaceEvents',
+        summary: 'Stream workspace change events',
+        description:
+          'Server-Sent Events stream (`event: workspace-changed`). Loopback requests are unauthenticated; LAN requests require the same access-key header as every other /api/v1 route, and a query-string key is never accepted.',
+        responses: {
+          '200': {
+            description: 'SSE stream of WorkspaceChangeEvent frames',
+            content: {
+              'text/event-stream': {
+                schema: { type: 'string', description: 'UTF-8 SSE frames' }
+              }
+            }
+          },
+          '401': { description: 'LAN access key missing or invalid' },
+          '403': { description: 'Untrusted browser Origin' }
+        }
+      }
+    },
+    '/api/v1/runtime/mcp-clients/{agentId}/inject': {
+      post: {
+        operationId: 'injectMcpClientConfig',
+        summary: 'Inject JimoTable into a local MCP client configuration',
+        parameters: [
+          {
+            name: 'agentId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', enum: [...MCP_CLIENT_AGENTS] }
+          }
+        ],
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  transport: {
+                    type: 'string',
+                    enum: ['http', 'stdio'],
+                    description:
+                      'Transport to write into the client config; omitted keeps stdio backward compatibility.'
+                  }
+                }
+              }
+            }
+          }
+        },
+        responses: {
+          '200': jsonResponse(
+            'Updated MCP client status',
+            '#/components/schemas/DetectedMcpClientStatus'
+          )
         }
       }
     },
@@ -382,7 +441,29 @@ export async function buildDynamicOpenApiDocument(
           },
           required: ['ok', 'lanProtected']
         },
-        RuntimeStatus: { type: 'object', additionalProperties: true },
+        RuntimeStatus: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            mcpEnvironment: {
+              type: 'object',
+              properties: {
+                ephemeralStdioPath: { type: 'boolean' },
+                recommendedTransport: { type: 'string', enum: ['http', 'stdio'] }
+              },
+              required: ['ephemeralStdioPath', 'recommendedTransport']
+            }
+          }
+        },
+        DetectedMcpClientStatus: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            agentId: { type: 'string', enum: [...MCP_CLIENT_AGENTS] },
+            installed: { type: 'boolean' },
+            installedTransport: { type: 'string', enum: ['http', 'stdio'] }
+          }
+        },
         CatalogBase: {
           type: 'object',
           properties: {
@@ -418,6 +499,24 @@ export async function buildDynamicOpenApiDocument(
           }
         },
         BaseSchemaSnapshot: { type: 'object', additionalProperties: true },
+        WorkspaceChangeEvent: {
+          type: 'object',
+          properties: {
+            seq: { type: 'integer', minimum: 1 },
+            timestamp: { type: 'string', format: 'date-time' },
+            scope: {
+              type: 'string',
+              enum: ['catalog', 'records', 'views', 'trash', 'backup', 'external']
+            },
+            origin: {
+              type: 'string',
+              enum: ['ui', 'mcp', 'lan_api', 'import', 'external_sqlite']
+            },
+            baseId: { type: 'string' },
+            tableId: { type: 'string' }
+          },
+          required: ['seq', 'timestamp', 'scope', 'origin']
+        },
         NamedView: { type: 'object', additionalProperties: true },
         RecordQueryRequest: { type: 'object', additionalProperties: true },
         CommitChangeSetRequest: { type: 'object', additionalProperties: true },

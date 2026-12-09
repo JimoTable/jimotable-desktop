@@ -26,10 +26,16 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:visible': [value: boolean]
-  save: [fields: Record<string, unknown>]
+  save: [fields: Record<string, unknown>, options?: { expectedVersion?: number }]
 }>()
 
 const draft = reactive<Record<string, unknown>>({})
+const draftBaseSnapshot = ref('')
+const draftRecordMeta = reactive<{ id: string | null; version: number | null }>({
+  id: null,
+  version: null
+})
+const externalChangeState = ref<'updated' | 'deleted' | null>(null)
 const markdownPreview = ref<Record<string, boolean>>({})
 const jsonError = ref<string | null>(null)
 const localError = ref<string | null>(null)
@@ -37,6 +43,10 @@ const relationOptions = ref<Record<string, Array<{ label: string; value: string 
 const relationLoading = ref<Record<string, boolean>>({})
 const attachmentPreviews = ref<Record<string, { kind: 'image' | 'text'; content: string }>>({})
 const attachmentUploading = ref(false)
+// Set after a successful local save so the resulting version bump is not reported as external.
+let ownSavePending = false
+
+const isDirty = computed(() => JSON.stringify(draft) !== draftBaseSnapshot.value)
 
 const title = computed(() =>
   props.record ? `记录详情 · v${props.record.version}` : props.creating ? '新增记录' : '记录详情'
@@ -169,19 +179,79 @@ function resetDraft(): void {
       : field.definition.defaultValue
     draft[field.fieldId] = toDraftValue(field, value)
   }
+  draftRecordMeta.id = props.record?.id ?? null
+  draftRecordMeta.version = props.record?.version ?? null
+  draftBaseSnapshot.value = JSON.stringify(draft)
+  ownSavePending = false
   jsonError.value = null
   localError.value = null
   void loadRelationOptions()
 }
 
+function loadLatestDraft(): void {
+  externalChangeState.value = null
+  resetDraft()
+}
+
 watch(
   () => [props.visible, props.record] as const,
-  ([visible]) => {
-    if (visible) {
-      resetDraft()
+  ([visible, nextRecord], previous) => {
+    if (!visible) {
+      return
     }
+    const wasVisible = previous?.[0] === true
+    if (!wasVisible) {
+      externalChangeState.value = null
+      resetDraft()
+      return
+    }
+    if (nextRecord && nextRecord.id === draftRecordMeta.id) {
+      if (nextRecord.version === draftRecordMeta.version) {
+        // Same snapshot (unrelated row edits, identical reloads): never touch the dirty draft.
+        return
+      }
+      if (ownSavePending) {
+        externalChangeState.value = null
+        resetDraft()
+        return
+      }
+      if (isDirty.value) {
+        // Keep the draft and its original base version; saving will fail with VERSION_CONFLICT
+        // instead of silently overwriting the newer external data.
+        externalChangeState.value = 'updated'
+        return
+      }
+      resetDraft()
+      return
+    }
+    if (nextRecord === null) {
+      if (draftRecordMeta.id === null) {
+        return
+      }
+      if (isDirty.value) {
+        externalChangeState.value = 'deleted'
+        return
+      }
+      externalChangeState.value = null
+      resetDraft()
+      return
+    }
+    // A different record was selected: its values replace the draft.
+    externalChangeState.value = null
+    resetDraft()
   },
   { immediate: true }
+)
+
+watch(
+  () => props.saving,
+  (saving, wasSaving) => {
+    // A failed save leaves the version untouched; drop the marker so a later external update is
+    // still surfaced as a conflict.
+    if (wasSaving && !saving && ownSavePending && props.record?.version === draftRecordMeta.version) {
+      ownSavePending = false
+    }
+  }
 )
 
 function relationConfig(field: CatalogField) {
@@ -446,8 +516,14 @@ function save(): void {
     for (const field of props.fields) {
       fields[field.fieldId] = coerceForSave(field, draft[field.fieldId])
     }
-    emit('save', fields)
+    ownSavePending = draftRecordMeta.id !== null
+    emit(
+      'save',
+      fields,
+      draftRecordMeta.version === null ? undefined : { expectedVersion: draftRecordMeta.version }
+    )
   } catch (cause) {
+    ownSavePending = false
     localError.value = cause instanceof Error ? cause.message : String(cause)
   }
 }
@@ -472,6 +548,28 @@ function close(): void {
         {{ localError ?? error }}
       </a-alert>
       <a-alert v-if="jsonError" type="warning" :show-icon="true">{{ jsonError }}</a-alert>
+      <div
+        v-if="externalChangeState"
+        class="external-change-banner"
+        :data-state="externalChangeState"
+        role="status"
+      >
+        <span class="external-change-text">
+          {{
+            externalChangeState === 'deleted'
+              ? '该记录已被外部删除，当前草稿仍会按打开时的版本提交。'
+              : '该记录已被外部更新，保存时将按打开草稿时的版本校验，避免覆盖新数据。'
+          }}
+        </span>
+        <button
+          v-if="externalChangeState === 'updated'"
+          type="button"
+          class="form-link external-change-action"
+          @click="loadLatestDraft"
+        >
+          加载最新数据
+        </button>
+      </div>
 
       <section
         v-for="field in fields"
@@ -872,6 +970,35 @@ function close(): void {
   color: var(--muted-foreground);
   font-size: 11px;
   line-height: 1.5;
+}
+
+.external-change-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--jt-warning-border);
+  border-radius: 5px;
+  background: var(--jt-warning-bg);
+  color: var(--jt-warning);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.external-change-banner[data-state='deleted'] {
+  border-color: var(--jt-danger-border);
+  background: var(--jt-danger-bg);
+  color: var(--jt-danger);
+}
+
+.external-change-text {
+  flex: 1;
+}
+
+.external-change-action {
+  flex-shrink: 0;
+  color: inherit;
 }
 
 .form-link {

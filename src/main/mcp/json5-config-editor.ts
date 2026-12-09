@@ -1,4 +1,5 @@
 import { JimoError } from '@shared/errors/jimo-error'
+import type { McpTransportMode } from '@shared/runtime-config/access-config-types'
 
 /**
  * Minimal JSON5/JSONC document model used for comment-preserving config edits.
@@ -570,6 +571,63 @@ export function hasJson5Entry(
     current = member.value
   }
   return findMember(current, entryKey) !== undefined
+}
+
+function json5NodeToValue(node: Json5Node): unknown {
+  if (node.type === 'scalar') {
+    return node.value
+  }
+  if (node.type === 'array') {
+    return node.items.map((item) => json5NodeToValue(item))
+  }
+  const result: Record<string, unknown> = {}
+  for (const member of node.members) {
+    result[member.key] = json5NodeToValue(member.value)
+  }
+  return result
+}
+
+/** Reads the decoded value of the entry so callers can inspect its transport keys. */
+export function readJson5Entry(
+  text: string,
+  path: readonly string[],
+  entryKey: string,
+  sourcePath: string
+): unknown {
+  if (text.trim().length === 0) {
+    return undefined
+  }
+  let current = parseRootObject(text, sourcePath)
+  for (const segment of path) {
+    const member = findMember(current, segment)
+    if (!member || member.value.type !== 'object') {
+      return undefined
+    }
+    current = member.value
+  }
+  const entry = findMember(current, entryKey)
+  return entry ? json5NodeToValue(entry.value) : undefined
+}
+
+/** Mirrors the JSON transport detection so JSON5 clients report `installedTransport`. */
+export function detectJson5Transport(entry: unknown): McpTransportMode | undefined {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+    return undefined
+  }
+  const record = entry as Record<string, unknown>
+  if (typeof record.url === 'string' || typeof record.serverUrl === 'string') {
+    return 'http'
+  }
+  if (typeof record.command === 'string') {
+    return 'stdio'
+  }
+  if (
+    Array.isArray(record.command) &&
+    record.command.every((part) => typeof part === 'string')
+  ) {
+    return 'stdio'
+  }
+  return undefined
 }
 
 /** Inserts or replaces a nested entry while retaining every other byte of the document. */

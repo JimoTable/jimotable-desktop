@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import type {
   DetectedMcpClientStatus,
   McpClientAgentId,
+  McpTransportMode,
   RuntimeStatusSnapshot,
 } from '@shared/runtime-config/access-config-types'
 import { readableJimoErrorMessage } from '../../api/jimo-error-message'
@@ -25,6 +26,13 @@ const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 const codeTab = ref<'stdio' | 'http'>('stdio')
 const officeFallbackVisible = ref(false)
+const selectedTransport = ref<McpTransportMode>(
+  props.runtimeStatus?.mcpEnvironment.recommendedTransport ?? 'http'
+)
+const transportOptions: readonly { value: McpTransportMode; label: string }[] = [
+  { value: 'http', label: 'Streamable HTTP（推荐）' },
+  { value: 'stdio', label: '本地 stdio' },
+]
 
 const remoteView = computed(
   () => props.runtimeStatus !== null && props.runtimeStatus.userDataDir === ''
@@ -33,6 +41,14 @@ const clients = computed<DetectedMcpClientStatus[]>(() => props.runtimeStatus?.m
 const httpEnabled = computed(() => props.runtimeStatus?.accessConfig.mcpHttpEnabled === true)
 const lanAccessKeyRequired = computed(
   () => remoteView.value && props.runtimeStatus?.accessConfig.lanAccessKeyEnabled === true
+)
+const ephemeralStdioWarning = computed(
+  () =>
+    selectedTransport.value === 'stdio' &&
+    props.runtimeStatus?.mcpEnvironment.ephemeralStdioPath === true
+)
+const httpDisabledWarning = computed(
+  () => selectedTransport.value === 'http' && !httpEnabled.value
 )
 
 function isLoopbackHost(hostname: string): boolean {
@@ -89,6 +105,26 @@ const STATUS_KIND_LABELS: Record<McpClientStatusKind, string> = {
   absent: '未配置'
 }
 
+function installedTransportOf(client: DetectedMcpClientStatus): McpTransportMode {
+  // Legacy configs without a recognised transport key were written as stdio.
+  return client.installedTransport === 'http' ? 'http' : 'stdio'
+}
+
+function clientStatusLabel(client: DetectedMcpClientStatus): string {
+  if (!client.installed) {
+    return STATUS_KIND_LABELS[clientStatusKind(client)]
+  }
+  return installedTransportOf(client) === 'http' ? '已配置 · HTTP' : '已配置 · stdio'
+}
+
+function needsTransportSwitch(client: DetectedMcpClientStatus): boolean {
+  return client.installed && installedTransportOf(client) !== selectedTransport.value
+}
+
+function switchLabel(): string {
+  return selectedTransport.value === 'http' ? '切换为 HTTP' : '切换为 stdio'
+}
+
 function isClientPresent(client: DetectedMcpClientStatus): boolean {
   return clientStatusKind(client) !== 'absent'
 }
@@ -140,7 +176,6 @@ const httpJson = computed(() =>
     {
       mcpServers: {
         jimotable: {
-          type: 'streamableHttp',
           url: effectiveMcpHttpUrl.value,
         },
       },
@@ -175,6 +210,10 @@ function selectOfficeFallbackTab(mode: 'http' | 'stdio'): void {
     return
   }
   codeTab.value = mode
+}
+
+function selectTransport(value: string): void {
+  selectedTransport.value = value === 'stdio' ? 'stdio' : 'http'
 }
 
 async function refreshStatus(): Promise<void> {
@@ -225,22 +264,30 @@ async function copyOfficeConfig(
   notice.value = hints.length > 0 ? `${label}已复制（${hints.join('；')}）` : `${label}已复制`
 }
 
-async function toggleAgent(client: DetectedMcpClientStatus): Promise<void> {
+async function toggleAgent(
+  client: DetectedMcpClientStatus,
+  action: 'inject' | 'remove'
+): Promise<void> {
   if (remoteView.value) {
     return
   }
   busyAgent.value = client.agentId
   error.value = null
   try {
-    if (client.installed) {
+    if (action === 'remove') {
       await runtimeApi.removeMcpClientConfig(client.agentId as McpClientAgentId)
       notice.value = `${client.displayName} 配置已移除`
     } else {
-      await runtimeApi.injectMcpClientConfig(client.agentId as McpClientAgentId)
+      await runtimeApi.injectMcpClientConfig(
+        client.agentId as McpClientAgentId,
+        selectedTransport.value
+      )
+      const transportLabel =
+        selectedTransport.value === 'http' ? 'Streamable HTTP' : '本地 stdio'
       notice.value =
         client.agentId === 'workbuddy'
-          ? 'WorkBuddy 配置已注入（请重启 WorkBuddy 并在「专家·技能·连接器」中信任启用）'
-          : `${client.displayName} 配置已注入`
+          ? `${client.displayName} 配置已注入（${transportLabel}，请重启 WorkBuddy 并在「专家·技能·连接器」中信任启用）`
+          : `${client.displayName} 配置已注入（${transportLabel}）`
     }
     await refreshStatus()
   } catch (cause) {
@@ -273,6 +320,12 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
   </p>
   <p v-if="error" class="section-banner error" role="alert">{{ error }}</p>
   <p v-if="notice" class="section-banner success" role="status">{{ notice }}</p>
+  <p v-if="ephemeralStdioWarning" class="section-banner warning" role="status">
+    当前客户端运行在 AppImage 临时挂载目录中，stdio 配置里的路径会在每次重启后变化，推荐使用 Streamable HTTP。
+  </p>
+  <p v-if="httpDisabledWarning" class="section-banner warning" role="status">
+    Streamable HTTP MCP 端点尚未启用，请先在下方开启后再注入 HTTP 配置。
+  </p>
 
   <SettingsGroup
     group-id="settings-group-mcp-clients"
@@ -290,6 +343,20 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
         @update:model-value="onClientFilterChange"
       />
     </div>
+    <SettingsRow
+      row-id="setting-mcp-transport"
+      label="MCP 接入方式"
+      description="选择写入本机客户端配置的传输协议"
+    >
+      <template #control>
+        <SettingsSegmentedControl
+          :model-value="selectedTransport"
+          :options="transportOptions"
+          :ariaLabel="'MCP 接入传输方式'"
+          @update:model-value="selectTransport"
+        />
+      </template>
+    </SettingsRow>
     <div
       id="settings-mcp-clients-panel"
       role="tabpanel"
@@ -310,17 +377,39 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
             :data-detected="clientStatusKind(client) === 'detected'"
           >
             <span class="status-dot" aria-hidden="true" />
-            {{ STATUS_KIND_LABELS[clientStatusKind(client)] }}
+            {{ clientStatusLabel(client) }}
           </span>
           <button
+            v-if="!client.installed"
             type="button"
             class="settings-action"
             :disabled="remoteView || busyAgent === client.agentId"
-            :aria-label="`${client.installed ? '移除' : '注入'} ${client.displayName} MCP 配置`"
-            @click="toggleAgent(client)"
+            :aria-label="`注入 ${client.displayName} MCP 配置`"
+            @click="toggleAgent(client, 'inject')"
           >
-            {{ client.installed ? '移除' : '一键注入' }}
+            一键注入
           </button>
+          <template v-else>
+            <button
+              v-if="needsTransportSwitch(client)"
+              type="button"
+              class="settings-action"
+              :disabled="remoteView || busyAgent === client.agentId"
+              :aria-label="`将 ${client.displayName} 切换为 ${selectedTransport === 'http' ? 'HTTP' : 'stdio'}`"
+              @click="toggleAgent(client, 'inject')"
+            >
+              {{ switchLabel() }}
+            </button>
+            <button
+              type="button"
+              class="settings-action"
+              :disabled="remoteView || busyAgent === client.agentId"
+              :aria-label="`移除 ${client.displayName} MCP 配置`"
+              @click="toggleAgent(client, 'remove')"
+            >
+              移除
+            </button>
+          </template>
         </template>
       </SettingsRow>
       <SettingsRow

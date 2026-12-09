@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import RecordDrawer from './RecordDrawer.vue'
 import RightInspectorPane from './RightInspectorPane.vue'
 import { useInspectorStore } from '../stores/inspector-store'
@@ -24,6 +24,21 @@ const field = {
 }
 
 const SlotStub = { template: '<div class="stub"><slot /></div>' }
+
+// Declares the drawer props this suite asserts on so `props('record')` reflects the real contract
+// instead of relying on stub prop inheritance.
+const RecordDrawerStub = defineComponent({
+  name: 'RecordDrawer',
+  props: {
+    visible: { type: Boolean, default: false },
+    record: { type: Object, default: null },
+    fields: { type: Array, default: () => [] },
+    baseId: { type: String, default: '' },
+    fieldsByTableId: { type: Object, default: () => ({}) },
+    saving: { type: Boolean, default: false }
+  },
+  template: '<div class="record-drawer-stub"><slot /></div>'
+})
 
 beforeEach(() => {
   localStorage.clear()
@@ -60,7 +75,7 @@ function mountPane(width?: number) {
     props: width === undefined ? {} : { width },
     global: {
       stubs: {
-        RecordDrawer: SlotStub,
+        RecordDrawer: RecordDrawerStub,
         FieldDrawer: SlotStub,
         'a-popconfirm': SlotStub
       }
@@ -172,6 +187,36 @@ describe('RightInspectorPane', () => {
     wrapper.unmount()
   })
 
+  it('keeps the record drawer mounted when the selected row disappears externally', async () => {
+    const inspector = useInspectorStore()
+    const records = useRecordsStore()
+    records.records = [
+      {
+        id: 'rec_1',
+        version: 1,
+        fields: { fld_name: 'Ada' },
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null
+      }
+    ]
+    inspector.openRecord('rec_1')
+    const wrapper = mountPane()
+    await nextTick()
+    const beforeRemoval = wrapper.findComponent(RecordDrawer).props()
+    expect(beforeRemoval.visible).toBe(true)
+    expect(beforeRemoval.record).toMatchObject({ id: 'rec_1', fields: { fld_name: 'Ada' } })
+
+    records.records = []
+    await nextTick()
+    expect(wrapper.find('.record-context').exists()).toBe(true)
+    expect(wrapper.findComponent(RecordDrawer).exists()).toBe(true)
+    const afterRemoval = wrapper.findComponent(RecordDrawer).props()
+    expect(afterRemoval.visible).toBe(true)
+    expect(afterRemoval.record).toBeNull()
+    wrapper.unmount()
+  })
+
   it('syncs a clicked row only while visible and not creating', () => {
     const inspector = useInspectorStore()
     inspector.openRecord('record_a')
@@ -193,7 +238,7 @@ describe('RightInspectorPane resizer', () => {
       attrs: { 'onUpdate:width': updateWidth, onResetWidth: resetWidth },
       global: {
         stubs: {
-          RecordDrawer: SlotStub,
+          RecordDrawer: RecordDrawerStub,
           FieldDrawer: SlotStub,
           LocalAccessDrawer: SlotStub,
           'a-popconfirm': SlotStub

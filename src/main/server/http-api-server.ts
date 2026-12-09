@@ -13,6 +13,10 @@ import type { LocalAccessConfig, RuntimeStatusSnapshot } from '@shared/runtime-c
 import type {
   JimoBackendApi
 } from '@shared/rpc/backend-rpc-contract'
+import type {
+  WorkspaceChangeEvent,
+  WorkspaceChangeOrigin
+} from '@shared/rpc/workspace-change-event'
 import type { UpdateLocalAccessConfigInput } from '@shared/runtime-config/access-config-types'
 import {
   assertTrustedBrowserOrigin,
@@ -26,6 +30,10 @@ import {
   type McpHttpRouteHandle
 } from './mcp-http-route'
 import { registerV1ApiRoutes } from './v1-api-routes'
+import {
+  registerWorkspaceEventsRoute,
+  type WorkspaceEventsRouteHandle
+} from './workspace-events-route'
 import { resolveBundledWebRootFallback } from '../backend/backend-web-root'
 
 export interface HttpApiRuntimeControl {
@@ -42,6 +50,11 @@ export interface HttpApiServerOptions {
   runtimeControl: HttpApiRuntimeControl
   webRoot?: string
   resolveRemoteAddress?: (request: FastifyRequest) => string | undefined
+  /** Omitted by fake-API unit tests that do not exercise live sync. */
+  subscribeWorkspaceChanges?: (
+    listener: (event: WorkspaceChangeEvent) => void
+  ) => () => void
+  runWithOrigin?: <T>(origin: WorkspaceChangeOrigin, fn: () => T) => T
 }
 
 function errorResponse(error: JimoError): { error: ReturnType<JimoError['toPayload']> } {
@@ -103,6 +116,7 @@ function isStaticLanWebShellRequest(request: FastifyRequest): boolean {
 export class HttpApiServer {
   private app: FastifyInstance | undefined
   private mcpRoute: McpHttpRouteHandle | undefined
+  private eventsRoute: WorkspaceEventsRouteHandle | undefined
 
   constructor(private readonly options: HttpApiServerOptions) {}
 
@@ -129,6 +143,7 @@ export class HttpApiServer {
       if (this.app === app) {
         this.app = undefined
         this.mcpRoute = undefined
+        this.eventsRoute = undefined
       }
       await app.close().catch(() => {})
       throw error
@@ -139,10 +154,15 @@ export class HttpApiServer {
   async stop(): Promise<void> {
     const app = this.app
     const mcpRoute = this.mcpRoute
+    const eventsRoute = this.eventsRoute
     this.app = undefined
     this.mcpRoute = undefined
+    this.eventsRoute = undefined
     if (mcpRoute) {
       await mcpRoute.closeActiveConnections()
+    }
+    if (eventsRoute) {
+      await eventsRoute.closeActiveConnections()
     }
     if (app) {
       await app.close()
@@ -236,12 +256,20 @@ export class HttpApiServer {
       getAccessConfig: this.options.getAccessConfig,
       resolveRemoteAddress: this.options.resolveRemoteAddress,
       prepareAccessConfigForHttp: this.options.runtimeControl.prepareAccessConfigForHttp,
-      rebindHttpServer: this.options.runtimeControl.rebindHttpServer
+      rebindHttpServer: this.options.runtimeControl.rebindHttpServer,
+      runWithOrigin: this.options.runWithOrigin
     })
+
+    if (this.options.subscribeWorkspaceChanges) {
+      this.eventsRoute = registerWorkspaceEventsRoute(app, {
+        subscribeWorkspaceChanges: this.options.subscribeWorkspaceChanges
+      })
+    }
 
     if (this.options.getAccessConfig().mcpHttpEnabled) {
       this.mcpRoute = registerMcpHttpRoute(app, this.options.api, {
-        resolveRemoteAddress: this.options.resolveRemoteAddress
+        resolveRemoteAddress: this.options.resolveRemoteAddress,
+        runWithOrigin: this.options.runWithOrigin
       })
     }
 

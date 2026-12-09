@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { CatalogTable } from '@shared/catalog/catalog-types'
+import type {
+  WorkspaceChangeEvent,
+  WorkspaceChangeOrigin,
+  WorkspaceChangeScope
+} from '@shared/rpc/workspace-change-event'
 import { useAppAppearance } from './appearance/use-app-appearance'
 import { readableJimoErrorMessage } from './api/jimo-error-message'
 import { runtimeApi } from './api/runtime-transport'
@@ -44,6 +49,128 @@ const isElectron = computed(
   () => typeof window !== 'undefined' && window.jimoDesktop?.isElectron === true
 )
 
+const WORKSPACE_CHANGE_DEBOUNCE_MS = 250
+
+interface PendingWorkspaceChange {
+  scopes: Set<WorkspaceChangeScope>
+  baseIds: Set<string>
+  tableIds: Set<string>
+  origins: Set<WorkspaceChangeOrigin>
+}
+
+let pendingWorkspaceChange: PendingWorkspaceChange | undefined
+let workspaceChangeTimer: ReturnType<typeof setTimeout> | undefined
+let unsubscribeWorkspaceChanges: (() => void) | undefined
+
+function dominantSyncOrigin(
+  origins: Set<WorkspaceChangeOrigin>
+): WorkspaceChangeOrigin | null {
+  for (const candidate of ['external_sqlite', 'mcp', 'lan_api', 'import'] as const) {
+    if (origins.has(candidate)) {
+      return candidate
+    }
+  }
+  return null
+}
+
+function onWorkspaceChanged(event: WorkspaceChangeEvent): void {
+  // Electron renders own IPC writes through the originating store; a refresh would only fight it.
+  if (isElectron.value && event.origin === 'ui') {
+    return
+  }
+  const pending = pendingWorkspaceChange ?? {
+    scopes: new Set<WorkspaceChangeScope>(),
+    baseIds: new Set<string>(),
+    tableIds: new Set<string>(),
+    origins: new Set<WorkspaceChangeOrigin>()
+  }
+  pending.scopes.add(event.scope)
+  if (event.baseId) {
+    pending.baseIds.add(event.baseId)
+  }
+  if (event.tableId) {
+    pending.tableIds.add(event.tableId)
+  }
+  pending.origins.add(event.origin)
+  pendingWorkspaceChange = pending
+  if (workspaceChangeTimer !== undefined) {
+    clearTimeout(workspaceChangeTimer)
+  }
+  workspaceChangeTimer = setTimeout(() => {
+    void flushWorkspaceChanges()
+  }, WORKSPACE_CHANGE_DEBOUNCE_MS)
+}
+
+async function flushWorkspaceChanges(): Promise<void> {
+  workspaceChangeTimer = undefined
+  const pending = pendingWorkspaceChange
+  pendingWorkspaceChange = undefined
+  if (!pending) {
+    return
+  }
+  const activeBaseId = workspace.activeBaseId
+  const activeTableId = workspace.activeTableId
+  const baseMatches =
+    pending.baseIds.size === 0 ||
+    (activeBaseId !== null && pending.baseIds.has(activeBaseId))
+  const tableMatches =
+    pending.tableIds.size === 0 ||
+    (activeTableId !== null && pending.tableIds.has(activeTableId))
+  const relationTargetTableIds = new Set(
+    workspace.fields
+      .filter((field) => field.fieldType === 'relation' && field.definition.type === 'relation')
+      .map((field) =>
+        field.definition.type === 'relation' ? field.definition.config.targetTableId : ''
+      )
+  )
+  const relationTargetAffected = [...pending.tableIds].some((tableId) =>
+    relationTargetTableIds.has(tableId)
+  )
+
+  let refreshed = false
+  try {
+    if (pending.scopes.has('backup') || pending.scopes.has('external')) {
+      await workspace.loadBases({ silent: true })
+      await workspace.refreshActiveSchema({ silent: true })
+      await recordsStore.loadViews()
+      await recordsStore.loadRecords({ silent: true })
+      await trashStore.loadTrash({ silent: true })
+      refreshed = true
+    } else {
+      if (pending.scopes.has('catalog')) {
+        await workspace.loadBases({ silent: true })
+        if (baseMatches) {
+          await workspace.refreshActiveSchema({ silent: true })
+          await recordsStore.loadViews()
+          await recordsStore.loadRecords({ silent: true })
+          refreshed = true
+        }
+      }
+      if (pending.scopes.has('views') && tableMatches) {
+        await recordsStore.loadViews()
+        refreshed = true
+      }
+      if (pending.scopes.has('records') && (tableMatches || relationTargetAffected)) {
+        await recordsStore.loadRecords({ silent: true })
+        refreshed = true
+      }
+      if (pending.scopes.has('trash') && baseMatches) {
+        await trashStore.loadTrash({ silent: true })
+        refreshed = true
+      }
+    }
+  } catch (cause) {
+    shellError.value = readableJimoErrorMessage(cause)
+  }
+  if (!refreshed) {
+    return
+  }
+  const origin = dominantSyncOrigin(pending.origins)
+  if (origin) {
+    recordsStore.markSynced(origin)
+  }
+}
+
 const trashCount = computed(() => trashStore.totalCount)
 const recordsStore = useRecordsStore()
 const currentViews = computed(() => recordsStore.views)
@@ -64,6 +191,16 @@ async function initialize(): Promise<void> {
   }
   if (workspace.activeBaseId) {
     await trashStore.loadTrash()
+  }
+}
+
+function startWorkspaceChangeSubscription(): void {
+  const subscribeWorkspaceChanges = runtimeApi.subscribeWorkspaceChanges
+  if (typeof subscribeWorkspaceChanges === 'function') {
+    unsubscribeWorkspaceChanges = subscribeWorkspaceChanges.call(
+      runtimeApi,
+      onWorkspaceChanged
+    )
   }
 }
 
@@ -206,12 +343,27 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('resize', onWindowResize)
-  void initialize()
+  // Subscribe only after the initial load: the LAN Web shell prompts for an access key while
+  // fetching this data, so opening SSE afterwards avoids an avoidable first 401 pause.
+  void (async () => {
+    try {
+      await initialize()
+    } finally {
+      startWorkspaceChangeSubscription()
+    }
+  })()
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('resize', onWindowResize)
+  if (workspaceChangeTimer !== undefined) {
+    clearTimeout(workspaceChangeTimer)
+    workspaceChangeTimer = undefined
+  }
+  pendingWorkspaceChange = undefined
+  unsubscribeWorkspaceChanges?.()
+  unsubscribeWorkspaceChanges = undefined
 })
 
 function openCreateBase(): void {

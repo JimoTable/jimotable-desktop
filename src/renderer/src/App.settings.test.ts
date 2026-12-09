@@ -150,6 +150,7 @@ function statusSnapshot(): RuntimeStatusSnapshot {
       mcpHttpEnabled: true,
       trayKeepAlive: false,
     },
+    mcpEnvironment: { ephemeralStdioPath: false, recommendedTransport: 'http' },
     mcpClients: [],
   }
 }

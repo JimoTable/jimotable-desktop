@@ -42,6 +42,7 @@ function statusSnapshot(overrides: Partial<RuntimeStatusSnapshot> = {}): Runtime
       mcpHttpEnabled: true,
       trayKeepAlive: false,
     },
+    mcpEnvironment: { ephemeralStdioPath: false, recommendedTransport: 'http' },
     mcpClients: [],
     ...overrides,
   }

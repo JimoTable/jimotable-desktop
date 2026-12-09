@@ -1,0 +1,296 @@
+import { z } from 'zod'
+import {
+  FIELD_TYPES,
+  SELECT_COLORS,
+  type FieldDefinition,
+  type NamedViewConfig
+} from '@shared/catalog/catalog-types'
+import {
+  QUERY_DSL_LIMITS,
+  QUERY_OPERATORS,
+  QUERY_VALUE_TYPES,
+  SORT_DIRECTIONS,
+  type CommitChangeSetRequest,
+  type QueryFilterNode,
+  type RecordMutationOp,
+  type RecordQueryRequest
+} from '@shared/query-dsl/query-dsl-types'
+
+/**
+ * Strongly typed MCP tool schemas. They mirror the shared Catalog/Query DSL DTOs so agents see
+ * real JSON Schema hints instead of opaque `z.any()` objects, while the backend keeps enforcing
+ * the same limits during execution.
+ */
+
+// QUERY_VALUE_TYPES is the single source of truth; every member has one explicit variant here.
+export const typedQueryValueSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('STRING'),
+    value: z.string().describe('Plain text value')
+  }),
+  z.object({
+    type: z.literal('STRING_ARRAY'),
+    value: z.array(z.string()).describe('Multi-select or text list value')
+  }),
+  z.object({
+    type: z.literal('INTEGER'),
+    value: z.number().int().describe('Safe integer value')
+  }),
+  z.object({
+    type: z.literal('DECIMAL'),
+    value: z
+      .union([z.number(), z.string()])
+      .describe('Finite number or numeric string for exact decimals')
+  }),
+  z.object({
+    type: z.literal('BOOLEAN'),
+    value: z.boolean()
+  }),
+  z.object({
+    type: z.literal('DATE'),
+    value: z.string().describe('YYYY-MM-DD date string')
+  }),
+  z.object({
+    type: z.literal('DATETIME'),
+    value: z.string().describe('ISO-8601 datetime string')
+  }),
+  z.object({
+    type: z.literal('JSON'),
+    value: z.unknown().describe('Any JSON-serializable value')
+  }),
+  z.object({
+    type: z.literal('RECORD_ID'),
+    value: z.string().describe('Record identifier')
+  }),
+  z.object({
+    type: z.literal('RECORD_ID_ARRAY'),
+    value: z.array(z.string()).describe('Record identifier list')
+  })
+])
+
+// Recursive lazy schema: the v4-mini JSON Schema converter emits a valid $ref/definitions graph,
+// which the SDK's tools/list serializes without crashing.
+export const queryFilterNodeSchema: z.ZodType<QueryFilterNode> = z.lazy(() =>
+  z.union([
+    z.object({
+      kind: z.literal('matchAll')
+    }),
+    z.object({
+      kind: z.literal('predicate'),
+      fieldId: z.string().min(1).describe('Field identifier to filter on'),
+      operator: z.enum([...QUERY_OPERATORS]).describe('Comparison operator'),
+      value: typedQueryValueSchema
+        .optional()
+        .describe('Typed comparison value; omit for IS_NULL / IS_NOT_NULL')
+    }),
+    z.object({
+      kind: z.literal('and'),
+      // Empty AND is `true` and empty OR is `false` in query-sql-compiler.ts; stay compatible.
+      children: z.array(queryFilterNodeSchema)
+    }),
+    z.object({
+      kind: z.literal('or'),
+      children: z.array(queryFilterNodeSchema)
+    })
+  ])
+)
+
+export const querySortSpecSchema = z.object({
+  fieldId: z.string().min(1).describe('Field identifier to sort by'),
+  direction: z.enum([...SORT_DIRECTIONS]).describe('ASC or DESC')
+})
+
+export const queryGroupSpecSchema = z.object({
+  fieldId: z.string().min(1).describe('Field identifier to group by'),
+  direction: z.enum([...SORT_DIRECTIONS]).describe('ASC or DESC')
+})
+
+export const queryExpandSpecSchema = z.object({
+  fieldId: z.string().min(1).describe('Relation field identifier to expand'),
+  includeDeleted: z.boolean().optional().describe('Include soft-deleted related records')
+})
+
+export const recordQuerySchema = z
+  .object({
+    filter: queryFilterNodeSchema
+      .optional()
+      .describe('Recursive Query DSL filter tree; omit to match every record'),
+    searchKeyword: z.string().optional().describe('Full-text keyword search'),
+    sorts: z
+      .array(querySortSpecSchema)
+      .max(QUERY_DSL_LIMITS.maxSorts)
+      .optional()
+      .describe(`At most ${QUERY_DSL_LIMITS.maxSorts} sort specifications`),
+    groups: z
+      .array(queryGroupSpecSchema)
+      .max(QUERY_DSL_LIMITS.maxGroups)
+      .optional()
+      .describe(`At most ${QUERY_DSL_LIMITS.maxGroups} group specifications`),
+    expands: z.array(queryExpandSpecSchema).optional().describe('Relation expansions'),
+    limit: z
+      .number()
+      .int()
+      .min(QUERY_DSL_LIMITS.minPageSize)
+      .max(QUERY_DSL_LIMITS.maxPageSize)
+      .optional()
+      .describe(`Page size from ${QUERY_DSL_LIMITS.minPageSize} to ${QUERY_DSL_LIMITS.maxPageSize}`),
+    offset: z.number().int().min(0).optional().describe('Zero-based row offset')
+  })
+  .describe('JimoTable Query DSL v1 request')
+
+export const recordMutationOpSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('CREATE'),
+    recordId: z.string().min(1).optional().describe('Optional client-supplied record id'),
+    fields: z.record(z.string(), z.unknown()).describe('Field id to value map')
+  }),
+  z.object({
+    kind: z.literal('UPDATE'),
+    recordId: z.string().min(1),
+    expectedVersion: z.number().int().min(1).optional().describe('Optimistic concurrency guard'),
+    fields: z.record(z.string(), z.unknown()).describe('Field id to value map')
+  }),
+  z.object({
+    kind: z.literal('DELETE'),
+    recordId: z.string().min(1),
+    expectedVersion: z.number().int().min(1).optional()
+  }),
+  z.object({
+    kind: z.literal('RESTORE'),
+    recordId: z.string().min(1),
+    expectedVersion: z.number().int().min(1).optional()
+  })
+])
+
+export const commitChangeSetRequestSchema = z.object({
+  operations: z
+    .array(recordMutationOpSchema)
+    .min(1)
+    .max(QUERY_DSL_LIMITS.maxChangeSetOps)
+    .describe(`One atomic batch of at most ${QUERY_DSL_LIMITS.maxChangeSetOps} operations`),
+  provenance: z
+    .enum(['ui', 'mcp', 'lan_api', 'import'])
+    .optional()
+    .describe('Calling surface; MCP tools default it to "mcp"')
+})
+
+const selectOptionSchema = z.object({
+  key: z.string().min(1).max(64).describe('Stable option key stored in records'),
+  label: z.string().min(1).max(200).describe('Human-readable option label'),
+  color: z.enum([...SELECT_COLORS]).describe('Design-system option color')
+})
+
+const selectOptionsConfigSchema = z.object({
+  // field-value-codec.ts accepts an empty options list, so MCP must not reject it.
+  options: z.array(selectOptionSchema).max(1_000)
+})
+
+function primitiveDefinitionSchema<T extends string>(type: T) {
+  return z.object({
+    type: z.literal(type),
+    config: z.record(z.string(), z.unknown()).optional(),
+    nullable: z.boolean().optional(),
+    defaultValue: z.unknown().optional()
+  })
+}
+
+export const fieldDefinitionSchema = z
+  .discriminatedUnion('type', [
+    z.object({
+      type: z.literal('single_select'),
+      config: selectOptionsConfigSchema,
+      nullable: z.boolean().optional(),
+      defaultValue: z.union([z.string(), z.null()]).optional()
+    }),
+    z.object({
+      type: z.literal('multi_select'),
+      config: selectOptionsConfigSchema,
+      nullable: z.boolean().optional(),
+      defaultValue: z.union([z.string(), z.array(z.string()), z.null()]).optional()
+    }),
+    z.object({
+      type: z.literal('relation'),
+      config: z.object({
+        cardinality: z.enum(['SINGLE', 'MULTIPLE']),
+        targetTableId: z.string().min(1),
+        labelFieldId: z.string().min(1),
+        onDelete: z.enum(['RESTRICT', 'SET_NULL'])
+      }),
+      nullable: z.boolean().optional(),
+      defaultValue: z.null().optional()
+    }),
+    z.object({
+      type: z.literal('attachment'),
+      config: z.object({
+        maxFiles: z.number().int().positive().max(1_000).optional()
+      }),
+      nullable: z.boolean().optional(),
+      defaultValue: z.null().optional()
+    }),
+    primitiveDefinitionSchema('short_text'),
+    primitiveDefinitionSchema('long_text'),
+    primitiveDefinitionSchema('integer'),
+    primitiveDefinitionSchema('decimal'),
+    primitiveDefinitionSchema('boolean'),
+    primitiveDefinitionSchema('date'),
+    primitiveDefinitionSchema('datetime'),
+    primitiveDefinitionSchema('url'),
+    primitiveDefinitionSchema('email'),
+    primitiveDefinitionSchema('json')
+  ])
+  .describe(
+    `One of ${FIELD_TYPES.length} JimoTable field types with its definition metadata`
+  )
+
+export const namedViewConfigSchema = z.object({
+  filter: queryFilterNodeSchema.describe('Saved filter tree'),
+  sorts: z
+    .array(querySortSpecSchema)
+    .max(QUERY_DSL_LIMITS.maxSorts)
+    .describe('Saved sort specifications'),
+  groups: z
+    .array(queryGroupSpecSchema)
+    .max(QUERY_DSL_LIMITS.maxGroups)
+    .optional()
+    .describe('Saved grouping specifications'),
+  hiddenFieldIds: z.array(z.string().min(1)).describe('Hidden field identifiers'),
+  columnWidths: z.record(z.string(), z.number()).describe('Field id to column width in pixels'),
+  density: z.enum(['compact', 'standard', 'comfortable']).optional()
+})
+
+export type TypedQueryValueInput = z.infer<typeof typedQueryValueSchema>
+export type RecordQueryInput = z.infer<typeof recordQuerySchema>
+export type RecordMutationOpInput = z.infer<typeof recordMutationOpSchema>
+export type CommitChangeSetRequestInput = z.infer<typeof commitChangeSetRequestSchema>
+export type FieldDefinitionInput = z.infer<typeof fieldDefinitionSchema>
+export type NamedViewConfigInput = z.infer<typeof namedViewConfigSchema>
+
+// Compile-time drift guards. `AssertTrue` fails the typecheck whenever its argument is not `true`,
+// so a schema that drifts away from the shared engine contract can no longer compile silently.
+type AssertTrue<T extends true> = T
+type Assignable<From, To> = [From] extends [To] ? true : false
+type MutuallyAssignable<A, B> =
+  Assignable<A, B> extends true ? Assignable<B, A> : false
+
+export type AssertRecordQueryCompatible = AssertTrue<
+  MutuallyAssignable<RecordQueryInput, RecordQueryRequest>
+>
+export type AssertRecordMutationCompatible = AssertTrue<
+  MutuallyAssignable<RecordMutationOpInput, RecordMutationOp>
+>
+export type AssertCommitChangeSetCompatible = AssertTrue<
+  MutuallyAssignable<CommitChangeSetRequestInput, CommitChangeSetRequest>
+>
+export type AssertNamedViewConfigCompatible = AssertTrue<
+  MutuallyAssignable<NamedViewConfigInput, NamedViewConfig>
+>
+// FieldDefinition requires `nullable`/`defaultValue` and combines single/multi select into one
+// tag, so the comparable contract is the type-specific configuration union, checked both ways.
+export type AssertFieldDefinitionCompatible = AssertTrue<
+  MutuallyAssignable<NonNullable<FieldDefinitionInput['config']>, FieldDefinition['config']>
+>
+
+// QUERY_VALUE_TYPES must stay fully covered by the discriminated union above.
+export type AssertQueryValueTypesCovered = AssertTrue<
+  MutuallyAssignable<TypedQueryValueInput['type'], (typeof QUERY_VALUE_TYPES)[number]>
+>

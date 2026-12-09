@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { utilityProcess, type UtilityProcess } from 'electron'
 import { JimoError } from '@shared/errors/jimo-error'
 import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import {
   deserializeBackendError,
   type BackendChildMessage,
@@ -21,6 +22,7 @@ export interface BackendSupervisorOptions {
   maxRestartAttempts?: number
   onStatus?: (status: RuntimeStatusSnapshot) => void
   onError?: (error: Error) => void
+  onWorkspaceChanged?: (event: WorkspaceChangeEvent) => void
 }
 
 interface PendingRequest {
@@ -312,6 +314,9 @@ export class BackendSupervisor {
         this.ready = false
         this.stopWaiter?.()
         this.stopWaiter = undefined
+        return
+      case 'workspace-changed':
+        this.options.onWorkspaceChanged?.(message.event)
         return
     }
   }

@@ -1,7 +1,9 @@
 import { JimoError } from '@shared/errors/jimo-error'
 import { JIMO_ERROR_CODES, type JimoErrorCode, type JimoErrorPayload } from '@shared/errors/jimo-error'
 import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import type { AttachmentItemMetadata, TabularFormat } from '@shared/catalog/catalog-types'
+import type { McpTransportMode } from '@shared/runtime-config/access-config-types'
 
 export const LAN_ACCESS_KEY_STORAGE_KEY = 'jimo.lanAccessKey'
 
@@ -86,11 +88,17 @@ function encodeSegment(value: string): string {
   return encodeURIComponent(value)
 }
 
+interface HttpEventStreamHandle {
+  /** Resumes a subscription that paused on 401/403 once an access key becomes available. */
+  notifyAccessKeyAvailable: () => void
+}
+
 /** Two-mode transport: Electron IPC when available, otherwise the Phase 2 Fastify API. */
 export class RuntimeTransport implements JimoBackendApi {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
   private readonly requestAccessKey: () => Promise<string | null>
+  private readonly httpEventStreams = new Set<HttpEventStreamHandle>()
 
   constructor(options: RuntimeTransportOptions = {}) {
     this.baseUrl = options.baseUrl?.replace(/\/$/, '') ?? ''
@@ -117,8 +125,225 @@ export class RuntimeTransport implements JimoBackendApi {
     }
   }
 
-  private async invokeElectron<T>(method: keyof JimoBackendApi, args: unknown[]): Promise<T> {
+  /**
+   * A LAN tab that entered its access key after the first SSE attempt would otherwise stay dead:
+   * the 401 pause is deliberate (never busy-loop), so key entry/refresh must resume it explicitly.
+   */
+  private notifyEventStreamsAccessKeyAvailable(): void {
+    for (const stream of Array.from(this.httpEventStreams)) {
+      stream.notifyAccessKeyAvailable()
+    }
+  }
+
+  /**
+   * Subscribes to live workspace changes: Electron forwards IPC pushes, while LAN/Web clients
+   * consume the same-origin SSE stream. Access keys ride the header (never the query string).
+   */
+  subscribeWorkspaceChanges(
+    listener: (event: WorkspaceChangeEvent) => void
+  ): () => void {
     const bridge = typeof window !== 'undefined' ? window.jimoDesktop : undefined
+    const ipcSubscribe = bridge?.onWorkspaceChanged
+    if (ipcSubscribe) {
+      return ipcSubscribe(listener)
+    }
+    return this.subscribeWorkspaceChangesHttp(listener)
+  }
+
+  private subscribeWorkspaceChangesHttp(
+    listener: (event: WorkspaceChangeEvent) => void
+  ): () => void {
+    const backoffMs = [1_000, 2_000, 4_000, 8_000, 15_000]
+    let stopped = false
+    let running = false
+    let restartRequested = false
+    let pausedForAuth = false
+    let hasConnectedOnce = false
+    let controller: AbortController | undefined
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    let resolveRetry: (() => void) | undefined
+    let attempt = 0
+
+    const stopRetryWait = (): void => {
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+      const resolve = resolveRetry
+      resolveRetry = undefined
+      resolve?.()
+    }
+
+    const waitBeforeRetry = (delayMs: number): Promise<void> =>
+      new Promise((resolve) => {
+        resolveRetry = resolve
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined
+          resolveRetry = undefined
+          resolve()
+        }, delayMs)
+      })
+
+    const deliverReconcile = (): void => {
+      // The server keeps no replay buffer, so a reconnection must trigger a broad re-read of every
+      // slice instead of silently missing mutations that happened while the stream was down.
+      const event: WorkspaceChangeEvent = {
+        seq: 0,
+        timestamp: new Date().toISOString(),
+        scope: 'external',
+        origin: 'external_sqlite'
+      }
+      try {
+        listener(event)
+      } catch {
+        // One failing renderer subscriber must not tear down the shared stream.
+      }
+    }
+
+    const connect = async (): Promise<void> => {
+      if (running || stopped || pausedForAuth) {
+        return
+      }
+      running = true
+      try {
+        while (!stopped && !pausedForAuth) {
+          const requestController = new AbortController()
+          controller = requestController
+          try {
+            const headers: Record<string, string> = { accept: 'text/event-stream' }
+            const accessKey = this.storage()?.getItem(LAN_ACCESS_KEY_STORAGE_KEY) ?? ''
+            if (accessKey.length > 0) {
+              headers['x-jimo-access-key'] = accessKey
+            }
+            const response = await this.fetchImpl(`${this.baseUrl}/api/v1/events`, {
+              method: 'GET',
+              headers,
+              signal: requestController.signal
+            })
+            if (response.status === 401 || response.status === 403) {
+              // A rejected credential never recovers by retrying; an access-key change resumes it.
+              pausedForAuth = true
+              return
+            }
+            if (!response.ok || !response.body) {
+              throw new JimoError(
+                'INTERNAL_ERROR',
+                `Workspace event stream failed with HTTP ${response.status}`
+              )
+            }
+            attempt = 0
+            if (hasConnectedOnce) {
+              deliverReconcile()
+            } else {
+              hasConnectedOnce = true
+            }
+            await this.consumeEventStream(response.body, listener, () => stopped)
+          } catch {
+            // Transient network error, EOF or an aborted stream all fall through to backoff.
+          }
+          if (stopped || pausedForAuth) {
+            return
+          }
+          const delayMs = backoffMs[Math.min(attempt, backoffMs.length - 1)] ?? 15_000
+          attempt += 1
+          await waitBeforeRetry(delayMs)
+        }
+      } finally {
+        running = false
+        if (restartRequested && !stopped && !pausedForAuth) {
+          restartRequested = false
+          void connect()
+        }
+      }
+    }
+
+    const handle: HttpEventStreamHandle = {
+      notifyAccessKeyAvailable: () => {
+        if (stopped || !pausedForAuth) {
+          return
+        }
+        pausedForAuth = false
+        attempt = 0
+        if (running) {
+          restartRequested = true
+        } else {
+          void connect()
+        }
+      }
+    }
+    this.httpEventStreams.add(handle)
+
+    void connect()
+    return () => {
+      stopped = true
+      this.httpEventStreams.delete(handle)
+      stopRetryWait()
+      controller?.abort()
+      controller = undefined
+    }
+  }
+
+  private async consumeEventStream(
+    body: ReadableStream<Uint8Array>,
+    listener: (event: WorkspaceChangeEvent) => void,
+    isClosed: () => boolean
+  ): Promise<void> {
+    const reader = body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    try {
+      while (!isClosed()) {
+        const { done, value } = await reader.read()
+        if (done) {
+          break
+        }
+        buffer += decoder.decode(value, { stream: true })
+        buffer = buffer.replace(/\r\n/g, '\n')
+        let boundary = buffer.indexOf('\n\n')
+        while (boundary >= 0) {
+          const frame = buffer.slice(0, boundary)
+          buffer = buffer.slice(boundary + 2)
+          this.dispatchWorkspaceChangeFrame(frame, listener)
+          boundary = buffer.indexOf('\n\n')
+        }
+      }
+    } finally {
+      try {
+        await reader.cancel()
+      } catch {
+        // The stream may already be aborted by the subscription teardown.
+      }
+    }
+  }
+
+  private dispatchWorkspaceChangeFrame(
+    frame: string,
+    listener: (event: WorkspaceChangeEvent) => void
+  ): void {
+    const dataLines: string[] = []
+    for (const line of frame.split('\n')) {
+      if (!line.startsWith('data:')) {
+        continue
+      }
+      dataLines.push(line.startsWith('data: ') ? line.slice(6) : line.slice(5))
+    }
+    if (dataLines.length === 0) {
+      return
+    }
+    let event: WorkspaceChangeEvent
+    try {
+      event = JSON.parse(dataLines.join('\n')) as WorkspaceChangeEvent
+    } catch {
+      return
+    }
+    try {
+      listener(event)
+    } catch {
+      // One failing renderer subscriber must not tear down the shared stream.
+    }
+  }
+
+  private async invokeElectron<T>(method: keyof JimoBackendApi, args: unknown[]): Promise<T> {    const bridge = typeof window !== 'undefined' ? window.jimoDesktop : undefined
     if (!bridge) {
       throw new JimoError('INTERNAL_ERROR', 'Electron IPC bridge is unavailable')
     }
@@ -182,6 +407,10 @@ export class RuntimeTransport implements JimoBackendApi {
         parsed = undefined
       }
       if (response.ok) {
+        if (accessKey.length > 0) {
+          // A request that succeeds proves the stored key works; resume an auth-paused stream.
+          this.notifyEventStreamsAccessKeyAvailable()
+        }
         return parsed as T
       }
       const error = toJimoError(parsed, response.status)
@@ -197,6 +426,7 @@ export class RuntimeTransport implements JimoBackendApi {
         }
         accessKey = prompted
         storage?.setItem(LAN_ACCESS_KEY_STORAGE_KEY, prompted)
+        this.notifyEventStreamsAccessKeyAvailable()
         continue
       }
       throw error
@@ -216,11 +446,14 @@ export class RuntimeTransport implements JimoBackendApi {
         return this.request<T>('GET', '/api/v1/runtime/status')
       case 'updateAccessConfig':
         return this.request<T>('PATCH', '/api/v1/runtime/access-config', args[0])
-      case 'injectMcpClientConfig':
+      case 'injectMcpClientConfig': {
+        const transport = args[1] as McpTransportMode | undefined
         return this.request<T>(
           'POST',
-          `/api/v1/runtime/mcp-clients/${encodeSegment(String(args[0]))}/inject`
+          `/api/v1/runtime/mcp-clients/${encodeSegment(String(args[0]))}/inject`,
+          transport === undefined ? undefined : { transport }
         )
+      }
       case 'removeMcpClientConfig':
         return this.request<T>(
           'DELETE',
@@ -428,6 +661,9 @@ export class RuntimeTransport implements JimoBackendApi {
       }
       const response = await this.fetchImpl(url, { method: 'GET', headers })
       if (response.ok) {
+        if (accessKey.length > 0) {
+          this.notifyEventStreamsAccessKeyAvailable()
+        }
         return new Uint8Array(await response.arrayBuffer())
       }
       const text = await response.text()
@@ -450,6 +686,7 @@ export class RuntimeTransport implements JimoBackendApi {
         }
         accessKey = prompted
         storage?.setItem(LAN_ACCESS_KEY_STORAGE_KEY, prompted)
+        this.notifyEventStreamsAccessKeyAvailable()
         continue
       }
       throw error
@@ -465,9 +702,13 @@ export class RuntimeTransport implements JimoBackendApi {
     return this.call('updateAccessConfig', [input])
   }
   async injectMcpClientConfig(
-    agentId: Parameters<JimoBackendApi['injectMcpClientConfig']>[0]
+    agentId: Parameters<JimoBackendApi['injectMcpClientConfig']>[0],
+    transport?: Parameters<JimoBackendApi['injectMcpClientConfig']>[1]
   ): ReturnType<JimoBackendApi['injectMcpClientConfig']> {
-    return this.call('injectMcpClientConfig', [agentId])
+    return this.call(
+      'injectMcpClientConfig',
+      transport === undefined ? [agentId] : [agentId, transport]
+    )
   }
   async removeMcpClientConfig(
     agentId: Parameters<JimoBackendApi['removeMcpClientConfig']>[0]

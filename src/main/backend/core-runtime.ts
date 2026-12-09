@@ -41,15 +41,24 @@ import type {
   DetectedMcpClientStatus,
   LocalAccessConfig,
   McpClientAgentId,
+  McpTransportMode,
   RuntimeStatusSnapshot,
   UpdateLocalAccessConfigInput
 } from '@shared/runtime-config/access-config-types'
+import type {
+  WorkspaceChangeOrigin
+} from '@shared/rpc/workspace-change-event'
 import { TableEngine } from '../table-engine/table-engine'
+import {
+  WorkspaceChangeHub,
+  type WorkspaceChangeListener
+} from './workspace-change-hub'
 import { LocalAttachmentStorage } from '../table-engine/local-attachment-storage'
 import { HttpApiServer, type HttpApiRuntimeControl } from '../server/http-api-server'
 import { AgentMcpConfigInjector, type McpServerCommand } from '../mcp/agent-mcp-config-injector'
 import { AccessConfigStore } from './access-config-store'
 import { listLanIpv4Addresses } from './lan-network-addresses'
+import { JIMO_APP_VERSION } from '../runtime-version'
 
 export interface BackendCoreOptions {
   userDataDir?: string
@@ -61,7 +70,10 @@ export interface BackendCoreOptions {
   homeDir?: string
   configMap?: Partial<Record<McpClientAgentId, string>>
   mcpStdioCommand?: McpServerCommand
+  ephemeralStdioPath?: boolean
   resolveRemoteAddress?: (request: FastifyRequest) => string | undefined
+  /** Overrides the cross-process SQLite watcher cadence (tests use a fast deterministic value). */
+  externalWatchIntervalMs?: number
 }
 
 function defaultUserDataDir(): string {
@@ -151,6 +163,21 @@ export function resolveMcpStdioCommandForContext(
   }
 }
 
+/** AppImage mounts the CLI under a per-run /tmp/.mount_* path that disappears on restart. */
+export function detectEphemeralMcpStdioPath(
+  command: McpServerCommand,
+  appImage: string | undefined = process.env.APPIMAGE
+): boolean {
+  if (appImage) {
+    return true
+  }
+  const entry = command.args[0]
+  if (!entry) {
+    return false
+  }
+  return resolve(entry).startsWith('/tmp/.mount_')
+}
+
 function resolveDefaultMcpStdioCommand(userDataDir: string): McpServerCommand {
   return resolveMcpStdioCommandForContext({
     userDataDir,
@@ -197,6 +224,7 @@ export class BackendCore implements JimoBackendApi {
   readonly sqlitePath: string
   readonly attachmentsDir: string
   readonly engine: TableEngine
+  private readonly workspaceChanges: WorkspaceChangeHub
   private readonly accessConfig: AccessConfigStore
   private readonly mcpInjector: AgentMcpConfigInjector
   private readonly httpServerOptions: {
@@ -207,12 +235,13 @@ export class BackendCore implements JimoBackendApi {
   private readonly attachmentStorage: LocalAttachmentStorage
   private readonly runtimeControl: HttpApiRuntimeControl
   private readonly mcpStdioCommand: McpServerCommand
+  private readonly ephemeralStdioPath: boolean
   private accessConfigQueue: Promise<unknown> = Promise.resolve()
   private pendingConfigRollback: LocalAccessConfig | undefined
   private pendingPortOverride: number | undefined
 
   constructor(options: BackendCoreOptions = {}) {
-    this.version = options.version ?? '0.1.1'
+    this.version = options.version ?? JIMO_APP_VERSION
     this.userDataDir = resolve(
       options.userDataDir ?? process.env.JIMO_USER_DATA_DIR ?? defaultUserDataDir()
     )
@@ -237,12 +266,20 @@ export class BackendCore implements JimoBackendApi {
     this.mcpStdioCommand = options.mcpStdioCommand
       ? { command: options.mcpStdioCommand.command, args: [...options.mcpStdioCommand.args] }
       : resolveDefaultMcpStdioCommand(this.userDataDir)
+    this.ephemeralStdioPath =
+      options.ephemeralStdioPath ?? detectEphemeralMcpStdioPath(this.mcpStdioCommand)
     this.mcpInjector = new AgentMcpConfigInjector({
       homeDir: options.homeDir,
       configMap: options.configMap,
       serverCommand: this.mcpStdioCommand
     })
     this.engine = new TableEngine({ databasePath: this.sqlitePath })
+    this.workspaceChanges = new WorkspaceChangeHub({
+      database: this.engine.database,
+      ...(options.externalWatchIntervalMs === undefined
+        ? {}
+        : { pollIntervalMs: options.externalWatchIntervalMs })
+    })
     this.attachmentStorage = new LocalAttachmentStorage(this.engine.database, this.attachmentsDir)
     this.httpServerOptions = {
       webRoot: options.webRoot,
@@ -264,7 +301,9 @@ export class BackendCore implements JimoBackendApi {
         getAccessConfig: () => this.accessConfig.get(),
         runtimeControl: this.runtimeControl,
         webRoot: this.httpServerOptions.webRoot,
-        resolveRemoteAddress: this.httpServerOptions.resolveRemoteAddress
+        resolveRemoteAddress: this.httpServerOptions.resolveRemoteAddress,
+        subscribeWorkspaceChanges: (listener) => this.subscribeWorkspaceChanges(listener),
+        runWithOrigin: (origin, fn) => this.runWithOrigin(origin, fn)
       })
     }
     const configuredPort = this.accessConfig.get().httpPort
@@ -308,6 +347,7 @@ export class BackendCore implements JimoBackendApi {
     if (server) {
       await server.stop()
     }
+    this.workspaceChanges.dispose()
     this.engine.close()
   }
 
@@ -337,7 +377,11 @@ export class BackendCore implements JimoBackendApi {
       mcpHttpUrl: `${loopbackApiUrl}/mcp`,
       mcpStdioCommand: { command: mcpCommand.command, args: [...mcpCommand.args] },
       accessConfig: effectiveAccessConfig,
-      mcpClients: this.mcpInjector.listStatuses()
+      mcpClients: this.mcpInjector.listStatuses(),
+      mcpEnvironment: {
+        ephemeralStdioPath: this.ephemeralStdioPath,
+        recommendedTransport: config.mcpHttpEnabled ? 'http' : 'stdio'
+      }
     }
   }
 
@@ -449,12 +493,38 @@ export class BackendCore implements JimoBackendApi {
     return run
   }
 
-  async injectMcpClientConfig(agentId: McpClientAgentId): Promise<DetectedMcpClientStatus> {
-    return this.mcpInjector.inject(agentId)
+  async injectMcpClientConfig(
+    agentId: McpClientAgentId,
+    transport?: McpTransportMode
+  ): Promise<DetectedMcpClientStatus> {
+    const effectiveTransport = transport ?? 'stdio'
+    const config = this.accessConfig.get()
+    if (effectiveTransport === 'http' && !config.mcpHttpEnabled) {
+      throw new JimoError(
+        'INVALID_PAYLOAD',
+        'Streamable HTTP MCP endpoint is disabled; enable it before injecting HTTP config'
+      )
+    }
+    const port = this.httpServer?.port ?? config.httpPort
+    return this.mcpInjector.inject(
+      agentId,
+      effectiveTransport,
+      `http://127.0.0.1:${port}/mcp`
+    )
   }
 
   async removeMcpClientConfig(agentId: McpClientAgentId): Promise<DetectedMcpClientStatus> {
     return this.mcpInjector.remove(agentId)
+  }
+
+  /** Live workspace changes (own writes and independent SQLite writers). */
+  subscribeWorkspaceChanges(listener: WorkspaceChangeListener): () => void {
+    return this.workspaceChanges.subscribe(listener)
+  }
+
+  /** Labels every event emitted inside `fn` with the calling surface without changing signatures. */
+  runWithOrigin<T>(origin: WorkspaceChangeOrigin, fn: () => T): T {
+    return this.workspaceChanges.runWithOrigin(origin, fn)
   }
 
   async exportWorkspaceBackup(destinationFilePath: string): Promise<{ exportedPath: string }> {
@@ -462,7 +532,9 @@ export class BackendCore implements JimoBackendApi {
   }
 
   async importWorkspaceBackup(sourceFilePath: string): Promise<{ restoredBasesCount: number }> {
-    return this.engine.importBackup(sourceFilePath)
+    const result = await this.engine.importBackup(sourceFilePath)
+    this.workspaceChanges.emit({ scope: 'backup' })
+    return result
   }
 
   async listBases(): Promise<CatalogBase[]> {
@@ -470,15 +542,20 @@ export class BackendCore implements JimoBackendApi {
   }
 
   async createBase(input: CreateBaseInput): Promise<CatalogBase> {
-    return this.engine.createBase(input)
+    const base = await this.engine.createBase(input)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId: base.baseId })
+    return base
   }
 
   async updateBase(input: UpdateBaseInput): Promise<CatalogBase> {
-    return this.engine.updateBase(input)
+    const base = await this.engine.updateBase(input)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId: base.baseId })
+    return base
   }
 
   async deleteBase(baseId: string): Promise<void> {
-    return this.engine.deleteBase(baseId)
+    await this.engine.deleteBase(baseId)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId })
   }
 
   async getBaseSchema(baseId: string): Promise<BaseSchemaSnapshot> {
@@ -486,7 +563,13 @@ export class BackendCore implements JimoBackendApi {
   }
 
   async createTable(input: CreateTableInput): Promise<CatalogTable> {
-    return this.engine.createTable(input)
+    const table = await this.engine.createTable(input)
+    this.workspaceChanges.emit({
+      scope: 'catalog',
+      baseId: table.baseId,
+      tableId: table.tableId
+    })
+    return table
   }
 
   async renameTable(
@@ -494,31 +577,53 @@ export class BackendCore implements JimoBackendApi {
     tableId: string,
     displayName: string
   ): Promise<CatalogTable> {
-    return this.engine.renameTable(baseId, tableId, displayName)
+    const table = await this.engine.renameTable(baseId, tableId, displayName)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId, tableId })
+    return table
   }
 
   async softDeleteTable(baseId: string, tableId: string): Promise<void> {
-    return this.engine.softDeleteTable(baseId, tableId)
+    await this.engine.softDeleteTable(baseId, tableId)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId, tableId })
+    this.workspaceChanges.emit({ scope: 'trash', baseId, tableId })
   }
 
   async restoreTable(baseId: string, tableId: string): Promise<CatalogTable> {
-    return this.engine.restoreTable(baseId, tableId)
+    const table = await this.engine.restoreTable(baseId, tableId)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId, tableId })
+    this.workspaceChanges.emit({ scope: 'trash', baseId, tableId })
+    return table
   }
 
   async purgeTable(baseId: string, tableId: string): Promise<void> {
-    return this.engine.purgeTable(baseId, tableId)
+    await this.engine.purgeTable(baseId, tableId)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId, tableId })
+    this.workspaceChanges.emit({ scope: 'trash', baseId, tableId })
   }
 
   async createField(input: CreateFieldInput): Promise<CatalogField> {
-    return this.engine.createField(input)
+    const field = await this.engine.createField(input)
+    this.workspaceChanges.emit({
+      scope: 'catalog',
+      baseId: input.baseId,
+      tableId: input.tableId
+    })
+    return field
   }
 
   async updateField(input: UpdateFieldInput): Promise<CatalogField> {
-    return this.engine.updateField(input)
+    const field = await this.engine.updateField(input)
+    this.workspaceChanges.emit({
+      scope: 'catalog',
+      baseId: input.baseId,
+      tableId: input.tableId
+    })
+    return field
   }
 
   async deleteField(baseId: string, tableId: string, fieldId: string): Promise<void> {
-    return this.engine.deleteField(baseId, tableId, fieldId)
+    await this.engine.deleteField(baseId, tableId, fieldId)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId, tableId })
   }
 
   async listViews(baseId: string, tableId: string): Promise<NamedView[]> {
@@ -526,11 +631,18 @@ export class BackendCore implements JimoBackendApi {
   }
 
   async saveView(input: SaveViewInput): Promise<NamedView> {
-    return this.engine.saveView(input)
+    const view = await this.engine.saveView(input)
+    this.workspaceChanges.emit({
+      scope: 'views',
+      baseId: input.baseId,
+      tableId: input.tableId
+    })
+    return view
   }
 
   async deleteView(baseId: string, tableId: string, viewId: string): Promise<void> {
-    return this.engine.deleteView(baseId, tableId, viewId)
+    await this.engine.deleteView(baseId, tableId, viewId)
+    this.workspaceChanges.emit({ scope: 'views', baseId, tableId })
   }
 
   async queryRecords(
@@ -550,7 +662,17 @@ export class BackendCore implements JimoBackendApi {
     tableId: string,
     request: CommitChangeSetRequest
   ): Promise<CommitChangeSetResponse> {
-    return this.engine.commitChangeSet(baseId, tableId, request)
+    const response = await this.engine.commitChangeSet(baseId, tableId, request)
+    // The live-event origin must reflect the actual transport channel, not the caller-supplied
+    // provenance: a LAN browser sends provenance "ui", which Electron would filter as its own.
+    const origin = this.workspaceChanges.hasExplicitOrigin()
+      ? this.workspaceChanges.currentOrigin()
+      : (request.provenance ?? 'ui')
+    this.workspaceChanges.emit({ scope: 'records', origin, baseId, tableId })
+    if (request.operations.some((op) => op.kind === 'DELETE' || op.kind === 'RESTORE')) {
+      this.workspaceChanges.emit({ scope: 'trash', origin, baseId, tableId })
+    }
+    return response
   }
 
   async listTrashTables(baseId: string): Promise<TrashTableItem[]> {
@@ -562,13 +684,16 @@ export class BackendCore implements JimoBackendApi {
   }
 
   async purgeRecord(baseId: string, tableId: string, recordId: string): Promise<void> {
-    return this.engine.purgeRecord(baseId, tableId, recordId)
+    await this.engine.purgeRecord(baseId, tableId, recordId)
+    this.workspaceChanges.emit({ scope: 'trash', baseId, tableId })
   }
 
   async emptyBaseTrash(
     baseId: string
   ): Promise<{ purgedTables: number; purgedRecords: number }> {
-    return this.engine.emptyBaseTrash(baseId)
+    const result = await this.engine.emptyBaseTrash(baseId)
+    this.workspaceChanges.emit({ scope: 'trash', baseId })
+    return result
   }
 
   async previewTabularImport(
@@ -579,7 +704,23 @@ export class BackendCore implements JimoBackendApi {
   }
 
   async executeTabularImport(input: TabularImportRequest): Promise<TabularImportResult> {
-    return this.engine.executeTabularImport(input)
+    const result = await this.engine.executeTabularImport(input)
+    const origin = this.workspaceChanges.currentOrigin('import')
+    this.workspaceChanges.emit({
+      scope: 'records',
+      origin,
+      baseId: input.baseId,
+      tableId: input.tableId
+    })
+    if (result.createdFieldIds.length > 0) {
+      this.workspaceChanges.emit({
+        scope: 'catalog',
+        origin,
+        baseId: input.baseId,
+        tableId: input.tableId
+      })
+    }
+    return result
   }
 
   async exportTabular(input: ExportTabularInput): Promise<ExportTabularOutput> {

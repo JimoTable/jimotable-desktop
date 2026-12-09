@@ -18,6 +18,7 @@ export interface McpHttpRouteHandle {
 
 export interface McpHttpRouteOptions {
   resolveRemoteAddress?: (request: FastifyRequest) => string | undefined
+  runWithOrigin?: <T>(origin: 'mcp', fn: () => T) => T
 }
 
 // The SDK writes SSE headers after Fastify hands over the socket, so these must be enforced at
@@ -133,7 +134,13 @@ export function registerMcpHttpRoute(
       reply.raw.once('close', cleanup)
       reply.raw.once('error', cleanup)
       try {
-        await transport.handleRequest(request.raw, reply.raw, request.body)
+        const handleRequest = (): Promise<void> =>
+          transport.handleRequest(request.raw, reply.raw, request.body)
+        if (options.runWithOrigin) {
+          await options.runWithOrigin('mcp', handleRequest)
+        } else {
+          await handleRequest()
+        }
       } catch {
         cleanup()
         if (!reply.raw.headersSent) {

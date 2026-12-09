@@ -1,9 +1,10 @@
 import process from 'node:process'
 import { BackendCore } from '../main/backend/core-runtime'
 import { runJimoMcpStdio } from '../main/mcp/mcp-stdio-runner'
+import { JIMO_APP_VERSION } from '../main/runtime-version'
 import { parseCliOptions, type ParsedCliOptions } from './cli-options'
 
-const VERSION = '0.1.1'
+const VERSION = JIMO_APP_VERSION
 const DEFAULT_PORT = 18420
 
 function printHelp(): void {

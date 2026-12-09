@@ -199,6 +199,8 @@ function resizeColumn(payload: { fieldId: string; width: number }): void {
       :loading="recordsStore.loading"
       :has-more="recordsStore.hasMore"
       :last-saved-at="recordsStore.lastSavedAt"
+      :last-synced-at="recordsStore.lastSyncedAt"
+      :last-synced-origin="recordsStore.lastSyncedOrigin"
       @previous="recordsStore.previousPage"
       @next="recordsStore.nextPage"
       @update:limit="setLimit"

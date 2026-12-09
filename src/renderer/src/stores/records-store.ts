@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import type { NamedView } from '@shared/catalog/catalog-types'
+import type { WorkspaceChangeOrigin } from '@shared/rpc/workspace-change-event'
 import type {
   DataRecord,
   QueryFilterNode,
@@ -32,6 +33,8 @@ export const useRecordsStore = defineStore('records', () => {
   const loading = ref(false)
   const saving = ref(false)
   const lastSavedAt = ref<string | null>(null)
+  const lastSyncedAt = ref<string | null>(null)
+  const lastSyncedOrigin = ref<WorkspaceChangeOrigin | null>(null)
   const error = ref<string | null>(null)
   let loadedTableId: string | null = null
   let recordsRequestSeq = 0
@@ -58,6 +61,39 @@ export const useRecordsStore = defineStore('records', () => {
       records.value.every((record) => selectedRecordIds.value.includes(record.id))
   )
   const hasMore = computed(() => offset.value + records.value.length < totalCount.value)
+
+  /**
+   * External refreshes must not replace rows that did not change: the open inspector watches the
+   * record object, so a new identity would discard an unsaved draft without any real new data.
+   */
+  function serializedExpandedRelations(record: DataRecord): string {
+    const expanded = record.expandedRelations
+    if (!expanded) {
+      return '{}'
+    }
+    const keys = Object.keys(expanded).sort()
+    return JSON.stringify(keys.map((key) => [key, expanded[key]]))
+  }
+
+  function isSameRecordSnapshot(previous: DataRecord, next: DataRecord): boolean {
+    return (
+      previous.id === next.id &&
+      previous.version === next.version &&
+      previous.updatedAt === next.updatedAt &&
+      serializedExpandedRelations(previous) === serializedExpandedRelations(next)
+    )
+  }
+
+  function reconcileRecords(previous: DataRecord[], next: DataRecord[]): DataRecord[] {
+    if (previous.length === 0 || next.length === 0) {
+      return next
+    }
+    const previousById = new Map(previous.map((record) => [record.id, record]))
+    return next.map((record) => {
+      const existing = previousById.get(record.id)
+      return existing && isSameRecordSnapshot(existing, record) ? existing : record
+    })
+  }
 
   function resetQueryState(): void {
     filter.value = { kind: 'matchAll' }
@@ -88,7 +124,8 @@ export const useRecordsStore = defineStore('records', () => {
     }
   }
 
-  async function loadRecords(): Promise<void> {
+  async function loadRecords(options: { silent?: boolean } = {}): Promise<void> {
+    const silent = options.silent === true
     const requestId = (recordsRequestSeq += 1)
     if (!workspace.activeBaseId || !workspace.activeTableId) {
       records.value = []
@@ -101,8 +138,10 @@ export const useRecordsStore = defineStore('records', () => {
     const baseId = workspace.activeBaseId
     const tableId = workspace.activeTableId
     const query = requestForPage()
-    loading.value = true
-    error.value = null
+    if (!silent) {
+      loading.value = true
+      error.value = null
+    }
     try {
       const response = await runtimeApi.queryRecords(baseId, tableId, query)
       if (
@@ -112,7 +151,7 @@ export const useRecordsStore = defineStore('records', () => {
       ) {
         return
       }
-      records.value = response.records
+      records.value = reconcileRecords(records.value, response.records)
       totalCount.value = response.totalCount
       limit.value = response.limit
       offset.value = response.offset
@@ -122,6 +161,7 @@ export const useRecordsStore = defineStore('records', () => {
       )
     } catch (cause) {
       if (
+        !silent &&
         requestId === recordsRequestSeq &&
         workspace.activeBaseId === baseId &&
         workspace.activeTableId === tableId
@@ -129,6 +169,8 @@ export const useRecordsStore = defineStore('records', () => {
         error.value = readableJimoErrorMessage(cause)
       }
     } finally {
+      // The newest request owns the flag even when it is a silent refresh that superseded a
+      // foreground load; otherwise a stale in-flight response could leave the skeleton stuck.
       if (
         requestId === recordsRequestSeq &&
         workspace.activeBaseId === baseId &&
@@ -137,6 +179,20 @@ export const useRecordsStore = defineStore('records', () => {
         loading.value = false
       }
     }
+  }
+
+  /** External refresh marker consumed by StatusBar; local saves clear it. */
+  function markSynced(origin: WorkspaceChangeOrigin, at: string = new Date().toISOString()): void {
+    if (origin === 'ui') {
+      return
+    }
+    lastSyncedAt.value = at
+    lastSyncedOrigin.value = origin
+  }
+
+  function clearSynced(): void {
+    lastSyncedAt.value = null
+    lastSyncedOrigin.value = null
   }
 
   async function loadViews(): Promise<void> {
@@ -272,6 +328,7 @@ export const useRecordsStore = defineStore('records', () => {
       const created = response.records[0] ?? null
       await loadRecords()
       lastSavedAt.value = new Date().toISOString()
+      clearSynced()
       return created
         ? (records.value.find((record) => record.id === created.id) ?? created)
         : null
@@ -285,7 +342,8 @@ export const useRecordsStore = defineStore('records', () => {
 
   async function updateRecordFields(
     recordId: string,
-    fields: Record<string, unknown>
+    fields: Record<string, unknown>,
+    options: { expectedVersion?: number } = {}
   ): Promise<boolean> {
     if (!workspace.activeBaseId || !workspace.activeTableId) {
       return false
@@ -297,6 +355,9 @@ export const useRecordsStore = defineStore('records', () => {
     const targetBaseId = workspace.activeBaseId
     const targetTableId = workspace.activeTableId
     const targetFields = workspace.fields
+    // An inspector draft keeps the version it was opened at, so a save against a row that changed
+    // externally must still fail with VERSION_CONFLICT instead of clobbering newer data.
+    const expectedVersion = options.expectedVersion ?? current.version
     saving.value = true
     error.value = null
     try {
@@ -308,7 +369,7 @@ export const useRecordsStore = defineStore('records', () => {
             {
               kind: 'UPDATE',
               recordId,
-              expectedVersion: current.version,
+              expectedVersion,
               fields
             }
           ],
@@ -320,6 +381,7 @@ export const useRecordsStore = defineStore('records', () => {
       }
       const updated = response.records[0]
       lastSavedAt.value = new Date().toISOString()
+      clearSynced()
       const relationFields = targetFields.filter((field) => field.fieldType === 'relation')
       const relationFieldIds = new Set(relationFields.map((field) => field.fieldId))
       const modifiedRelation = Object.keys(fields).some((fieldId) =>
@@ -410,6 +472,7 @@ export const useRecordsStore = defineStore('records', () => {
       selectedRecordIds.value = []
       await loadRecords()
       lastSavedAt.value = new Date().toISOString()
+      clearSynced()
     } catch (cause) {
       error.value = readableJimoErrorMessage(cause)
     } finally {
@@ -526,6 +589,8 @@ export const useRecordsStore = defineStore('records', () => {
     loading,
     saving,
     lastSavedAt,
+    lastSyncedAt,
+    lastSyncedOrigin,
     error,
     selectedRecords,
     visibleFields,
@@ -533,6 +598,8 @@ export const useRecordsStore = defineStore('records', () => {
     hasMore,
     loadRecords,
     loadViews,
+    markSynced,
+    clearSynced,
     loadForActiveTable,
     setFilter,
     setSearchKeyword,

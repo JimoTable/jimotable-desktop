@@ -2,12 +2,13 @@ import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 
 const utilityProcessMock = vi.hoisted(() => ({ fork: vi.fn() }))
 
 vi.mock('electron', () => ({ utilityProcess: utilityProcessMock }))
 
-import { BackendSupervisor } from './backend-supervisor'
+import { BackendSupervisor, type BackendSupervisorOptions } from './backend-supervisor'
 
 const ENTRY_PATH = join(process.cwd(), 'out', 'backend', 'backend-entry.cjs')
 const USER_DATA_DIR = join(process.cwd(), 'tmp', 'dev-user-data')
@@ -37,6 +38,7 @@ function createStatus(pid: number): RuntimeStatusSnapshot {
       mcpHttpEnabled: true,
       trayKeepAlive: false
     },
+    mcpEnvironment: { ephemeralStdioPath: false, recommendedTransport: 'http' },
     mcpClients: []
   }
 }
@@ -97,12 +99,15 @@ function installFakeFork(): FakeUtilityProcess[] {
   return children
 }
 
-function createSupervisor(): BackendSupervisor {
+function createSupervisor(
+  overrides: Partial<BackendSupervisorOptions> = {}
+): BackendSupervisor {
   return new BackendSupervisor({
     entryPath: ENTRY_PATH,
     userDataDir: USER_DATA_DIR,
     startupTimeoutMs: 1_000,
-    requestTimeoutMs: 5_000
+    requestTimeoutMs: 5_000,
+    ...overrides
   })
 }
 
@@ -166,6 +171,26 @@ describe('BackendSupervisor', () => {
     await supervisor.restart()
     expect(children).toHaveLength(2)
     expect((await supervisor.getRuntimeStatus()).pid).toBe(1_001)
+    await supervisor.stop()
+  })
+
+  it('forwards workspace-changed child messages to the host callback', async () => {
+    const children = installFakeFork()
+    const received: WorkspaceChangeEvent[] = []
+    const supervisor = createSupervisor({
+      onWorkspaceChanged: (event) => received.push(event)
+    })
+    await supervisor.start()
+
+    const event: WorkspaceChangeEvent = {
+      seq: 7,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      scope: 'catalog',
+      origin: 'mcp',
+      baseId: 'base_1'
+    }
+    children[0]!.emit('message', { type: 'workspace-changed', event })
+    expect(received).toEqual([event])
     await supervisor.stop()
   })
 

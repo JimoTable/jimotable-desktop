@@ -9,6 +9,7 @@ import {
 } from './backend-rpc-bridge'
 
 let core: BackendCore | undefined
+let unsubscribeWorkspaceChanges: (() => void) | undefined
 let stopping = false
 
 function postMessage(message: BackendChildMessage): void {
@@ -17,6 +18,8 @@ function postMessage(message: BackendChildMessage): void {
 
 async function handleBootstrap(message: BackendBootstrapMessage): Promise<void> {
   if (core) {
+    unsubscribeWorkspaceChanges?.()
+    unsubscribeWorkspaceChanges = undefined
     await core.stop()
     core = undefined
   }
@@ -29,6 +32,9 @@ async function handleBootstrap(message: BackendBootstrapMessage): Promise<void> 
   })
   await next.start()
   core = next
+  unsubscribeWorkspaceChanges = next.subscribeWorkspaceChanges((event) => {
+    postMessage({ type: 'workspace-changed', event })
+  })
   postMessage({
     type: 'ready',
     userDataDir: next.userDataDir,
@@ -37,7 +43,8 @@ async function handleBootstrap(message: BackendBootstrapMessage): Promise<void> 
 }
 
 async function handleRpc(message: BackendRpcRequestMessage): Promise<void> {
-  if (!core) {
+  const activeCore = core
+  if (!activeCore) {
     postMessage({
       type: 'rpc-error',
       id: message.id,
@@ -49,7 +56,9 @@ async function handleRpc(message: BackendRpcRequestMessage): Promise<void> {
     return
   }
   try {
-    const result = await dispatchBackendRpc(core, message.method, message.args)
+    const result = await activeCore.runWithOrigin('ui', () =>
+      dispatchBackendRpc(activeCore, message.method, message.args)
+    )
     postMessage({ type: 'rpc-result', id: message.id, result })
   } catch (error) {
     postMessage({
@@ -65,6 +74,8 @@ async function handleShutdown(): Promise<void> {
     return
   }
   stopping = true
+  unsubscribeWorkspaceChanges?.()
+  unsubscribeWorkspaceChanges = undefined
   const previous = core
   core = undefined
   try {

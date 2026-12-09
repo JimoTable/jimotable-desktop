@@ -28,7 +28,8 @@ export const useTrashStore = defineStore('trash', () => {
     () => Boolean(workspace.activeBaseId) && loadedBaseId.value === workspace.activeBaseId
   )
 
-  async function loadTrash(): Promise<void> {
+  async function loadTrash(options: { silent?: boolean } = {}): Promise<void> {
+    const silent = options.silent === true
     const requestId = (trashRequestSeq += 1)
     const baseId = workspace.activeBaseId
     if (!baseId) {
@@ -45,8 +46,10 @@ export const useTrashStore = defineStore('trash', () => {
       trashRecords.value = []
       loadedBaseId.value = null
     }
-    loading.value = true
-    error.value = null
+    if (!silent) {
+      loading.value = true
+      error.value = null
+    }
     try {
       const [tables, records] = await Promise.all([
         runtimeApi.listTrashTables(baseId),
@@ -59,7 +62,11 @@ export const useTrashStore = defineStore('trash', () => {
       trashRecords.value = records
       loadedBaseId.value = baseId
     } catch (cause) {
-      if (requestId === trashRequestSeq && workspace.activeBaseId === baseId) {
+      if (
+        !silent &&
+        requestId === trashRequestSeq &&
+        workspace.activeBaseId === baseId
+      ) {
         error.value = readableJimoErrorMessage(cause)
       }
     } finally {

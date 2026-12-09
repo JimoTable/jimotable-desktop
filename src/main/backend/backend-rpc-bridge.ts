@@ -1,4 +1,5 @@
 import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import {
   JIMO_ERROR_CODES,
   JimoError,
@@ -59,12 +60,18 @@ export interface BackendStoppedMessage {
   type: 'stopped'
 }
 
+export interface BackendWorkspaceChangedMessage {
+  type: 'workspace-changed'
+  event: WorkspaceChangeEvent
+}
+
 export type BackendChildMessage =
   | BackendReadyMessage
   | BackendErrorMessage
   | BackendRpcResultMessage
   | BackendRpcErrorMessage
   | BackendStoppedMessage
+  | BackendWorkspaceChangedMessage
 
 /**
  * The renderer bridge names every method in the frozen backend contract. Keeping this

@@ -29,6 +29,11 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Verify tag matches package version
+        shell: bash
+        run: |
+          node -e "const tag = process.env.GITHUB_REF_NAME.replace(/^v/, ''); const version = require('./package.json').version; if (tag !== version) { console.error('Release tag ' + process.env.GITHUB_REF_NAME + ' does not match package.json version ' + version); process.exit(1); }"
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

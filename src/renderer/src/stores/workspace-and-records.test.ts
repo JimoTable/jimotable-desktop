@@ -187,6 +187,7 @@ function resetFakeApi(): void {
       trayKeepAlive: true
     },
     mcpStdioCommand: { command: 'jimotable', args: ['mcp'] },
+    mcpEnvironment: { ephemeralStdioPath: false, recommendedTransport: 'http' },
     mcpClients: []
   })
   fakeApi.listBases.mockResolvedValue([base])
@@ -289,6 +290,52 @@ describe('workspace store', () => {
     expect(workspace.schema?.base.baseId).toBe(baseB.baseId)
     expect(workspace.activeTableId).toBe(tableB.tableId)
     expect(workspace.schemaLoading).toBe(false)
+  })
+
+  it('silently reloads bases and the active schema without toggling skeletons', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    expect(workspace.schema?.base.baseId).toBe(base.baseId)
+
+    const silentBases = workspace.loadBases({ silent: true })
+    expect(workspace.loading).toBe(false)
+    await silentBases
+    expect(fakeApi.listBases).toHaveBeenCalledTimes(2)
+    expect(workspace.schema?.base.baseId).toBe(base.baseId)
+
+    const pendingSchema = deferred<BaseSchemaSnapshot>()
+    fakeApi.getBaseSchema.mockReturnValueOnce(pendingSchema.promise)
+    const silentSchema = workspace.refreshActiveSchema({ silent: true })
+    expect(workspace.schemaLoading).toBe(false)
+    // The previous snapshot stays mounted until the refreshed one arrives.
+    expect(workspace.schema?.tables).toHaveLength(1)
+    pendingSchema.resolve(schema)
+    await silentSchema
+    expect(workspace.schemaLoading).toBe(false)
+    expect(workspace.schema?.base.baseId).toBe(base.baseId)
+  })
+
+  it('keeps the user table switch when a silent schema refresh resolves later', async () => {
+    const tableA: CatalogTable = { ...table, tableId: 'tbl_a', displayName: '表 A' }
+    const tableB: CatalogTable = { ...table, tableId: 'tbl_b', displayName: '表 B' }
+    const twoTableSchema: BaseSchemaSnapshot = {
+      base,
+      tables: [tableA, tableB],
+      fieldsByTableId: { [tableA.tableId]: [titleField], [tableB.tableId]: [titleField] }
+    }
+    const workspace = useWorkspaceStore()
+    workspace.activeBaseId = base.baseId
+    workspace.activeTableId = tableA.tableId
+    workspace.schema = twoTableSchema
+
+    const pendingSchema = deferred<BaseSchemaSnapshot>()
+    fakeApi.getBaseSchema.mockReturnValueOnce(pendingSchema.promise)
+    const refresh = workspace.refreshActiveSchema({ silent: true })
+    workspace.selectTable(tableB.tableId)
+    pendingSchema.resolve(twoTableSchema)
+    await refresh
+
+    expect(workspace.activeTableId).toBe(tableB.tableId)
   })
 
   it('invalidates a pending schema load when the active Base is deleted', async () => {
@@ -461,6 +508,126 @@ describe('records store', () => {
     expect(savedConfig).not.toHaveProperty('density')
   })
 
+  it('silently refreshes records without loading skeletons or resetting query state', async () => {
+    const { records } = await readyRecords()
+    const filter: QueryFilterNode = {
+      kind: 'predicate',
+      fieldId: statusField.fieldId,
+      operator: 'EQ',
+      value: { type: 'STRING', value: 'todo' }
+    }
+    records.setFilter(filter)
+    records.setSorts([{ fieldId: titleField.fieldId, direction: 'DESC' }])
+    records.setSearchKeyword('alpha')
+    await records.loadRecords()
+    fakeApi.queryRecords.mockClear()
+
+    const silentLoad = records.loadRecords({ silent: true })
+    expect(records.loading).toBe(false)
+    await silentLoad
+    expect(records.loading).toBe(false)
+    expect(records.filter).toEqual(filter)
+    expect(records.sorts).toEqual([{ fieldId: titleField.fieldId, direction: 'DESC' }])
+    expect(records.searchKeyword).toBe('alpha')
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        filter,
+        sorts: [{ fieldId: titleField.fieldId, direction: 'DESC' }],
+        searchKeyword: 'alpha'
+      })
+    )
+
+    const pendingPage = deferred<RecordQueryResponse>()
+    fakeApi.queryRecords.mockReturnValueOnce(pendingPage.promise)
+    const foregroundLoad = records.loadRecords()
+    expect(records.loading).toBe(true)
+    pendingPage.resolve({
+      records: [record],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    await foregroundLoad
+    expect(records.loading).toBe(false)
+  })
+
+  it('preserves unchanged record identities during a silent external refresh', async () => {
+    const { records } = await readyRecords()
+    const sibling: DataRecord = {
+      ...record,
+      id: 'rec_2',
+      fields: { ...record.fields, fld_title: 'B' }
+    }
+    records.records = [record, sibling]
+    const unchangedRow = records.records[0]
+    const refreshedSibling: DataRecord = {
+      ...sibling,
+      version: 2,
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      fields: { ...sibling.fields, fld_title: 'B2' }
+    }
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [{ ...record, fields: { ...record.fields } }, refreshedSibling],
+      totalCount: 2,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+
+    await records.loadRecords({ silent: true })
+
+    expect(records.records[0]).toBe(unchangedRow)
+    expect(records.records[1]).toEqual(refreshedSibling)
+  })
+
+  it('honors an explicit expectedVersion for dirty inspector drafts', async () => {
+    const { records } = await readyRecords()
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [{ ...record, version: 4 }],
+      deletedRecordIds: []
+    })
+
+    await records.updateRecordFields(
+      'rec_1',
+      { fld_title: 'draft' },
+      { expectedVersion: 2 }
+    )
+
+    expect(fakeApi.commitChangeSet).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({ kind: 'UPDATE', recordId: 'rec_1', expectedVersion: 2 })
+        ]
+      })
+    )
+  })
+
+  it('tracks external sync markers and yields to the next user save', async () => {
+    const { records } = await readyRecords()
+    records.markSynced('mcp', '2026-01-01T01:02:03.000Z')
+    expect(records.lastSyncedAt).toBe('2026-01-01T01:02:03.000Z')
+    expect(records.lastSyncedOrigin).toBe('mcp')
+
+    records.markSynced('ui', '2026-01-01T02:00:00.000Z')
+    expect(records.lastSyncedAt).toBe('2026-01-01T01:02:03.000Z')
+
+    records.markSynced('external_sqlite')
+    expect(records.lastSyncedOrigin).toBe('external_sqlite')
+
+    fakeApi.commitChangeSet.mockResolvedValue({ records: [record], deletedRecordIds: [] })
+    await records.createRecord({ [titleField.fieldId]: 'new row' })
+    expect(records.lastSavedAt).not.toBeNull()
+    expect(records.lastSyncedAt).toBeNull()
+    expect(records.lastSyncedOrigin).toBeNull()
+  })
+
   it('ignores a stale page response after the filter changes', async () => {
     const { records } = await readyRecords()
     const oldPage = deferred<RecordQueryResponse>()
@@ -627,6 +794,20 @@ describe('trash store', () => {
     expect(result).toEqual({ purgedTables: 1, purgedRecords: 1 })
     expect(fakeApi.emptyBaseTrash).toHaveBeenCalledWith(base.baseId)
     expect(fakeApi.listTrashTables).toHaveBeenCalled()
+  })
+
+  it('silently reloads trash without toggling its loading flag', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const trash = useTrashStore()
+    await trash.loadTrash()
+
+    const silentLoad = trash.loadTrash({ silent: true })
+    expect(trash.loading).toBe(false)
+    await silentLoad
+    expect(trash.loading).toBe(false)
+    expect(fakeApi.listTrashTables).toHaveBeenCalledTimes(2)
+    expect(trash.trashTables).toHaveLength(1)
   })
 
   it('ignores a stale trash response after the active Base changes', async () => {

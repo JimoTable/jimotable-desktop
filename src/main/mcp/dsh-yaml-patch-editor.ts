@@ -1,6 +1,6 @@
 import { isMap, isScalar, isSeq, parseDocument, type ScalarTag, type YAMLMap, type YAMLSeq } from 'yaml'
 import { JimoError } from '@shared/errors/jimo-error'
-import type { McpServerCommand } from './agent-mcp-config-injector'
+import type { McpTransportMode } from '@shared/runtime-config/access-config-types'
 
 const START_MARKER = '# jimotable:mcp:start'
 const END_MARKER = '# jimotable:mcp:end'
@@ -252,21 +252,60 @@ function appendEndMarker(text: string): string {
   return lines.join('\n')
 }
 
-function buildPatchValue(command: McpServerCommand): unknown {
+/** Everything the DSH patch needs for either transport; only the selected keys are emitted. */
+export interface DshPatchSource {
+  transport: McpTransportMode
+  command?: string
+  args?: readonly string[]
+  url?: string
+}
+
+function buildPatchValue(source: DshPatchSource): unknown {
   return {
     insert: [
       {
         id: JIMOTABLE_ID,
         name: JIMOTABLE_NAME,
-        config: {
-          serverName: 'jimotable',
-          transport: 'stdio',
-          command: command.command,
-          args: [...command.args]
-        }
+        config:
+          source.transport === 'http'
+            ? {
+                serverName: 'jimotable',
+                transport: 'http',
+                url: source.url ?? ''
+              }
+            : {
+                serverName: 'jimotable',
+                transport: 'stdio',
+                command: source.command ?? '',
+                args: [...(source.args ?? [])]
+              }
       }
     ]
   }
+}
+
+/** Reads `config.transport` from the JimoTable patch entries; absent means not installed. */
+export function detectJimotableDshTransport(text: string): McpTransportMode | undefined {
+  const { seq } = parseDshDocument(text)
+  if (seq === null) {
+    return undefined
+  }
+  for (const item of seq.items) {
+    for (const child of jimotableChildren(item)) {
+      const configPair = child.items.find((pair) => scalarKey(pair.key) === 'config')
+      if (!configPair || !isMap(configPair.value)) {
+        continue
+      }
+      const transportPair = configPair.value.items.find(
+        (pair) => scalarKey(pair.key) === 'transport'
+      )
+      const transport = scalarValue(transportPair?.value)
+      if (transport === 'http' || transport === 'stdio') {
+        return transport
+      }
+    }
+  }
+  return undefined
 }
 
 /** Markers are metadata only: a marker comment without a real mapping is not installed. */
@@ -314,7 +353,7 @@ export function removeJimotableDshPatch(text: string): string {
   return result
 }
 
-export function upsertJimotableDshPatch(text: string, command: McpServerCommand): string {
+export function upsertJimotableDshPatch(text: string, source: DshPatchSource): string {
   const cleaned = removeJimotableDshPatch(text)
   const { doc, seq } = parseDshDocument(cleaned)
   const target =
@@ -325,7 +364,7 @@ export function upsertJimotableDshPatch(text: string, command: McpServerCommand)
       return created
     })()
   target.flow = false
-  const item = doc.createNode(buildPatchValue(command)) as YAMLMap
+  const item = doc.createNode(buildPatchValue(source)) as YAMLMap
   item.commentBefore = ` ${START_MARKER.replace(/^#\s*/, '')}`
   target.items.push(item)
   const serialized = doc.toString()

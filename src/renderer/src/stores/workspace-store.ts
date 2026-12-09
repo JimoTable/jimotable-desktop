@@ -88,6 +88,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const schemaLoading = ref(false)
   const error = ref<string | null>(null)
   let baseRequestSeq = 0
+  // Monotonic counter: a schema refresh that resolves after a user table switch must not undo it.
+  let tableSelectionSeq = 0
 
   const activeBase = computed(
     () => bases.value.find((base) => base.baseId === activeBaseId.value) ?? null
@@ -116,9 +118,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  async function loadBases(): Promise<void> {
-    loading.value = true
-    error.value = null
+  async function loadBases(options: { silent?: boolean } = {}): Promise<void> {
+    const silent = options.silent === true
+    if (!silent) {
+      loading.value = true
+      error.value = null
+    }
     try {
       bases.value = await runtimeApi.listBases()
       if (bases.value.length === 0) {
@@ -130,12 +135,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       const stillExists = bases.value.some((base) => base.baseId === activeBaseId.value)
       if (!stillExists) {
-        await selectBase(bases.value[0]?.baseId ?? null)
+        // A silent reload still adopts the first Base, but never flashes the schema skeleton.
+        await selectBase(bases.value[0]?.baseId ?? null, { silent })
       }
     } catch (cause) {
-      error.value = readableJimoErrorMessage(cause)
+      if (!silent) {
+        error.value = readableJimoErrorMessage(cause)
+      }
     } finally {
-      loading.value = false
+      if (!silent) {
+        loading.value = false
+      }
     }
   }
 
@@ -146,12 +156,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function selectBase(
     baseId: string | null,
-    options: { preserveActiveTable?: boolean } = {}
+    options: { preserveActiveTable?: boolean; silent?: boolean } = {}
   ): Promise<void> {
     const requestId = (baseRequestSeq += 1)
-    const previousTableId = activeTableId.value
+    const silent = options.silent === true
+    const selectionSeqAtRequest = tableSelectionSeq
     activeBaseId.value = baseId
-    schema.value = null
+    if (!silent) {
+      // Silent refreshes keep the current snapshot mounted until the new one arrives.
+      schema.value = null
+    }
     if (!baseId) {
       activeTableId.value = null
       schemaLoading.value = false
@@ -160,24 +174,36 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!options.preserveActiveTable) {
       activeTableId.value = null
     }
-    schemaLoading.value = true
-    error.value = null
+    if (!silent) {
+      schemaLoading.value = true
+      error.value = null
+    }
     try {
       const snapshot = await runtimeApi.getBaseSchema(baseId)
       if (requestId !== baseRequestSeq || activeBaseId.value !== baseId) {
         return
       }
       schema.value = snapshot
-      const preserved =
-        options.preserveActiveTable === true &&
-        previousTableId !== null &&
-        snapshot.tables.some((table) => table.tableId === previousTableId)
-      activeTableId.value = preserved ? previousTableId : (snapshot.tables[0]?.tableId ?? null)
+      // Resolve the table to keep from the selection at response time. A user switch that lands
+      // while the refresh is in flight therefore wins over the stale pre-await choice.
+      const currentTableId = activeTableId.value
+      const currentTableStillExists =
+        currentTableId !== null &&
+        snapshot.tables.some((table) => table.tableId === currentTableId)
+      const userSwitchedTable = tableSelectionSeq !== selectionSeqAtRequest
+      const preserveCurrent =
+        currentTableStillExists &&
+        (options.preserveActiveTable === true || userSwitchedTable)
+      activeTableId.value = preserveCurrent
+        ? currentTableId
+        : (snapshot.tables[0]?.tableId ?? null)
     } catch (cause) {
       if (requestId !== baseRequestSeq || activeBaseId.value !== baseId) {
         return
       }
-      error.value = readableJimoErrorMessage(cause)
+      if (!silent) {
+        error.value = readableJimoErrorMessage(cause)
+      }
     } finally {
       if (requestId === baseRequestSeq && activeBaseId.value === baseId) {
         schemaLoading.value = false
@@ -186,6 +212,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function selectTable(tableId: string | null): void {
+    tableSelectionSeq += 1
     activeTableId.value = tableId
     if (tableId) {
       activeModule.value = 'records'
@@ -256,6 +283,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function reloadSchema(): Promise<void> {
     if (activeBaseId.value) {
       await selectBase(activeBaseId.value, { preserveActiveTable: true })
+    }
+  }
+
+  /** Background sync entry point: re-reads the active schema without a loading skeleton. */
+  async function refreshActiveSchema(options: { silent?: boolean } = {}): Promise<void> {
+    if (activeBaseId.value) {
+      await selectBase(activeBaseId.value, {
+        preserveActiveTable: true,
+        silent: options.silent === true
+      })
     }
   }
 
@@ -428,6 +465,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     renameBase,
     deleteBase,
     reloadSchema,
+    refreshActiveSchema,
     createTable,
     renameTable,
     softDeleteTable,

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import type { WorkspaceChangeOrigin } from '@shared/rpc/workspace-change-event'
 
 const props = defineProps<{
   totalCount: number
@@ -8,6 +9,8 @@ const props = defineProps<{
   loading: boolean
   hasMore: boolean
   lastSavedAt: string | null
+  lastSyncedAt?: string | null
+  lastSyncedOrigin?: WorkspaceChangeOrigin | null
 }>()
 const emit = defineEmits<{
   previous: []
@@ -25,7 +28,28 @@ const rangeLabel = computed(() => {
   const end = Math.min(props.offset + props.limit, props.totalCount)
   return `${start}–${end} / ${props.totalCount} 条`
 })
+const syncStatusLabel = computed(() => {
+  if (!props.lastSyncedAt) {
+    return null
+  }
+  const time = new Date(props.lastSyncedAt).toLocaleTimeString()
+  switch (props.lastSyncedOrigin) {
+    case 'mcp':
+      return `已同步 MCP 变更 ${time}`
+    case 'external_sqlite':
+      return `已同步外部变更 ${time}`
+    case 'lan_api':
+      return `已同步局域网变更 ${time}`
+    case 'import':
+      return `已同步导入变更 ${time}`
+    default:
+      return null
+  }
+})
 const savedLabel = computed(() => {
+  if (syncStatusLabel.value) {
+    return syncStatusLabel.value
+  }
   if (!props.lastSavedAt) {
     return 'SQLite WAL'
   }

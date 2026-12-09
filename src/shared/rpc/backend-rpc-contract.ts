@@ -26,6 +26,7 @@ import type { JimoErrorPayload } from '../errors/jimo-error'
 import type {
   DetectedMcpClientStatus,
   McpClientAgentId,
+  McpTransportMode,
   RuntimeStatusSnapshot,
   UpdateLocalAccessConfigInput
 } from '../runtime-config/access-config-types'
@@ -122,7 +123,10 @@ export interface JimoBackendApi {
   // Runtime & Access Control
   getRuntimeStatus(): Promise<RuntimeStatusSnapshot>
   updateAccessConfig(input: UpdateLocalAccessConfigInput): Promise<RuntimeStatusSnapshot>
-  injectMcpClientConfig(agentId: McpClientAgentId): Promise<DetectedMcpClientStatus>
+  injectMcpClientConfig(
+    agentId: McpClientAgentId,
+    transport?: McpTransportMode
+  ): Promise<DetectedMcpClientStatus>
   removeMcpClientConfig(agentId: McpClientAgentId): Promise<DetectedMcpClientStatus>
   exportWorkspaceBackup(destinationFilePath: string): Promise<{ exportedPath: string }>
   importWorkspaceBackup(sourceFilePath: string): Promise<{ restoredBasesCount: number }>

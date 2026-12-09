@@ -99,7 +99,11 @@ const selectedRecord = computed(
   () => recordsStore.records.find((record) => record.id === inspector.selectedRecordId) ?? null
 )
 
-const recordOpen = computed(() => inspector.creatingRecord || selectedRecord.value !== null)
+const recordOpen = computed(
+  // Keep the drawer mounted when the selected row disappears externally so it can keep the
+  // dirty draft and show the deleted-record notice instead of silently unmounting.
+  () => inspector.creatingRecord || inspector.selectedRecordId !== null
+)
 
 watch(
   () => workspace.activeTableId,
@@ -134,7 +138,10 @@ function openEditField(field: CatalogField): void {
   fieldFormVisible.value = true
 }
 
-async function saveRecord(fields: Record<string, unknown>): Promise<void> {
+async function saveRecord(
+  fields: Record<string, unknown>,
+  options?: { expectedVersion?: number }
+): Promise<void> {
   if (inspector.creatingRecord) {
     const context = {
       baseId: workspace.activeBaseId,
@@ -153,7 +160,7 @@ async function saveRecord(fields: Record<string, unknown>): Promise<void> {
     return
   }
   if (selectedRecord.value) {
-    await recordsStore.updateRecordFields(selectedRecord.value.id, fields)
+    await recordsStore.updateRecordFields(selectedRecord.value.id, fields, options)
   }
 }
 

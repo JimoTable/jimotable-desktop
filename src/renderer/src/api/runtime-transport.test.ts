@@ -2,6 +2,7 @@
 import { reactive } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { JimoError } from '@shared/errors/jimo-error'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import {
   createRuntimeTransport,
   LAN_ACCESS_KEY_STORAGE_KEY
@@ -22,16 +23,31 @@ function jsonResponse(body: unknown, status = 200): Response {
   })
 }
 
-function setDesktopBridge(bridge: { isElectron: true; invoke: (...args: never[]) => Promise<unknown> }): void {
+function setDesktopBridge(bridge: {
+  isElectron: true
+  invoke: (...args: never[]) => Promise<unknown>
+  onWorkspaceChanged?: (listener: (event: WorkspaceChangeEvent) => void) => () => void
+}): void {
   Object.defineProperty(window, 'jimoDesktop', {
     configurable: true,
     value: bridge
   })
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const startedAt = Date.now()
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error('Timed out waiting for the transport subscription')
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
 afterEach(() => {
   Reflect.deleteProperty(window, 'jimoDesktop')
   window.sessionStorage.clear()
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
@@ -183,6 +199,32 @@ describe('runtime transport', () => {
     expect(binaryUrl).toBe('/api/v1/attachments/att_1')
   })
 
+  it('forwards the MCP transport over IPC and HTTP only when provided', async () => {
+    const invoke = vi.fn().mockResolvedValue({ ok: true, result: { installed: true } })
+    setDesktopBridge({ isElectron: true, invoke: invoke as never })
+    const ipcTransport = createRuntimeTransport()
+    await ipcTransport.injectMcpClientConfig('cursor', 'http')
+    expect(invoke).toHaveBeenCalledWith('injectMcpClientConfig', 'cursor', 'http')
+    await ipcTransport.injectMcpClientConfig('cursor')
+    expect(invoke).toHaveBeenCalledWith('injectMcpClientConfig', 'cursor')
+
+    Reflect.deleteProperty(window, 'jimoDesktop')
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(jsonResponse({ installed: true })))
+    const httpTransport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    await httpTransport.injectMcpClientConfig('cursor', 'stdio')
+    const [injectUrl, injectInit] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(injectUrl).toBe('/api/v1/runtime/mcp-clients/cursor/inject')
+    expect(JSON.parse(String(injectInit.body))).toEqual({ transport: 'stdio' })
+
+    await httpTransport.injectMcpClientConfig('cursor')
+    const [, omittedInit] = fetchMock.mock.calls[1] as [string, RequestInit]
+    expect(omittedInit.body).toBeUndefined()
+  })
+
   it('does not prompt for non-401 HTTP errors and preserves error codes', async () => {
     const fetchMock = vi
       .fn()
@@ -216,6 +258,240 @@ describe('runtime transport', () => {
       details: { fieldId: 'fld_name' }
     })
     expect(requestAccessKey).not.toHaveBeenCalled()
+  })
+
+  it('delegates workspace changes to the Electron IPC bridge', () => {
+    let emit: ((event: WorkspaceChangeEvent) => void) | undefined
+    const unsubscribe = vi.fn()
+    const onWorkspaceChanged = vi.fn(
+      (listener: (event: WorkspaceChangeEvent) => void) => {
+        emit = listener
+        return unsubscribe
+      }
+    )
+    setDesktopBridge({
+      isElectron: true,
+      invoke: vi.fn() as never,
+      onWorkspaceChanged
+    })
+    const transport = createRuntimeTransport()
+    const received: WorkspaceChangeEvent[] = []
+    const stop = transport.subscribeWorkspaceChanges((event) => received.push(event))
+
+    const event: WorkspaceChangeEvent = {
+      seq: 1,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      scope: 'catalog',
+      origin: 'mcp',
+      baseId: 'base_1'
+    }
+    emit?.(event)
+    expect(received).toEqual([event])
+    stop()
+    expect(unsubscribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('streams HTTP SSE events with the access-key header and cleans up on abort', async () => {
+    window.sessionStorage.setItem(LAN_ACCESS_KEY_STORAGE_KEY, 'lan-secret')
+    let push: ((text: string) => void) | undefined
+    let capturedSignal: AbortSignal | undefined
+    const fetchMock = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          push = (text: string) => controller.enqueue(new TextEncoder().encode(text))
+        }
+      })
+      return Promise.resolve(
+        new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' }
+        })
+      )
+    })
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    const received: WorkspaceChangeEvent[] = []
+    const stop = transport.subscribeWorkspaceChanges((event) => received.push(event))
+
+    await waitFor(() => fetchMock.mock.calls.length > 0)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/v1/events')
+    const headers = init.headers as Record<string, string>
+    expect(headers.accept).toBe('text/event-stream')
+    expect(headers['x-jimo-access-key']).toBe('lan-secret')
+    expect(url).not.toContain('lan-secret')
+
+    push?.(': connected\n\n')
+    push?.(
+      'id: 3\nevent: workspace-changed\ndata: {"seq":3,"timestamp":"2026-01-01T00:00:00.000Z","scope":"records","origin":"mcp"}\n\n'
+    )
+    await waitFor(() => received.length > 0)
+    expect(received[0]).toMatchObject({ seq: 3, scope: 'records', origin: 'mcp' })
+
+    stop()
+    await waitFor(() => capturedSignal?.aborted === true)
+  })
+
+  it('stops retrying the HTTP stream when the server rejects the access key', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(
+        { error: { code: 'UNAUTHORIZED_LAN', message: 'Access key required' } },
+        401
+      )
+    )
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    const stop = transport.subscribeWorkspaceChanges(() => {})
+    await waitFor(() => fetchMock.mock.calls.length > 0)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it('reconnects with capped exponential backoff after a transient failure', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValue(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start() {
+              // Keep the stream open like a live SSE endpoint.
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } }
+        )
+      )
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    const stop = transport.subscribeWorkspaceChanges(() => {})
+
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    stop()
+    await vi.advanceTimersByTimeAsync(0)
+  })
+
+  it('restarts an auth-paused SSE subscription once an API call saves the access key', async () => {
+    let sseAttempts = 0
+    let push: ((text: string) => void) | undefined
+    const fetchMock = vi.fn((url: string | URL | Request, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>
+      if (String(url).endsWith('/api/v1/events')) {
+        sseAttempts += 1
+        if (headers['x-jimo-access-key'] !== 'secret-key') {
+          return Promise.resolve(
+            jsonResponse(
+              { error: { code: 'UNAUTHORIZED_LAN', message: 'Access key required' } },
+              401
+            )
+          )
+        }
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            push = (text: string) => controller.enqueue(new TextEncoder().encode(text))
+          }
+        })
+        return Promise.resolve(
+          new Response(body, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' }
+          })
+        )
+      }
+      if (headers['x-jimo-access-key'] !== 'secret-key') {
+        return Promise.resolve(
+          jsonResponse(
+            { error: { code: 'UNAUTHORIZED_LAN', message: 'Access key required' } },
+            401
+          )
+        )
+      }
+      return Promise.resolve(jsonResponse([base]))
+    })
+    const requestAccessKey = vi.fn().mockResolvedValue('secret-key')
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      requestAccessKey
+    })
+    const received: WorkspaceChangeEvent[] = []
+    const stop = transport.subscribeWorkspaceChanges((event) => received.push(event))
+
+    await waitFor(() => sseAttempts === 1)
+    await transport.listBases()
+    expect(requestAccessKey).toHaveBeenCalledTimes(1)
+    await waitFor(() => sseAttempts === 2)
+
+    const eventCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).endsWith('/api/v1/events')
+    )
+    const retryHeaders = eventCalls[1]?.[1]?.headers as Record<string, string>
+    expect(retryHeaders['x-jimo-access-key']).toBe('secret-key')
+
+    push?.(
+      'id: 5\nevent: workspace-changed\ndata: {"seq":5,"timestamp":"2026-01-01T00:00:00.000Z","scope":"records","origin":"external_sqlite"}\n\n'
+    )
+    await waitFor(() => received.length > 0)
+    expect(received[0]).toMatchObject({ seq: 5, scope: 'records' })
+    stop()
+  })
+
+  it('synthesizes an external reconcile event after a reconnection', async () => {
+    vi.useFakeTimers()
+    let attempt = 0
+    const fetchMock = vi.fn(() => {
+      attempt += 1
+      const body =
+        attempt === 1
+          ? new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.close()
+              }
+            })
+          : new ReadableStream<Uint8Array>({
+              start() {
+                // Keep the reconnected stream open like a live SSE endpoint.
+              }
+            })
+      return Promise.resolve(
+        new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' }
+        })
+      )
+    })
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    const received: WorkspaceChangeEvent[] = []
+    const stop = transport.subscribeWorkspaceChanges((event) => received.push(event))
+
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(received).toHaveLength(0)
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(received).toHaveLength(1)
+    expect(received[0]).toMatchObject({
+      seq: 0,
+      scope: 'external',
+      origin: 'external_sqlite'
+    })
+
+    stop()
+    await vi.advanceTimersByTimeAsync(0)
   })
 
   it('rejects with the original 401 when the operator cancels the prompt', async () => {

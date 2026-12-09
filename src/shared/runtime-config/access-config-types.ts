@@ -17,6 +17,8 @@ export const MCP_CLIENT_AGENTS = [
 
 export type McpClientAgentId = (typeof MCP_CLIENT_AGENTS)[number]
 
+export type McpTransportMode = 'http' | 'stdio'
+
 export interface DetectedMcpClientStatus {
   agentId: McpClientAgentId
   displayName: string
@@ -24,6 +26,7 @@ export interface DetectedMcpClientStatus {
   configFileExists: boolean
   installed: boolean
   detected?: boolean
+  installedTransport?: McpTransportMode
 }
 
 export interface LocalAccessConfig {
@@ -43,6 +46,11 @@ export interface UpdateLocalAccessConfigInput {
   regenerateAccessKey?: boolean
   mcpHttpEnabled?: boolean
   trayKeepAlive?: boolean
+}
+
+export interface McpRuntimeEnvironmentHint {
+  ephemeralStdioPath: boolean
+  recommendedTransport: McpTransportMode
 }
 
 export interface RuntimeStatusSnapshot {
@@ -65,4 +73,5 @@ export interface RuntimeStatusSnapshot {
   }
   accessConfig: LocalAccessConfig
   mcpClients: DetectedMcpClientStatus[]
+  mcpEnvironment: McpRuntimeEnvironmentHint
 }

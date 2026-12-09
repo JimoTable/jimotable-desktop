@@ -1,6 +1,10 @@
-import type { FastifyInstance, FastifyRequest } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { JimoError } from '@shared/errors/jimo-error'
-import { MCP_CLIENT_AGENTS, type McpClientAgentId } from '@shared/runtime-config/access-config-types'
+import {
+  MCP_CLIENT_AGENTS,
+  type McpClientAgentId,
+  type McpTransportMode
+} from '@shared/runtime-config/access-config-types'
 import type { LocalAccessConfig, RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
 import type {
   CommitChangeSetRequest,
@@ -26,6 +30,8 @@ export interface V1ApiRouteContext {
     input: UpdateLocalAccessConfigInput
   ) => Promise<RuntimeStatusSnapshot>
   rebindHttpServer: () => Promise<void>
+  /** Optional so fake-API unit servers keep working without a live change hub. */
+  runWithOrigin?: <T>(origin: 'lan_api', fn: () => T) => T
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -82,6 +88,7 @@ function redactRuntimeStatus(status: RuntimeStatusSnapshot): RuntimeStatusSnapsh
     sqlitePath: '',
     attachmentsDir: '',
     mcpClients: [],
+    mcpEnvironment: { ephemeralStdioPath: false, recommendedTransport: 'http' },
     mcpStdioCommand: { command: '', args: [] },
     accessConfig: {
       ...status.accessConfig,
@@ -121,6 +128,23 @@ function safeHeaderFileName(fileName: string): string {
   return fileName.replace(/["\r\n]/g, '_').slice(0, 200)
 }
 
+function optionalInjectionTransport(body: unknown): McpTransportMode | undefined {
+  if (body === undefined || body === null) {
+    return undefined
+  }
+  if (!isRecord(body)) {
+    throw new JimoError('INVALID_PAYLOAD', 'Request body must be a JSON object')
+  }
+  const transport = body.transport
+  if (transport === undefined || transport === null) {
+    return undefined
+  }
+  if (transport === 'http' || transport === 'stdio') {
+    return transport
+  }
+  throw new JimoError('INVALID_PAYLOAD', "transport must be 'http' or 'stdio'")
+}
+
 function parseAgentId(value: string): McpClientAgentId {
   if (!(MCP_CLIENT_AGENTS as readonly string[]).includes(value)) {
     throw new JimoError('INVALID_PAYLOAD', `Unknown MCP client agent: ${value}`)
@@ -135,12 +159,24 @@ export function registerV1ApiRoutes(
 ): void {
   const ok = { ok: true }
 
+  /** Every mutating route runs inside the LAN origin frame so its emitted event says `lan_api`. */
+  const mutation = <H extends (request: FastifyRequest, reply: FastifyReply) => unknown>(
+    handler: H
+  ): H => {
+    const runWithOrigin = context.runWithOrigin
+    if (!runWithOrigin) {
+      return handler
+    }
+    return ((request: FastifyRequest, reply: FastifyReply) =>
+      runWithOrigin('lan_api', () => handler(request, reply))) as H
+  }
+
   app.get('/api/v1/runtime/status', async (request) => {
     const status = await api.getRuntimeStatus()
     return loopbackFor(request, context) ? status : redactRuntimeStatus(status)
   })
 
-  app.patch('/api/v1/runtime/access-config', async (request, reply) => {
+  app.patch('/api/v1/runtime/access-config', mutation(async (request, reply) => {
     assertLoopback(request, context)
     const input = bodyObject(request) as UpdateLocalAccessConfigInput
     const status = await context.prepareAccessConfigForHttp(input)
@@ -162,19 +198,22 @@ export function registerV1ApiRoutes(
     reply.raw.once('finish', scheduleRebind)
     reply.raw.once('close', scheduleRebind)
     return status
-  })
+  }))
 
-  app.post('/api/v1/runtime/mcp-clients/:agentId/inject', async (request) => {
+  app.post('/api/v1/runtime/mcp-clients/:agentId/inject', mutation(async (request) => {
     assertLoopback(request, context)
-    return api.injectMcpClientConfig(parseAgentId(pathParam(request, 'agentId')))
-  })
+    return api.injectMcpClientConfig(
+      parseAgentId(pathParam(request, 'agentId')),
+      optionalInjectionTransport(request.body)
+    )
+  }))
 
-  app.delete('/api/v1/runtime/mcp-clients/:agentId', async (request) => {
+  app.delete('/api/v1/runtime/mcp-clients/:agentId', mutation(async (request) => {
     assertLoopback(request, context)
     return api.removeMcpClientConfig(parseAgentId(pathParam(request, 'agentId')))
-  })
+  }))
 
-  const exportBackup = async (request: FastifyRequest) => {
+  const exportBackup = mutation(async (request: FastifyRequest) => {
     assertLoopback(request, context)
     const destinationFilePath = requiredString(
       bodyObject(request),
@@ -182,12 +221,12 @@ export function registerV1ApiRoutes(
       'destinationFilePath'
     )
     return api.exportWorkspaceBackup(destinationFilePath)
-  }
-  const importBackup = async (request: FastifyRequest) => {
+  })
+  const importBackup = mutation(async (request: FastifyRequest) => {
     assertLoopback(request, context)
     const sourceFilePath = requiredString(bodyObject(request), 'sourceFilePath', 'sourceFilePath')
     return api.importWorkspaceBackup(sourceFilePath)
-  }
+  })
   for (const prefix of ['/api/v1/runtime/backup', '/api/v1/runtime/workspace']) {
     app.post(`${prefix}/export`, exportBackup)
     app.post(`${prefix}/import`, importBackup)
@@ -201,7 +240,7 @@ export function registerV1ApiRoutes(
     )
   })
 
-  app.post('/api/v1/bases/:baseId/tables/:tableId/tabular/import', async (request) => {
+  app.post('/api/v1/bases/:baseId/tables/:tableId/tabular/import', mutation(async (request) => {
     const body = bodyObject(request)
     return api.executeTabularImport({
       ...body,
@@ -210,7 +249,7 @@ export function registerV1ApiRoutes(
       format: parseTabularFormat(body.format),
       fileBytesBase64: requiredBase64(body, 'fileBytesBase64')
     } as unknown as TabularImportRequest)
-  })
+  }))
 
   app.post('/api/v1/bases/:baseId/tables/:tableId/tabular/export', async (request) => {
     const body = bodyObject(request)
@@ -224,13 +263,13 @@ export function registerV1ApiRoutes(
     } as unknown as ExportTabularInput)
   })
 
-  app.post('/api/v1/attachments', async (request) =>
+  app.post('/api/v1/attachments', mutation(async (request) =>
     api.saveAttachment({
       fileName: requiredString(bodyObject(request), 'fileName', 'Attachment fileName'),
       mimeType: requiredString(bodyObject(request), 'mimeType', 'Attachment MIME type'),
       bytesBase64: requiredBase64(bodyObject(request), 'bytesBase64')
     })
-  )
+  ))
 
   app.get('/api/v1/attachments/:attachmentId/metadata', async (request) => {
     const attachment = await api.readAttachmentBytes(pathParam(request, 'attachmentId'))
@@ -257,24 +296,24 @@ export function registerV1ApiRoutes(
   app.get('/api/v1/openapi.json', async () => buildDynamicOpenApiDocument(api, context.version))
 
   app.get('/api/v1/bases', async () => api.listBases())
-  app.post('/api/v1/bases', async (request) => {
+  app.post('/api/v1/bases', mutation(async (request) => {
     const displayName = requiredString(bodyObject(request), 'displayName', 'Base display name')
     return api.createBase({ displayName })
-  })
-  app.patch('/api/v1/bases/:baseId', async (request) => {
+  }))
+  app.patch('/api/v1/bases/:baseId', mutation(async (request) => {
     const baseId = pathParam(request, 'baseId')
     const displayName = requiredString(bodyObject(request), 'displayName', 'Base display name')
     return api.updateBase({ baseId, displayName })
-  })
-  app.delete('/api/v1/bases/:baseId', async (request) => {
+  }))
+  app.delete('/api/v1/bases/:baseId', mutation(async (request) => {
     await api.deleteBase(pathParam(request, 'baseId'))
     return ok
-  })
+  }))
   app.get('/api/v1/bases/:baseId/schema', async (request) =>
     api.getBaseSchema(pathParam(request, 'baseId'))
   )
 
-  app.post('/api/v1/bases/:baseId/tables', async (request) => {
+  app.post('/api/v1/bases/:baseId/tables', mutation(async (request) => {
     const baseId = pathParam(request, 'baseId')
     const body = bodyObject(request)
     const displayName = requiredString(body, 'displayName', 'Table display name')
@@ -282,26 +321,26 @@ export function registerV1ApiRoutes(
       ? (body.initialFields as never[])
       : undefined
     return api.createTable({ baseId, displayName, initialFields })
-  })
-  app.patch('/api/v1/bases/:baseId/tables/:tableId', async (request) => {
+  }))
+  app.patch('/api/v1/bases/:baseId/tables/:tableId', mutation(async (request) => {
     const baseId = pathParam(request, 'baseId')
     const tableId = pathParam(request, 'tableId')
     const displayName = requiredString(bodyObject(request), 'displayName', 'Table display name')
     return api.renameTable(baseId, tableId, displayName)
-  })
-  app.delete('/api/v1/bases/:baseId/tables/:tableId', async (request) => {
+  }))
+  app.delete('/api/v1/bases/:baseId/tables/:tableId', mutation(async (request) => {
     await api.softDeleteTable(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
     return ok
-  })
-  app.post('/api/v1/bases/:baseId/tables/:tableId/restore', async (request) =>
+  }))
+  app.post('/api/v1/bases/:baseId/tables/:tableId/restore', mutation(async (request) =>
     api.restoreTable(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
-  )
-  app.delete('/api/v1/bases/:baseId/tables/:tableId/purge', async (request) => {
+  ))
+  app.delete('/api/v1/bases/:baseId/tables/:tableId/purge', mutation(async (request) => {
     await api.purgeTable(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
     return ok
-  })
+  }))
 
-  app.post('/api/v1/bases/:baseId/tables/:tableId/fields', async (request) => {
+  app.post('/api/v1/bases/:baseId/tables/:tableId/fields', mutation(async (request) => {
     const baseId = pathParam(request, 'baseId')
     const tableId = pathParam(request, 'tableId')
     return api.createField({
@@ -309,8 +348,8 @@ export function registerV1ApiRoutes(
       baseId,
       tableId
     } as unknown as CreateFieldInput)
-  })
-  app.patch('/api/v1/bases/:baseId/tables/:tableId/fields/:fieldId', async (request) => {
+  }))
+  app.patch('/api/v1/bases/:baseId/tables/:tableId/fields/:fieldId', mutation(async (request) => {
     const baseId = pathParam(request, 'baseId')
     const tableId = pathParam(request, 'tableId')
     return api.updateField({
@@ -319,20 +358,20 @@ export function registerV1ApiRoutes(
       tableId,
       fieldId: pathParam(request, 'fieldId')
     } as unknown as UpdateFieldInput)
-  })
-  app.delete('/api/v1/bases/:baseId/tables/:tableId/fields/:fieldId', async (request) => {
+  }))
+  app.delete('/api/v1/bases/:baseId/tables/:tableId/fields/:fieldId', mutation(async (request) => {
     await api.deleteField(
       pathParam(request, 'baseId'),
       pathParam(request, 'tableId'),
       pathParam(request, 'fieldId')
     )
     return ok
-  })
+  }))
 
   app.get('/api/v1/bases/:baseId/tables/:tableId/views', async (request) =>
     api.listViews(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
   )
-  app.post('/api/v1/bases/:baseId/tables/:tableId/views', async (request) => {
+  app.post('/api/v1/bases/:baseId/tables/:tableId/views', mutation(async (request) => {
     const baseId = pathParam(request, 'baseId')
     const tableId = pathParam(request, 'tableId')
     return api.saveView({
@@ -340,17 +379,17 @@ export function registerV1ApiRoutes(
       baseId,
       tableId
     } as unknown as SaveViewInput)
-  })
+  }))
   app.delete(
     '/api/v1/bases/:baseId/tables/:tableId/views/:viewId',
-    async (request) => {
+    mutation(async (request) => {
       await api.deleteView(
         pathParam(request, 'baseId'),
         pathParam(request, 'tableId'),
         pathParam(request, 'viewId')
       )
       return ok
-    }
+    })
   )
 
   app.post(
@@ -375,12 +414,13 @@ export function registerV1ApiRoutes(
   )
   app.post(
     '/api/v1/bases/:baseId/tables/:tableId/records/change-sets:commit',
-    async (request) =>
+    mutation(async (request) =>
       api.commitChangeSet(
         pathParam(request, 'baseId'),
         pathParam(request, 'tableId'),
         bodyObject(request) as unknown as CommitChangeSetRequest
       )
+    )
   )
 
   app.get('/api/v1/bases/:baseId/trash/tables', async (request) =>
@@ -393,16 +433,16 @@ export function registerV1ApiRoutes(
   })
   app.delete(
     '/api/v1/bases/:baseId/tables/:tableId/trash/:recordId',
-    async (request) => {
+    mutation(async (request) => {
       await api.purgeRecord(
         pathParam(request, 'baseId'),
         pathParam(request, 'tableId'),
         pathParam(request, 'recordId')
       )
       return ok
-    }
+    })
   )
-  app.delete('/api/v1/bases/:baseId/trash', async (request) =>
+  app.delete('/api/v1/bases/:baseId/trash', mutation(async (request) =>
     api.emptyBaseTrash(pathParam(request, 'baseId'))
-  )
+  ))
 }

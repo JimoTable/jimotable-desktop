@@ -1,9 +1,14 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { BackendCore, resolveMcpStdioCommandForContext } from './core-runtime'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
+import {
+  BackendCore,
+  detectEphemeralMcpStdioPath,
+  resolveMcpStdioCommandForContext
+} from './core-runtime'
 import { DEFAULT_HTTP_PORT } from './access-config-store'
 
 const temporaryDirectories: string[] = []
@@ -84,6 +89,288 @@ describe('HTTP startup port recovery', () => {
       displayName: 'Fallback Base'
     })
     await expect(core.listBases()).resolves.toHaveLength(1)
+  })
+})
+
+describe('workspace change events', () => {
+  function createSubscribedCore(directory: string): {
+    core: BackendCore
+    events: WorkspaceChangeEvent[]
+    drain: () => WorkspaceChangeEvent[]
+  } {
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      externalWatchIntervalMs: 60_000
+    })
+    cores.push(core)
+    const events: WorkspaceChangeEvent[] = []
+    core.subscribeWorkspaceChanges((event) => events.push(event))
+    return {
+      core,
+      events,
+      drain: () => events.splice(0, events.length)
+    }
+  }
+
+  it('emits catalog, records, views and trash events only after successful writes', async () => {
+    const directory = createTempDirectory()
+    const { core, events, drain } = createSubscribedCore(directory)
+
+    const base = await core.createBase({ displayName: 'Events' })
+    expect(drain()).toMatchObject([
+      { scope: 'catalog', origin: 'ui', baseId: base.baseId }
+    ])
+
+    await core.updateBase({ baseId: base.baseId, displayName: 'Events 2' })
+    expect(drain()).toMatchObject([{ scope: 'catalog', baseId: base.baseId }])
+
+    const table = await core.createTable({ baseId: base.baseId, displayName: 'Events Table' })
+    expect(drain()).toMatchObject([
+      { scope: 'catalog', baseId: base.baseId, tableId: table.tableId }
+    ])
+
+    await core.renameTable(base.baseId, table.tableId, 'Renamed Table')
+    expect(drain()).toMatchObject([
+      { scope: 'catalog', baseId: base.baseId, tableId: table.tableId }
+    ])
+
+    const field = await core.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text'
+    })
+    expect(drain()).toMatchObject([
+      { scope: 'catalog', baseId: base.baseId, tableId: table.tableId }
+    ])
+    await core.updateField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      fieldId: field.fieldId,
+      displayName: 'Name 2'
+    })
+    expect(drain()).toMatchObject([
+      { scope: 'catalog', baseId: base.baseId, tableId: table.tableId }
+    ])
+
+    const view = await core.saveView({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'All records',
+      config: { filter: { kind: 'matchAll' }, sorts: [], hiddenFieldIds: [], columnWidths: {} }
+    })
+    expect(drain()).toMatchObject([
+      { scope: 'views', baseId: base.baseId, tableId: table.tableId }
+    ])
+    await core.deleteView(base.baseId, table.tableId, view.viewId)
+    expect(drain()).toMatchObject([
+      { scope: 'views', baseId: base.baseId, tableId: table.tableId }
+    ])
+
+    const created = await core.commitChangeSet(base.baseId, table.tableId, {
+      operations: [{ kind: 'CREATE', fields: { [field.fieldId]: 'A' } }]
+    })
+    expect(drain()).toMatchObject([
+      { scope: 'records', origin: 'ui', baseId: base.baseId, tableId: table.tableId }
+    ])
+    const record = created.records[0]
+    if (!record) {
+      throw new Error('Expected a created record')
+    }
+
+    const updated = await core.runWithOrigin('mcp', () =>
+      core.commitChangeSet(base.baseId, table.tableId, {
+        operations: [
+          {
+            kind: 'UPDATE',
+            recordId: record.id,
+            expectedVersion: record.version,
+            fields: { [field.fieldId]: 'B' }
+          }
+        ]
+      })
+    )
+    expect(drain()).toMatchObject([{ scope: 'records', origin: 'mcp' }])
+    const updatedVersion = updated.records[0]?.version
+    if (updatedVersion === undefined) {
+      throw new Error('Expected an updated record version')
+    }
+
+    await core.runWithOrigin('lan_api', () =>
+      core.commitChangeSet(base.baseId, table.tableId, {
+        operations: [
+          { kind: 'DELETE', recordId: record.id, expectedVersion: updatedVersion }
+        ]
+      })
+    )
+    const deletionEvents = drain()
+    expect(deletionEvents.map((event) => event.scope)).toEqual(['records', 'trash'])
+    expect(deletionEvents.every((event) => event.origin === 'lan_api')).toBe(true)
+
+    await core.purgeRecord(base.baseId, table.tableId, record.id)
+    expect(drain()).toMatchObject([
+      { scope: 'trash', baseId: base.baseId, tableId: table.tableId }
+    ])
+
+    await core.emptyBaseTrash(base.baseId)
+    expect(drain()).toMatchObject([{ scope: 'trash', baseId: base.baseId }])
+
+    await core.softDeleteTable(base.baseId, table.tableId)
+    expect(drain().map((event) => event.scope)).toEqual(['catalog', 'trash'])
+    await core.restoreTable(base.baseId, table.tableId)
+    expect(drain().map((event) => event.scope)).toEqual(['catalog', 'trash'])
+    await core.purgeTable(base.baseId, table.tableId)
+    expect(drain().map((event) => event.scope)).toEqual(['catalog', 'trash'])
+
+    const eventCountBeforeFailure = events.length
+    await expect(core.deleteBase('base_missing')).rejects.toThrow()
+    expect(events).toHaveLength(eventCountBeforeFailure)
+
+    await core.deleteBase(base.baseId)
+    expect(drain()).toMatchObject([{ scope: 'catalog', baseId: base.baseId }])
+  })
+
+  it('derives the live-event origin from the transport frame, not caller provenance', async () => {
+    const directory = createTempDirectory()
+    const { core, drain } = createSubscribedCore(directory)
+    const base = await core.createBase({ displayName: 'Origin Base' })
+    const table = await core.createTable({ baseId: base.baseId, displayName: 'Origin Table' })
+    const field = await core.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text'
+    })
+    drain()
+
+    await core.runWithOrigin('lan_api', () =>
+      core.commitChangeSet(base.baseId, table.tableId, {
+        operations: [{ kind: 'CREATE', fields: { [field.fieldId]: 'LAN write' } }],
+        provenance: 'ui'
+      })
+    )
+
+    expect(drain()).toMatchObject([{ scope: 'records', origin: 'lan_api' }])
+  })
+
+  it('labels imports and backup restores with their own scopes and origins', async () => {
+    const directory = createTempDirectory()
+    const { core, drain } = createSubscribedCore(directory)
+    const base = await core.createBase({ displayName: 'Import Base' })
+    const table = await core.createTable({ baseId: base.baseId, displayName: 'Import Table' })
+    const field = await core.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text'
+    })
+    drain()
+
+    const csv = 'Name,Extra\n甲,1\n'
+    const imported = await core.executeTabularImport({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      format: 'csv',
+      fileBytesBase64: Buffer.from(csv, 'utf8').toString('base64'),
+      mappings: [
+        { sourceHeader: 'Name', targetFieldId: field.fieldId },
+        {
+          sourceHeader: 'Extra',
+          targetFieldId: null,
+          createField: { displayName: 'Extra', fieldType: 'short_text' }
+        }
+      ]
+    })
+    expect(imported.createdFieldIds).toHaveLength(1)
+    const importEvents = drain()
+    expect(importEvents.map((event) => event.scope)).toEqual(['records', 'catalog'])
+    expect(importEvents.every((event) => event.origin === 'import')).toBe(true)
+
+    const backupPath = join(directory, 'workspace-backup.jimo.sqlite')
+    await core.exportWorkspaceBackup(backupPath)
+    await core.importWorkspaceBackup(backupPath)
+    expect(drain()).toMatchObject([{ scope: 'backup' }])
+  })
+})
+
+describe('MCP runtime environment and transport injection', () => {
+  it('recommends HTTP and carries the ephemeral stdio hint into runtime status', async () => {
+    const directory = createTempDirectory()
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      ephemeralStdioPath: true
+    })
+    cores.push(core)
+    const status = await core.getRuntimeStatus()
+    expect(status.mcpEnvironment).toEqual({
+      ephemeralStdioPath: true,
+      recommendedTransport: 'http'
+    })
+  })
+
+  it('recommends stdio when HTTP is disabled and refuses to inject HTTP config', async () => {
+    const directory = createTempDirectory()
+    const configPath = join(directory, 'home', 'claude.json')
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      configMap: { 'claude-code': configPath },
+      mcpHttpEnabled: false
+    })
+    cores.push(core)
+    const status = await core.getRuntimeStatus()
+    expect(status.mcpEnvironment.recommendedTransport).toBe('stdio')
+
+    await expect(core.injectMcpClientConfig('claude-code', 'http')).rejects.toMatchObject({
+      code: 'INVALID_PAYLOAD',
+      message: expect.stringContaining('disabled')
+    })
+    await expect(core.injectMcpClientConfig('claude-code', 'stdio')).resolves.toMatchObject({
+      installed: true,
+      installedTransport: 'stdio'
+    })
+  })
+
+  it('writes the live HTTP URL of the bound listener', async () => {
+    const directory = createTempDirectory()
+    const configPath = join(directory, 'home', 'claude.json')
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      configMap: { 'claude-code': configPath },
+      httpPort: 0
+    })
+    cores.push(core)
+    const status = await core.start()
+    const injected = await core.injectMcpClientConfig('claude-code', 'http')
+    expect(injected.installedTransport).toBe('http')
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      mcpServers: Record<string, unknown>
+    }
+    expect(parsed.mcpServers.jimotable).toEqual({
+      type: 'http',
+      url: `http://127.0.0.1:${status.httpPort}/mcp`
+    })
+  })
+
+  it('detects AppImage and temporary mount stdio paths', () => {
+    expect(
+      detectEphemeralMcpStdioPath(
+        { command: 'node', args: ['/tmp/.mount_JimoTable/cli/index.cjs'] },
+        undefined
+      )
+    ).toBe(true)
+    expect(
+      detectEphemeralMcpStdioPath({ command: 'jimotable', args: ['mcp'] }, undefined)
+    ).toBe(false)
+    expect(
+      detectEphemeralMcpStdioPath(
+        { command: 'node', args: ['/opt/jimotable/cli/index.cjs'] },
+        '/tmp/.mount_JimoTable/JimoTable.AppImage'
+      )
+    ).toBe(true)
   })
 })
 

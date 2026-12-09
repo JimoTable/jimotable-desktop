@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-09
+
+### Added
+- Version single source of truth: the packaged app version now comes from `package.json` via `JIMO_APP_VERSION`, and the release workflow refuses a tag that does not match it.
+- MCP one-click injection now supports both `http` (Streamable HTTP) and `stdio` transports across all 14 supported MCP clients, including the recommended transport in runtime status and Antigravity dual-path detection/sync (`~/.gemini/config/mcp_config.json` & `~/.gemini/antigravity/mcp_config.json` with rollback on multi-file write failure).
+- Live workspace synchronization for open clients: scoped workspace-change events over Electron IPC and LAN SSE, silent reconciliation of bases, schema, records, views and trash, reconnect reconciliation after outages, and SSE access-key recovery for LAN tabs that authenticate after the first load.
+- Unsaved inspector edits are preserved through background refreshes: unchanged rows keep their object identity, dirty drafts survive unrelated row updates, and externally updated or deleted rows surface a conflict notice with the draft's original `expectedVersion`.
+- Strict MCP tool schemas for Query DSL v1 requests, changesets, field definitions and named views, plus `jimo_list_views` / `jimo_save_view` / `jimo_delete_view` tools.
+- Codex `config.toml` edits now pass a zero-dependency structural validator before writing, refusing malformed TOML, duplicate keys, and non-table or inline-table `mcp_servers` definitions while preserving the original bytes.
+- LAN SSE streams are bounded by an active-connection cap and backpressure budget; stalled clients coalesce invalidations or are disconnected, and stream responses send `Referrer-Policy: no-referrer`.
+
+### Fixed
+- OpenCode MCP config is written in its native `{ type: 'local', command: [...] }` / `{ type: 'remote', url }` format instead of the unsupported `command` + `args` shape.
+- AppImage installs warn before choosing `stdio` injection because the temporary mount path changes across restarts.
+- LAN browser record writes are emitted with `origin: 'lan_api'` from the actual transport channel instead of being dropped as Electron self-events.
+- A silent schema refresh can no longer undo a table the user switched to while the request was in flight.
+- MCP schemas once again accept empty `and`/`or` nodes, empty select `options`, and attachment `maxFiles` values up to 1000.
+
 ## [0.1.1] - 2026-12-08
 
 ### Added

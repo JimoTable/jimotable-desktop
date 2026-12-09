@@ -25,6 +25,7 @@
     "vite.vendor-chunk-groups.ts",
     "vite-dev-content-security-policy.ts",
     "vitest.config.ts",
+    "package.json",
     "src/main/**/*.ts",
     "src/preload/**/*.ts",
     "src/cli/**/*.ts",

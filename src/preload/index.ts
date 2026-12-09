@@ -3,6 +3,7 @@ import type {
   BackendIpcEnvelope,
   JimoBackendApi
 } from '@shared/rpc/backend-rpc-contract'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 
 function invokeRpc<K extends keyof JimoBackendApi>(
   method: K,
@@ -18,6 +19,19 @@ function onWindowMaximizedChange(listener: (maximized: boolean) => void): () => 
   ipcRenderer.on('jimo:window:maximized-changed', handler)
   return () => {
     ipcRenderer.removeListener('jimo:window:maximized-changed', handler)
+  }
+}
+
+function onWorkspaceChanged(listener: (event: WorkspaceChangeEvent) => void): () => void {
+  const handler = (
+    _event: Electron.IpcRendererEvent,
+    workspaceEvent: WorkspaceChangeEvent
+  ): void => {
+    listener(workspaceEvent)
+  }
+  ipcRenderer.on('jimo:workspace:changed', handler)
+  return () => {
+    ipcRenderer.removeListener('jimo:workspace:changed', handler)
   }
 }
 
@@ -40,7 +54,7 @@ const jimoDesktopBridge = {
   windowQuit: (): Promise<void> => ipcRenderer.invoke('jimo:window:quit'),
   openExternal: (url: string): Promise<boolean> =>
     ipcRenderer.invoke('jimo:window:open-external', url),
-  onWindowMaximizedChange
+  onWindowMaximizedChange,
+  onWorkspaceChanged
 }
-
 contextBridge.exposeInMainWorld('jimoDesktop', jimoDesktopBridge)

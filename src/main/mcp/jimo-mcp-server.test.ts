@@ -6,6 +6,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -19,16 +21,24 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { parse as parseYaml } from 'yaml'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { CatalogBase, CatalogField, CatalogTable } from '@shared/catalog/catalog-types'
+import type {
+  CatalogBase,
+  CatalogField,
+  CatalogTable,
+  NamedView
+} from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
 import { MCP_CLIENT_AGENTS } from '@shared/runtime-config/access-config-types'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import { BackendCore } from '../backend/core-runtime'
 import {
   AgentMcpConfigInjector,
   type McpServerCommand
 } from './agent-mcp-config-injector'
+import { assertValidCodexToml, decodeTomlBasicString } from './codex-toml-config'
 import {
   hasJson5Entry,
+  readJson5Entry,
   removeJson5Entry,
   upsertJson5Entry
 } from './json5-config-editor'
@@ -207,10 +217,332 @@ describe('JimoTable MCP server', () => {
   })
 })
 
+describe('JimoTable MCP strict schemas and named views', () => {
+  async function connectCore(): Promise<{
+    core: BackendCore
+    client: Client
+  }> {
+    const directory = createTempDirectory()
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    cores.push(core)
+    activeServer = createJimoMcpServer(core)
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    activeClient = new Client({ name: 'jimotable-strict-schemas', version: '1.0.0' })
+    await activeServer.connect(serverTransport)
+    await activeClient.connect(clientTransport)
+    return { core, client: activeClient }
+  }
+
+  async function createFixture(core: BackendCore): Promise<{
+    base: CatalogBase
+    table: CatalogTable
+    field: CatalogField
+  }> {
+    const base = await core.engine.createBase({ displayName: 'Schema Base' })
+    const table = await core.engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Schema Table'
+    })
+    const field = await core.engine.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text'
+    })
+    return { base, table, field }
+  }
+
+  it('serializes every tools/list input schema as a valid JSON object schema', async () => {
+    const { client } = await connectCore()
+    const listed = await client.listTools()
+    expect(listed.tools.length).toBeGreaterThanOrEqual(20)
+    for (const tool of listed.tools) {
+      const schema = tool.inputSchema as { type?: string; properties?: unknown }
+      expect(schema, tool.name).toBeTypeOf('object')
+      expect(schema.type, tool.name).toBe('object')
+      expect(schema.properties, tool.name).toBeTypeOf('object')
+    }
+
+    const byName = new Map(listed.tools.map((tool) => [tool.name, tool]))
+    const queryTool = byName.get('jimo_query_records')
+    if (!queryTool) {
+      throw new Error('Expected jimo_query_records in tools/list')
+    }
+    const queryProperties = (
+      queryTool.inputSchema as {
+        properties?: Record<string, { properties?: Record<string, unknown> }>
+      }
+    ).properties
+    expect(queryProperties?.query?.properties).toMatchObject({
+      filter: expect.anything(),
+      limit: expect.anything(),
+      offset: expect.anything()
+    })
+    const changeSetTool = byName.get('jimo_commit_changeset')
+    if (!changeSetTool) {
+      throw new Error('Expected jimo_commit_changeset in tools/list')
+    }
+    const changeSetProperties = (
+      changeSetTool.inputSchema as {
+        properties?: Record<string, { properties?: Record<string, unknown> }>
+      }
+    ).properties
+    expect(changeSetProperties?.request?.properties).toMatchObject({
+      operations: expect.anything(),
+      provenance: expect.anything()
+    })
+    for (const viewTool of ['jimo_list_views', 'jimo_save_view', 'jimo_delete_view']) {
+      expect(byName.has(viewTool)).toBe(true)
+    }
+  })
+
+  it('rejects invalid query and changeset payloads before touching the engine', async () => {
+    const { core, client } = await connectCore()
+    const { base, table } = await createFixture(core)
+
+    const invalidQuery = await client.callTool({
+      name: 'jimo_query_records',
+      arguments: { baseId: base.baseId, tableId: table.tableId, query: { limit: 0 } }
+    })
+    expect(invalidQuery.isError).toBe(true)
+
+    const invalidChangeset = await client.callTool({
+      name: 'jimo_commit_changeset',
+      arguments: {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        request: { operations: [] }
+      }
+    })
+    expect(invalidChangeset.isError).toBe(true)
+
+    const invalidOperation = await client.callTool({
+      name: 'jimo_commit_changeset',
+      arguments: {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        request: { operations: [{ kind: 'CREATE' }] }
+      }
+    })
+    expect(invalidOperation.isError).toBe(true)
+  })
+
+  it('accepts a nested recursive filter and defaults changeset provenance to mcp', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+    const events: WorkspaceChangeEvent[] = []
+    core.subscribeWorkspaceChanges((event) => events.push(event))
+
+    const queried = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      query: {
+        filter: {
+          kind: 'and',
+          children: [
+            {
+              kind: 'predicate',
+              fieldId: field.fieldId,
+              operator: 'CONTAINS',
+              value: { type: 'STRING', value: 'a' }
+            },
+            {
+              kind: 'or',
+              children: [
+                { kind: 'matchAll' },
+                {
+                  kind: 'predicate',
+                  fieldId: field.fieldId,
+                  operator: 'IS_NOT_NULL'
+                }
+              ]
+            }
+          ]
+        }
+      }
+    })
+    expect(queried.totalCount).toBe(0)
+
+    events.splice(0, events.length)
+    await callTool(client, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      request: {
+        operations: [{ kind: 'CREATE', fields: { [field.fieldId]: 'alpha' } }]
+      }
+    })
+    const recordEvent = events.find((event) => event.scope === 'records')
+    expect(recordEvent).toMatchObject({ origin: 'mcp', baseId: base.baseId, tableId: table.tableId })
+  })
+
+  it('accepts empty logical nodes, empty select options and attachment maxFiles boundaries', async () => {
+    const { core, client } = await connectCore()
+    const { base, table } = await createFixture(core)
+
+    const emptyAnd = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      query: { filter: { kind: 'and', children: [] } }
+    })
+    expect(emptyAnd.totalCount).toBe(0)
+    const emptyOr = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      query: { filter: { kind: 'or', children: [] } }
+    })
+    expect(emptyOr.totalCount).toBe(0)
+
+    const emptySelect = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Empty select',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: { options: [] },
+        nullable: true,
+        defaultValue: null
+      }
+    })) as unknown as CatalogField
+    expect(emptySelect.fieldType).toBe('single_select')
+
+    for (const maxFiles of [201, 1000]) {
+      const attachment = (await callTool(client, 'jimo_create_field', {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        displayName: `Attachment ${maxFiles}`,
+        fieldType: 'attachment',
+        definition: {
+          type: 'attachment',
+          config: { maxFiles },
+          nullable: true,
+          defaultValue: null
+        }
+      })) as unknown as CatalogField
+      expect(attachment.definition).toMatchObject({ config: { maxFiles } })
+    }
+
+    const rejected = await client.callTool({
+      name: 'jimo_create_field',
+      arguments: {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        displayName: 'Attachment too many',
+        fieldType: 'attachment',
+        definition: {
+          type: 'attachment',
+          config: { maxFiles: 1001 },
+          nullable: true,
+          defaultValue: null
+        }
+      }
+    })
+    expect(rejected.isError).toBe(true)
+  })
+
+  it('accepts a typed select definition and round-trips named views', async () => {
+    const { core, client } = await connectCore()
+    const { base, table } = await createFixture(core)
+
+    const statusField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Status',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: {
+          options: [
+            { key: 'todo', label: '待处理', color: 'blue' },
+            { key: 'done', label: '已完成', color: 'green' }
+          ]
+        },
+        nullable: false,
+        defaultValue: 'todo'
+      }
+    })) as unknown as CatalogField
+    expect(statusField.fieldType).toBe('single_select')
+
+    const initialList = await callTool(client, 'jimo_list_views', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })
+    expect(initialList).toEqual([])
+
+    const saved = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: '待处理',
+      isDefault: true,
+      config: {
+        filter: {
+          kind: 'predicate',
+          fieldId: statusField.fieldId,
+          operator: 'EQ',
+          value: { type: 'STRING', value: 'todo' }
+        },
+        sorts: [{ fieldId: statusField.fieldId, direction: 'ASC' }],
+        hiddenFieldIds: [],
+        columnWidths: { [statusField.fieldId]: 180 }
+      }
+    })) as unknown as NamedView
+    expect(saved.displayName).toBe('待处理')
+    expect(saved.isDefault).toBe(true)
+
+    const listed = (await callTool(client, 'jimo_list_views', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })) as unknown as NamedView[]
+    expect(listed.map((view) => view.viewId)).toEqual([saved.viewId])
+
+    await callTool(client, 'jimo_delete_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      viewId: saved.viewId
+    })
+    const afterDelete = await callTool(client, 'jimo_list_views', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })
+    expect(afterDelete).toEqual([])
+  })
+})
+
 describe('agent MCP config injector', () => {
   const serverCommand: McpServerCommand = {
     command: 'node',
     args: ['/tmp/jimotable-cli.cjs', 'mcp', '--data-dir', '/tmp/jimo-data']
+  }
+
+  interface AntigravityPaths {
+    homeDir: string
+    cliPath: string
+    desktopPath: string
+  }
+
+  function createAntigravityHome(): AntigravityPaths {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(homeDir, { recursive: true })
+    return {
+      homeDir,
+      cliPath: join(homeDir, '.gemini', 'config', 'mcp_config.json'),
+      desktopPath: join(homeDir, '.gemini', 'antigravity', 'mcp_config.json')
+    }
+  }
+
+  function writeJsonFile(path: string, value: unknown): void {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  }
+
+  function readMcpServers(path: string): Record<string, unknown> {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
+      mcpServers?: Record<string, unknown>
+    }
+    return parsed.mcpServers ?? {}
   }
 
   it('injects and removes JSON configs without losing other servers', () => {
@@ -284,19 +616,397 @@ describe('agent MCP config injector', () => {
     for (const agentId of ['cursor', 'opencode', 'antigravity'] as const) {
       const configPath = configMap[agentId]
       expect(injector.detect(agentId).installed).toBe(false)
-      expect(injector.inject(agentId).installed).toBe(true)
+      const injected = injector.inject(agentId)
+      expect(injected.installed).toBe(true)
+      expect(injected.installedTransport).toBe('stdio')
       const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>
       expect(parsed.keep).toBe(true)
       expect((parsed[parentKeyByAgent[agentId]] as Record<string, unknown>).existing).toBeDefined()
-      expect((parsed[parentKeyByAgent[agentId]] as Record<string, unknown>).jimotable).toEqual({
-        command: serverCommand.command,
-        args: serverCommand.args
-      })
+      expect((parsed[parentKeyByAgent[agentId]] as Record<string, unknown>).jimotable).toEqual(
+        agentId === 'opencode'
+          ? {
+              type: 'local',
+              command: [serverCommand.command, ...serverCommand.args],
+              enabled: true
+            }
+          : {
+              command: serverCommand.command,
+              args: serverCommand.args
+            }
+      )
       expect(injector.remove(agentId).installed).toBe(false)
       const cleaned = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>
       expect((cleaned[parentKeyByAgent[agentId]] as Record<string, unknown>).jimotable).toBeUndefined()
       expect((cleaned[parentKeyByAgent[agentId]] as Record<string, unknown>).existing).toBeDefined()
     }
+  })
+
+  it('writes exact http and stdio formats for all five clients and reports installedTransport', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(homeDir, { recursive: true })
+    const configMap = {
+      'claude-code': join(homeDir, 'claude.json'),
+      codex: join(homeDir, 'codex.toml'),
+      cursor: join(homeDir, 'cursor.json'),
+      opencode: join(homeDir, 'opencode.json'),
+      antigravity: join(homeDir, 'antigravity.json')
+    } as const
+    const httpUrl = 'http://127.0.0.1:18420/mcp'
+    const injector = new AgentMcpConfigInjector({
+      homeDir,
+      serverCommand,
+      configMap,
+      httpUrl
+    })
+    const parentKeyByAgent = {
+      'claude-code': 'mcpServers',
+      cursor: 'mcpServers',
+      opencode: 'mcp',
+      antigravity: 'mcpServers'
+    } as const
+
+    function readJsonEntry(agentId: keyof typeof parentKeyByAgent): unknown {
+      const parsed = JSON.parse(readFileSync(configMap[agentId], 'utf8')) as Record<
+        string,
+        Record<string, unknown>
+      >
+      return parsed[parentKeyByAgent[agentId]]?.jimotable
+    }
+
+    const jsonAgents = ['claude-code', 'cursor', 'opencode', 'antigravity'] as const
+    for (const agentId of [...jsonAgents, 'codex' as const]) {
+      const stdio = injector.inject(agentId)
+      expect(stdio.installed).toBe(true)
+      expect(stdio.installedTransport).toBe('stdio')
+      if (agentId === 'codex') {
+        const text = readFileSync(configMap.codex, 'utf8')
+        expect(text).toContain('[mcp_servers.jimotable]')
+        expect(text).toContain(`command = "${serverCommand.command}"`)
+        expect(text).toContain('args = ["/tmp/jimotable-cli.cjs", "mcp", "--data-dir", "/tmp/jimo-data"]')
+        expect(text).not.toContain('url =')
+      } else {
+        expect(readJsonEntry(agentId)).toEqual(
+          agentId === 'opencode'
+            ? {
+                type: 'local',
+                command: [serverCommand.command, ...serverCommand.args],
+                enabled: true
+              }
+            : { command: serverCommand.command, args: serverCommand.args }
+        )
+      }
+
+      const http = injector.inject(agentId, 'http')
+      expect(http.installed).toBe(true)
+      expect(http.installedTransport).toBe('http')
+      if (agentId === 'codex') {
+        const text = readFileSync(configMap.codex, 'utf8')
+        expect(text).toContain('[mcp_servers.jimotable]')
+        expect(text).toContain(`url = "${httpUrl}"`)
+        expect(text).not.toContain(`command = "${serverCommand.command}"`)
+      } else if (agentId === 'opencode') {
+        expect(readJsonEntry(agentId)).toEqual({
+          type: 'remote',
+          url: httpUrl,
+          enabled: true
+        })
+      } else if (agentId === 'claude-code') {
+        expect(readJsonEntry(agentId)).toEqual({ type: 'http', url: httpUrl })
+      } else {
+        expect(readJsonEntry(agentId)).toEqual({ url: httpUrl })
+      }
+    }
+
+    const overridden = injector.inject('cursor', 'http', 'http://127.0.0.1:19999/mcp')
+    expect(overridden.installedTransport).toBe('http')
+    expect(readJsonEntry('cursor')).toEqual({ url: 'http://127.0.0.1:19999/mcp' })
+  })
+
+  it('resolves antigravity to the desktop config when only ~/.gemini/antigravity exists', () => {
+    const { homeDir, cliPath, desktopPath } = createAntigravityHome()
+    writeJsonFile(desktopPath, {
+      mcpServers: { openmotion: { command: 'openmotion-mcp' } }
+    })
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+
+    const detected = injector.detect('antigravity')
+    expect(detected.detected).toBe(true)
+    expect(detected.configFileExists).toBe(true)
+    expect(detected.configPath).toBe(desktopPath)
+    expect(detected.installed).toBe(false)
+
+    const http = injector.inject('antigravity', 'http')
+    expect(http.installed).toBe(true)
+    expect(http.installedTransport).toBe('http')
+    expect(existsSync(cliPath)).toBe(false)
+    expect(readMcpServers(desktopPath)).toEqual({
+      openmotion: { command: 'openmotion-mcp' },
+      jimotable: { url: 'http://127.0.0.1:18420/mcp' }
+    })
+
+    const stdio = injector.inject('antigravity')
+    expect(stdio.installedTransport).toBe('stdio')
+    expect(readMcpServers(desktopPath).jimotable).toEqual({
+      command: serverCommand.command,
+      args: serverCommand.args
+    })
+
+    expect(injector.remove('antigravity').installed).toBe(false)
+    expect(readMcpServers(desktopPath)).toEqual({
+      openmotion: { command: 'openmotion-mcp' }
+    })
+    expect(existsSync(cliPath)).toBe(false)
+  })
+
+  it('resolves antigravity to the desktop config when only its directory exists', () => {
+    const { homeDir, cliPath, desktopPath } = createAntigravityHome()
+    mkdirSync(dirname(desktopPath), { recursive: true })
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+
+    const detected = injector.detect('antigravity')
+    expect(detected.detected).toBe(true)
+    expect(detected.configFileExists).toBe(false)
+    expect(detected.configPath).toBe(desktopPath)
+
+    expect(injector.inject('antigravity', 'http').installedTransport).toBe('http')
+    expect(statSync(desktopPath).isFile()).toBe(true)
+    expect(existsSync(cliPath)).toBe(false)
+  })
+
+  it('syncs both antigravity configs and only reports an agreed install', () => {
+    const { homeDir, cliPath, desktopPath } = createAntigravityHome()
+    writeJsonFile(cliPath, {
+      mcpServers: {
+        openmotion: { command: 'openmotion-mcp' },
+        jimotable: { url: 'http://127.0.0.1:18420/mcp' }
+      }
+    })
+    writeJsonFile(desktopPath, {
+      mcpServers: { pencil: { command: 'pencil-mcp' } }
+    })
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+
+    // Only the CLI file carries the entry, so the pair is not considered installed.
+    expect(injector.detect('antigravity')).toMatchObject({
+      detected: true,
+      configFileExists: true,
+      configPath: cliPath,
+      installed: false
+    })
+
+    const http = injector.inject('antigravity', 'http')
+    expect(http.installed).toBe(true)
+    expect(http.installedTransport).toBe('http')
+    expect(readMcpServers(cliPath)).toEqual({
+      openmotion: { command: 'openmotion-mcp' },
+      jimotable: { url: 'http://127.0.0.1:18420/mcp' }
+    })
+    expect(readMcpServers(desktopPath)).toEqual({
+      pencil: { command: 'pencil-mcp' },
+      jimotable: { url: 'http://127.0.0.1:18420/mcp' }
+    })
+
+    // A transport mismatch on either side must surface as a prompted re-sync.
+    writeJsonFile(desktopPath, {
+      mcpServers: {
+        pencil: { command: 'pencil-mcp' },
+        jimotable: { command: serverCommand.command, args: serverCommand.args }
+      }
+    })
+    const mismatched = injector.detect('antigravity')
+    expect(mismatched.installed).toBe(false)
+    expect(mismatched.installedTransport).toBeUndefined()
+
+    const stdio = injector.inject('antigravity', 'stdio')
+    expect(stdio.installed).toBe(true)
+    expect(stdio.installedTransport).toBe('stdio')
+    expect(readMcpServers(cliPath).jimotable).toEqual({
+      command: serverCommand.command,
+      args: serverCommand.args
+    })
+    expect(readMcpServers(desktopPath).jimotable).toEqual({
+      command: serverCommand.command,
+      args: serverCommand.args
+    })
+
+    expect(injector.remove('antigravity').installed).toBe(false)
+    expect(readMcpServers(cliPath)).toEqual({ openmotion: { command: 'openmotion-mcp' } })
+    expect(readMcpServers(desktopPath)).toEqual({ pencil: { command: 'pencil-mcp' } })
+  })
+
+  it('aborts the antigravity dual write when either companion config is invalid', () => {
+    const { homeDir, cliPath, desktopPath } = createAntigravityHome()
+    writeJsonFile(cliPath, {
+      mcpServers: { openmotion: { command: 'openmotion-mcp' } }
+    })
+    mkdirSync(dirname(desktopPath), { recursive: true })
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+
+    const invalidPayloads = [
+      '{"mcpServers": ',
+      `${JSON.stringify({ mcpServers: ['not-an-object'] })}\n`
+    ]
+    for (const payload of invalidPayloads) {
+      writeFileSync(desktopPath, payload, 'utf8')
+      const cliBefore = readFileSync(cliPath, 'utf8')
+      const desktopBefore = readFileSync(desktopPath, 'utf8')
+
+      expectStorageError(() => injector.inject('antigravity', 'http'))
+
+      expect(readFileSync(cliPath, 'utf8')).toBe(cliBefore)
+      expect(readFileSync(desktopPath, 'utf8')).toBe(desktopBefore)
+      expect(injector.detect('antigravity').installed).toBe(false)
+    }
+  })
+
+  it('rolls back the first antigravity target when the second commit fails', () => {
+    const { homeDir, cliPath, desktopPath } = createAntigravityHome()
+    writeJsonFile(cliPath, {
+      mcpServers: { openmotion: { command: 'openmotion-mcp' } }
+    })
+    writeJsonFile(desktopPath, {
+      mcpServers: { pencil: { command: 'pencil-mcp' } }
+    })
+    const desktopTarget = realpathSync.native(desktopPath)
+    const injector = new AgentMcpConfigInjector({
+      homeDir,
+      serverCommand,
+      writeHooks: {
+        renameFile: (from, to) => {
+          if (to === desktopTarget) {
+            throw new Error('simulated second-target rename failure')
+          }
+          renameSync(from, to)
+        }
+      }
+    })
+
+    const cliBefore = readFileSync(cliPath, 'utf8')
+    const desktopBefore = readFileSync(desktopPath, 'utf8')
+    expectStorageError(() => injector.inject('antigravity', 'http'))
+    expect(readFileSync(cliPath, 'utf8')).toBe(cliBefore)
+    expect(readFileSync(desktopPath, 'utf8')).toBe(desktopBefore)
+
+    const installedEntry = { url: 'http://127.0.0.1:18420/mcp' }
+    writeJsonFile(cliPath, {
+      mcpServers: {
+        openmotion: { command: 'openmotion-mcp' },
+        jimotable: installedEntry
+      }
+    })
+    writeJsonFile(desktopPath, {
+      mcpServers: {
+        pencil: { command: 'pencil-mcp' },
+        jimotable: installedEntry
+      }
+    })
+    const installedCli = readFileSync(cliPath, 'utf8')
+    const installedDesktop = readFileSync(desktopPath, 'utf8')
+    expectStorageError(() => injector.remove('antigravity'))
+    expect(readFileSync(cliPath, 'utf8')).toBe(installedCli)
+    expect(readFileSync(desktopPath, 'utf8')).toBe(installedDesktop)
+
+    expect(readdirSync(dirname(cliPath)).filter((name) => name.includes('.tmp-'))).toEqual([])
+    expect(readdirSync(dirname(desktopPath)).filter((name) => name.includes('.tmp-'))).toEqual([])
+  })
+
+  it('deduplicates antigravity aliases that resolve to one physical config file', () => {
+    if (process.platform === 'win32') {
+      return
+    }
+    const { homeDir, cliPath, desktopPath } = createAntigravityHome()
+    writeJsonFile(cliPath, {
+      mcpServers: { openmotion: { command: 'openmotion-mcp' } }
+    })
+    mkdirSync(dirname(desktopPath), { recursive: true })
+    symlinkSync(cliPath, desktopPath)
+
+    const renames: Array<{ from: string; to: string }> = []
+    const injector = new AgentMcpConfigInjector({
+      homeDir,
+      serverCommand,
+      writeHooks: {
+        renameFile: (from, to) => {
+          renames.push({ from, to })
+          renameSync(from, to)
+        }
+      }
+    })
+
+    const injected = injector.inject('antigravity', 'http')
+    expect(injected.installed).toBe(true)
+    expect(injected.installedTransport).toBe('http')
+    // Both logical config paths resolve to the same physical file: one write only.
+    expect(renames).toHaveLength(1)
+    expect(renames[0]?.to).toBe(realpathSync.native(cliPath))
+    expect(lstatSync(desktopPath).isSymbolicLink()).toBe(true)
+    expect(readMcpServers(cliPath)).toEqual({
+      openmotion: { command: 'openmotion-mcp' },
+      jimotable: { url: 'http://127.0.0.1:18420/mcp' }
+    })
+
+    renames.length = 0
+    expect(injector.remove('antigravity').installed).toBe(false)
+    expect(renames).toHaveLength(1)
+    expect(lstatSync(desktopPath).isSymbolicLink()).toBe(true)
+    expect(readMcpServers(cliPath)).toEqual({
+      openmotion: { command: 'openmotion-mcp' }
+    })
+  })
+
+  it('never syncs the antigravity companion when a config map override is set', () => {
+    const { homeDir, cliPath, desktopPath } = createAntigravityHome()
+    writeJsonFile(cliPath, {
+      mcpServers: { openmotion: { command: 'openmotion-mcp' } }
+    })
+    writeJsonFile(desktopPath, {
+      mcpServers: { pencil: { command: 'pencil-mcp' } }
+    })
+    const overridePath = join(homeDir, 'custom-antigravity.json')
+    const injector = new AgentMcpConfigInjector({
+      homeDir,
+      serverCommand,
+      configMap: { antigravity: overridePath }
+    })
+    const cliBefore = readFileSync(cliPath, 'utf8')
+    const desktopBefore = readFileSync(desktopPath, 'utf8')
+
+    const injected = injector.inject('antigravity', 'http')
+    expect(injected.configPath).toBe(overridePath)
+    expect(injected.installed).toBe(true)
+    expect(readMcpServers(overridePath).jimotable).toEqual({
+      url: 'http://127.0.0.1:18420/mcp'
+    })
+    expect(readFileSync(cliPath, 'utf8')).toBe(cliBefore)
+    expect(readFileSync(desktopPath, 'utf8')).toBe(desktopBefore)
+
+    expect(injector.remove('antigravity').installed).toBe(false)
+    expect(readFileSync(cliPath, 'utf8')).toBe(cliBefore)
+    expect(readFileSync(desktopPath, 'utf8')).toBe(desktopBefore)
+  })
+
+  it('detects legacy url, serverUrl and array-command entries', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(homeDir, { recursive: true })
+    const configMap = {
+      cursor: join(homeDir, 'cursor.json'),
+      opencode: join(homeDir, 'opencode.json')
+    } as const
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand, configMap })
+
+    writeFileSync(
+      configMap.cursor,
+      `${JSON.stringify({ mcpServers: { jimotable: { serverUrl: 'http://127.0.0.1:18420/mcp' } } })}\n`,
+      'utf8'
+    )
+    expect(injector.detect('cursor').installedTransport).toBe('http')
+
+    writeFileSync(
+      configMap.opencode,
+      `${JSON.stringify({ mcp: { jimotable: { command: ['node', 'entry.cjs'] } } })}\n`,
+      'utf8'
+    )
+    expect(injector.detect('opencode').installedTransport).toBe('stdio')
   })
 
   it('preserves existing config permissions and restricts new files', () => {
@@ -388,6 +1098,345 @@ describe('agent MCP config injector', () => {
     const cleanedMultiline = readFileSync(codexPath, 'utf8')
     expect(cleanedMultiline).toContain('[notes]')
     expect(cleanedMultiline).toContain('[model]')
+  })
+
+  it('refuses non-table mcp_servers assignments and preserves the original TOML bytes', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.codex'), { recursive: true })
+    const codexPath = join(homeDir, '.codex', 'config.toml')
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+    const conflicting = [
+      'mcp_servers = 42\n',
+      'mcp_servers = "bad"\n',
+      'mcp_servers = ["bad"]\n',
+      'mcp_servers.jimotable = 123\n'
+    ]
+    for (const original of conflicting) {
+      writeFileSync(codexPath, original, 'utf8')
+      expect(injector.detect('codex').installed).toBe(false)
+      let caught: unknown
+      try {
+        injector.inject('codex')
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toMatchObject({ code: 'STORAGE_ERROR' })
+      expect(readFileSync(codexPath, 'utf8')).toBe(original)
+
+      caught = undefined
+      try {
+        injector.remove('codex')
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toMatchObject({ code: 'STORAGE_ERROR' })
+      expect(readFileSync(codexPath, 'utf8')).toBe(original)
+    }
+  })
+
+  it('refuses inline-table mcp_servers definitions and preserves the original TOML bytes', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.codex'), { recursive: true })
+    const codexPath = join(homeDir, '.codex', 'config.toml')
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+    const conflicting = [
+      'mcp_servers = {}\n',
+      'mcp_servers = { other = { command = "x" } }\n',
+      '[mcp_servers]\njimotable = { command = "old" }\n',
+      '[mcp_servers]\n"jimotable" = { command = "old" }\n',
+      'mcp_servers.jimotable = { command = "old" }\n'
+    ]
+    for (const original of conflicting) {
+      writeFileSync(codexPath, original, 'utf8')
+      expect(injector.detect('codex').installed).toBe(false)
+      expect(injector.detect('codex').installedTransport).toBeUndefined()
+      for (const transport of ['http', 'stdio'] as const) {
+        let caught: unknown
+        try {
+          injector.inject('codex', transport)
+        } catch (error) {
+          caught = error
+        }
+        expect(caught).toMatchObject({ code: 'STORAGE_ERROR' })
+        expect(readFileSync(codexPath, 'utf8')).toBe(original)
+      }
+      let caughtRemove: unknown
+      try {
+        injector.remove('codex')
+      } catch (error) {
+        caughtRemove = error
+      }
+      expect(caughtRemove).toMatchObject({ code: 'STORAGE_ERROR' })
+      expect(readFileSync(codexPath, 'utf8')).toBe(original)
+    }
+  })
+
+  it('refuses duplicate keys within the same TOML table and preserves the original bytes', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.codex'), { recursive: true })
+    const codexPath = join(homeDir, '.codex', 'config.toml')
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+    const original = '[model]\nname = "gpt-5"\nname = "o4-mini"\n'
+    writeFileSync(codexPath, original, 'utf8')
+
+    let caught: unknown
+    try {
+      injector.inject('codex')
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({ code: 'STORAGE_ERROR' })
+    expect(readFileSync(codexPath, 'utf8')).toBe(original)
+
+    caught = undefined
+    try {
+      injector.remove('codex')
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({ code: 'STORAGE_ERROR' })
+    expect(readFileSync(codexPath, 'utf8')).toBe(original)
+  })
+
+  it('detects quoted url and command keys inside the Codex jimotable section', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.codex'), { recursive: true })
+    const codexPath = join(homeDir, '.codex', 'config.toml')
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+    const httpUrl = 'http://127.0.0.1:18420/mcp'
+    const variants: Array<[string, 'http' | 'stdio']> = [
+      [`[mcp_servers.jimotable]\n"url" = "${httpUrl}"\n`, 'http'],
+      [`[mcp_servers.jimotable]\n'url' = "${httpUrl}"\n`, 'http'],
+      ['[mcp_servers.jimotable]\n"command" = "node"\n', 'stdio'],
+      ["[mcp_servers.jimotable]\n'command' = \"node\"\n", 'stdio']
+    ]
+    for (const [original, transport] of variants) {
+      writeFileSync(codexPath, original, 'utf8')
+      const detected = injector.detect('codex')
+      expect(detected.installed).toBe(true)
+      expect(detected.installedTransport).toBe(transport)
+    }
+  })
+
+  it('decodes escaped TOML keys before refusing inline tables and duplicates', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.codex'), { recursive: true })
+    const codexPath = join(homeDir, '.codex', 'config.toml')
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+    const httpUrl = 'http://127.0.0.1:18420/mcp'
+
+    const refused = [
+      '"mcp_\\u0073ervers" = {}\n',
+      'model = "a"\n"mo\\u0064el" = "b"\n',
+      '"\\q" = "b"\n'
+    ]
+    for (const original of refused) {
+      writeFileSync(codexPath, original, 'utf8')
+      expect(injector.detect('codex').installed).toBe(false)
+      for (const transport of ['http', 'stdio'] as const) {
+        let caught: unknown
+        try {
+          injector.inject('codex', transport)
+        } catch (error) {
+          caught = error
+        }
+        expect(caught).toMatchObject({ code: 'STORAGE_ERROR' })
+        expect(readFileSync(codexPath, 'utf8')).toBe(original)
+      }
+      let caughtRemove: unknown
+      try {
+        injector.remove('codex')
+      } catch (error) {
+        caughtRemove = error
+      }
+      expect(caughtRemove).toMatchObject({ code: 'STORAGE_ERROR' })
+      expect(readFileSync(codexPath, 'utf8')).toBe(original)
+    }
+
+    const decodedTransport = [
+      `[mcp_servers.jimotable]\n"\\u0075rl" = "${httpUrl}"\n`,
+      `["mcp_\\u0073ervers"."jimotable"]\n"\\u0075rl" = "${httpUrl}"\n`
+    ]
+    for (const original of decodedTransport) {
+      writeFileSync(codexPath, original, 'utf8')
+      assertValidCodexToml(original, codexPath)
+      const detected = injector.detect('codex')
+      expect(detected.installed).toBe(true)
+      expect(detected.installedTransport).toBe('http')
+    }
+
+    expect(decodeTomlBasicString('mcp_\\u0073ervers')).toBe('mcp_servers')
+    expect(decodeTomlBasicString('mo\\u0064el')).toBe('model')
+    expect(decodeTomlBasicString('\\u0075rl')).toBe('url')
+    for (const invalid of ['\\q', '\\u12', '\\uD800', '\\U00110000', '\\U0000D800', 'trailing\\']) {
+      expectStorageError(() => decodeTomlBasicString(invalid))
+    }
+  })
+
+  it('accepts repeated array-of-tables entries and keeps per-instance duplicate checks', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.codex'), { recursive: true })
+    const codexPath = join(homeDir, '.codex', 'config.toml')
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+
+    const repeated = [
+      '[[skills.config]]',
+      'path = "/skills/a"',
+      'enabled = true',
+      '',
+      '[[skills.config]]',
+      'path = "/skills/b"',
+      'enabled = false',
+      ''
+    ].join('\n')
+    assertValidCodexToml(repeated, codexPath)
+    writeFileSync(codexPath, repeated, 'utf8')
+    expect(injector.detect('codex').installed).toBe(false)
+
+    expect(injector.inject('codex', 'http').installedTransport).toBe('http')
+    let text = readFileSync(codexPath, 'utf8')
+    expect(text).toContain('path = "/skills/a"')
+    expect(text).toContain('path = "/skills/b"')
+    expect(text).toContain('url = "http://127.0.0.1:18420/mcp"')
+
+    expect(injector.inject('codex', 'stdio').installedTransport).toBe('stdio')
+    expect(readFileSync(codexPath, 'utf8')).toContain('command = "node"')
+
+    expect(injector.remove('codex').installed).toBe(false)
+    text = readFileSync(codexPath, 'utf8')
+    expect(text).not.toContain('[mcp_servers.jimotable]')
+    expect(text).toContain('path = "/skills/a"')
+    expect(text).toContain('path = "/skills/b"')
+
+    const nested = [
+      '[[skills.config]]',
+      'path = "/first"',
+      'enabled = true',
+      '',
+      '[[skills.config]]',
+      'path = "/second"',
+      'enabled = false',
+      '',
+      '[skills.config.env]',
+      'FOO = "one"',
+      ''
+    ].join('\n')
+    assertValidCodexToml(nested, codexPath)
+    writeFileSync(codexPath, nested, 'utf8')
+    expect(injector.detect('codex').installed).toBe(false)
+    expect(injector.inject('codex', 'http').installed).toBe(true)
+    expect(readFileSync(codexPath, 'utf8')).toContain('[skills.config.env]')
+    expect(injector.remove('codex').installed).toBe(false)
+
+    const rejected = [
+      '[[skills.config]]\npath = "/a"\npath = "/b"\n',
+      '[[mcp_servers]]\ncommand = "x"\n',
+      '[[mcp_servers.jimotable]]\ncommand = "x"\n'
+    ]
+    for (const original of rejected) {
+      writeFileSync(codexPath, original, 'utf8')
+      let caught: unknown
+      try {
+        injector.inject('codex')
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toMatchObject({ code: 'STORAGE_ERROR' })
+      expect(readFileSync(codexPath, 'utf8')).toBe(original)
+
+      let caughtRemove: unknown
+      try {
+        injector.remove('codex')
+      } catch (error) {
+        caughtRemove = error
+      }
+      expect(caughtRemove).toMatchObject({ code: 'STORAGE_ERROR' })
+      expect(readFileSync(codexPath, 'utf8')).toBe(original)
+    }
+  })
+
+  it('refuses unterminated multiline strings and preserves the original TOML bytes', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.codex'), { recursive: true })
+    const codexPath = join(homeDir, '.codex', 'config.toml')
+    const original = `model = "gpt-5"\nnotes = """unterminated\n[model]\nname = "gpt"\n`
+    writeFileSync(codexPath, original, 'utf8')
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand })
+
+    let caught: unknown
+    try {
+      injector.inject('codex')
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({ code: 'STORAGE_ERROR' })
+    expect(readFileSync(codexPath, 'utf8')).toBe(original)
+  })
+
+  it('injects, switches and removes inside complex valid Codex TOML', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.codex'), { recursive: true })
+    const codexPath = join(homeDir, '.codex', 'config.toml')
+    writeFileSync(
+      codexPath,
+      [
+        '# Codex config kept by the user',
+        'model = "gpt-5"',
+        'approval_policy = "on-request"',
+        '',
+        '[features]',
+        'web_search = true',
+        '',
+        'notes = """',
+        '[mcp_servers.jimotable]',
+        'this is not a header',
+        '"""',
+        '',
+        '[mcp_servers.other]',
+        'command = "other-cli"',
+        'args = ["serve", "--flag"]',
+        '',
+        '[mcp_servers] # table form stays a table',
+        'jimotable_disabled = false',
+        '',
+        '[profiles.fast]',
+        'model = "o4-mini"',
+        'inline = { temperature = 0.2, tags = ["a", "b"] }',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+    const httpUrl = 'http://127.0.0.1:18420/mcp'
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand, httpUrl })
+
+    const http = injector.inject('codex', 'http')
+    expect(http.installed).toBe(true)
+    expect(http.installedTransport).toBe('http')
+    let text = readFileSync(codexPath, 'utf8')
+    // One header in the notes multiline string, one real injected section.
+    expect(text.match(/^\[mcp_servers\.jimotable\]$/gm) ?? []).toHaveLength(2)
+    expect(text).toContain('url = "http://127.0.0.1:18420/mcp"')
+    expect(text).toContain('[mcp_servers.other]')
+    expect(text).toContain('command = "other-cli"')
+    expect(text).toContain('[profiles.fast]')
+    expect(text).toContain('inline = { temperature = 0.2, tags = ["a", "b"] }')
+    expect(text).toContain('this is not a header')
+
+    const stdio = injector.inject('codex', 'stdio')
+    expect(stdio.installedTransport).toBe('stdio')
+    text = readFileSync(codexPath, 'utf8')
+    expect(text).not.toContain('url = "http://127.0.0.1:18420/mcp"')
+    expect(text).toContain(`command = "${serverCommand.command}"`)
+    expect(text.match(/^\[mcp_servers\.jimotable\]$/gm) ?? []).toHaveLength(2)
+
+    expect(injector.remove('codex').installed).toBe(false)
+    text = readFileSync(codexPath, 'utf8')
+    // Only the notes-string occurrence survives; the injected section is gone.
+    expect(text.match(/^\[mcp_servers\.jimotable\]$/gm) ?? []).toHaveLength(1)
+    expect(text).toContain('this is not a header')
+    expect(text).toContain('[mcp_servers.other]')
+    expect(text).toContain('command = "other-cli"')
+    expect(text).toContain('[profiles.fast]')
   })
 
   it('injects and removes TOML config sections without disturbing other sections', () => {
@@ -1916,6 +2965,135 @@ describe('agent MCP config injector', () => {
     }
     expect(thrown).toBeInstanceOf(JimoError)
     expect((thrown as JimoError).code).toBe('STORAGE_ERROR')
+  })
+
+  it('injects http and stdio for JSON5 clients while preserving comments', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(homeDir, { recursive: true })
+    const httpUrl = 'http://127.0.0.1:18420/mcp'
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand, httpUrl })
+
+    const workbuddyPath = join(homeDir, '.workbuddy', 'mcp.json')
+    mkdirSync(dirname(workbuddyPath), { recursive: true })
+    writeFileSync(
+      workbuddyPath,
+      '{\n  // keep the workbuddy comment\n  "mcpServers": {}\n}\n',
+      'utf8'
+    )
+
+    const stdio = injector.inject('workbuddy')
+    expect(stdio.installed).toBe(true)
+    expect(stdio.installedTransport).toBe('stdio')
+    expect(injector.detect('workbuddy').installedTransport).toBe('stdio')
+    const stdioText = readFileSync(workbuddyPath, 'utf8')
+    expect(stdioText).toContain('// keep the workbuddy comment')
+    expect(stdioText).toContain(`"command": "${serverCommand.command}"`)
+    expect(stdioText).not.toContain('"url"')
+
+    const http = injector.inject('workbuddy', 'http')
+    expect(http.installedTransport).toBe('http')
+    expect(injector.detect('workbuddy').installedTransport).toBe('http')
+    const httpText = readFileSync(workbuddyPath, 'utf8')
+    expect(httpText).toContain('// keep the workbuddy comment')
+    expect(httpText).toContain(`"url": "${httpUrl}"`)
+    expect(readJson5Entry(httpText, ['mcpServers'], 'jimotable', workbuddyPath)).toEqual({
+      url: httpUrl
+    })
+
+    expect(injector.inject('codebuddy', 'http').installedTransport).toBe('http')
+    const codebuddyPath = injector.getConfigPath('codebuddy')
+    expect(readFileSync(codebuddyPath, 'utf8')).toContain(`"url": "${httpUrl}"`)
+    expect(injector.inject('codebuddy').installedTransport).toBe('stdio')
+    expect(readFileSync(codebuddyPath, 'utf8')).toContain(`"command": "${serverCommand.command}"`)
+
+    expect(injector.inject('openclaw').installedTransport).toBe('stdio')
+    const openclawPath = injector.getConfigPath('openclaw')
+    expect(
+      readJson5Entry(readFileSync(openclawPath, 'utf8'), ['mcp', 'servers'], 'jimotable', openclawPath)
+    ).toEqual({ command: serverCommand.command, args: serverCommand.args })
+    expect(injector.inject('openclaw', 'http').installedTransport).toBe('http')
+    expect(
+      readJson5Entry(readFileSync(openclawPath, 'utf8'), ['mcp', 'servers'], 'jimotable', openclawPath)
+    ).toEqual({ url: httpUrl })
+
+    expect(injector.remove('workbuddy').installed).toBe(false)
+    expect(injector.remove('openclaw').installed).toBe(false)
+    expect(readFileSync(workbuddyPath, 'utf8')).toContain('// keep the workbuddy comment')
+  })
+
+  it('injects http and stdio for the dsh YAML patch and reports its transport', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(join(homeDir, '.dsh'), { recursive: true })
+    const dshPath = join(homeDir, '.dsh', 'cordis.patch.yml')
+    writeFileSync(
+      dshPath,
+      '# keep the dsh header\n- insert:\n    - id: other-plugin\n      name: other\n',
+      'utf8'
+    )
+    const httpUrl = 'http://127.0.0.1:19999/mcp'
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand, httpUrl })
+
+    const stdio = injector.inject('dsh')
+    expect(stdio.installed).toBe(true)
+    expect(stdio.installedTransport).toBe('stdio')
+    expect(injector.detect('dsh').installedTransport).toBe('stdio')
+    const readDshEntry = (): Record<string, unknown> | undefined => {
+      const parsed = parseYaml(readFileSync(dshPath, 'utf8')) as Array<{
+        insert?: Array<{ id?: string; config?: Record<string, unknown> }>
+      }> | null
+      const children = (parsed ?? []).flatMap((item) => item.insert ?? [])
+      return children.find((child) => child.id === 'mcp-jimotable')?.config
+    }
+    expect(readDshEntry()).toMatchObject({
+      transport: 'stdio',
+      command: serverCommand.command,
+      args: serverCommand.args
+    })
+    expect(readFileSync(dshPath, 'utf8')).toContain('# keep the dsh header')
+    expect(readFileSync(dshPath, 'utf8')).toContain('id: other-plugin')
+
+    const http = injector.inject('dsh', 'http')
+    expect(http.installedTransport).toBe('http')
+    expect(injector.detect('dsh').installedTransport).toBe('http')
+    expect(readDshEntry()).toMatchObject({ transport: 'http', url: httpUrl })
+    expect(readDshEntry()).not.toHaveProperty('command')
+
+    expect(injector.remove('dsh').installed).toBe(false)
+    expect(readFileSync(dshPath, 'utf8')).toContain('id: other-plugin')
+  })
+
+  it('reports installedTransport for all 14 clients in both transport modes', () => {
+    const homeDir = join(createTempDirectory(), 'home')
+    mkdirSync(homeDir, { recursive: true })
+    const httpUrl = 'http://127.0.0.1:18420/mcp'
+    const injector = new AgentMcpConfigInjector({ homeDir, serverCommand, httpUrl })
+
+    for (const agentId of MCP_CLIENT_AGENTS) {
+      const status = injector.inject(agentId)
+      expect(status.installed).toBe(true)
+      expect(status.installedTransport).toBe('stdio')
+      expect(injector.detect(agentId).installedTransport).toBe('stdio')
+    }
+    for (const agentId of MCP_CLIENT_AGENTS) {
+      const status = injector.inject(agentId, 'http')
+      expect(status.installed).toBe(true)
+      expect(status.installedTransport).toBe('http')
+      expect(injector.detect(agentId).installedTransport).toBe('http')
+    }
+
+    expect(readFileSync(join(homeDir, '.codex', 'config.toml'), 'utf8')).toContain(
+      `url = "${httpUrl}"`
+    )
+    expect(readFileSync(join(homeDir, '.dsh', 'cordis.patch.yml'), 'utf8')).toContain(
+      'transport: http'
+    )
+    expect(readFileSync(join(homeDir, '.workbuddy', 'mcp.json'), 'utf8')).toContain(
+      `"url": "${httpUrl}"`
+    )
+
+    for (const agentId of MCP_CLIENT_AGENTS) {
+      expect(injector.remove(agentId).installed).toBe(false)
+    }
   })
 })
 

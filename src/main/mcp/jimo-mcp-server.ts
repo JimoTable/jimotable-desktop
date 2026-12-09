@@ -1,6 +1,10 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { FIELD_TYPES, type TabularFormat } from '@shared/catalog/catalog-types'
+import {
+  FIELD_TYPES,
+  type NamedViewConfig,
+  type TabularFormat
+} from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
 import type {
   CommitChangeSetRequest,
@@ -8,6 +12,13 @@ import type {
 } from '@shared/query-dsl/query-dsl-types'
 import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
 import { z } from 'zod'
+import { JIMO_APP_VERSION } from '../runtime-version'
+import {
+  commitChangeSetRequestSchema,
+  fieldDefinitionSchema,
+  namedViewConfigSchema,
+  recordQuerySchema
+} from './mcp-tool-schemas'
 import {
   assertLocalFilePathAllowed,
   readLocalTabularFileBase64,
@@ -67,7 +78,7 @@ export function createJimoMcpServer(
 ): McpServer {
   const server = new McpServer({
     name: 'jimotable',
-    version: options.version ?? '0.1.1'
+    version: options.version ?? JIMO_APP_VERSION
   })
   // The SDK's generic zod inference is very deep; runtime validation still comes from these schemas.
   const registerTool = server.registerTool.bind(server) as unknown as ToolRegistrar
@@ -115,7 +126,7 @@ export function createJimoMcpServer(
               displayName: z.string().min(1),
               fieldType: fieldTypeSchema,
               unique: z.boolean().optional(),
-              definition: z.unknown().optional()
+              definition: fieldDefinitionSchema.optional()
             })
           )
           .optional()
@@ -190,7 +201,7 @@ export function createJimoMcpServer(
         displayName: z.string().min(1),
         fieldType: fieldTypeSchema,
         unique: z.boolean().optional(),
-        definition: z.unknown().optional()
+        definition: fieldDefinitionSchema.optional()
       }
     },
     async (args) => {
@@ -226,7 +237,7 @@ export function createJimoMcpServer(
         displayName: z.string().min(1).optional(),
         ordinal: z.number().int().nonnegative().optional(),
         unique: z.boolean().optional(),
-        definition: z.unknown().optional()
+        definition: fieldDefinitionSchema.optional()
       }
     },
     async (args) => {
@@ -283,7 +294,7 @@ export function createJimoMcpServer(
       inputSchema: {
         baseId: z.string().min(1),
         tableId: z.string().min(1),
-        query: z.record(z.string(), z.unknown()).optional()
+        query: recordQuerySchema.optional()
       }
     },
     async (args) => {
@@ -325,10 +336,7 @@ export function createJimoMcpServer(
       inputSchema: {
         baseId: z.string().min(1),
         tableId: z.string().min(1),
-        request: z.object({
-          operations: z.array(z.record(z.string(), z.unknown())).min(1),
-          provenance: z.enum(['ui', 'mcp', 'lan_api', 'import']).optional()
-        })
+        request: commitChangeSetRequestSchema
       }
     },
     async (args) => {
@@ -337,7 +345,13 @@ export function createJimoMcpServer(
         tableId: string
         request: CommitChangeSetRequest
       }
-      return execute(() => api.commitChangeSet(baseId, tableId, request))
+      return execute(() =>
+        api.commitChangeSet(baseId, tableId, {
+          ...request,
+          // MCP writes are always attributable even when the client omits provenance.
+          provenance: request.provenance ?? 'mcp'
+        })
+      )
     }
   )
 
@@ -463,7 +477,7 @@ export function createJimoMcpServer(
           .min(1)
           .describe('Absolute path to write; .csv or .xlsx is inferred when format is omitted'),
         format: tabularFormatSchema.optional(),
-        query: z.any().optional(),
+        query: recordQuerySchema.optional(),
         fieldIds: z.array(z.string().min(1)).optional(),
         overwrite: z.boolean().optional()
       }
@@ -502,6 +516,79 @@ export function createJimoMcpServer(
           rowCount: exported.rowCount,
           byteLength: written.byteLength
         }
+      })
+    }
+  )
+
+  registerTool(
+    'jimo_list_views',
+    {
+      description: 'List the named views saved on one table.',
+      inputSchema: {
+        baseId: z.string().min(1).describe('Base identifier'),
+        tableId: z.string().min(1).describe('Table identifier')
+      }
+    },
+    async (args) => {
+      const { baseId, tableId } = args as { baseId: string; tableId: string }
+      return execute(() => api.listViews(baseId, tableId))
+    }
+  )
+
+  registerTool(
+    'jimo_save_view',
+    {
+      description: 'Create or update a named view (filter, sorts, groups and column layout).',
+      inputSchema: {
+        baseId: z.string().min(1).describe('Base identifier'),
+        tableId: z.string().min(1).describe('Table identifier'),
+        viewId: z.string().min(1).optional().describe('Existing view id to update'),
+        displayName: z.string().min(1).describe('View tab label'),
+        isDefault: z.boolean().optional().describe('Make this the default view'),
+        config: namedViewConfigSchema
+      }
+    },
+    async (args) => {
+      const { baseId, tableId, viewId, displayName, isDefault, config } = args as {
+        baseId: string
+        tableId: string
+        viewId?: string
+        displayName: string
+        isDefault?: boolean
+        config: NamedViewConfig
+      }
+      return execute(() =>
+        api.saveView({
+          baseId,
+          tableId,
+          displayName,
+          config,
+          ...(viewId === undefined ? {} : { viewId }),
+          ...(isDefault === undefined ? {} : { isDefault })
+        })
+      )
+    }
+  )
+
+  registerTool(
+    'jimo_delete_view',
+    {
+      description: 'Permanently delete a named view.',
+      inputSchema: {
+        baseId: z.string().min(1).describe('Base identifier'),
+        tableId: z.string().min(1).describe('Table identifier'),
+        viewId: z.string().min(1).describe('View identifier')
+      }
+    },
+    async (args) => {
+      const { baseId, tableId, viewId } = args as {
+        baseId: string
+        tableId: string
+        viewId: string
+      }
+      return execute(async () => {
+        await api.deleteView(baseId, tableId, viewId)
+        return { ok: true }
       })
     }
   )

@@ -1,10 +1,14 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { JIMO_APP_VERSION } from './runtime-version'
 
 const repositoryRoot = fileURLToPath(new URL('../..', import.meta.url))
 const releaseWorkflow = readFileSync(`${repositoryRoot}/.github/workflows/release.yml`, 'utf8')
 const ciWorkflow = readFileSync(`${repositoryRoot}/.github/workflows/ci.yml`, 'utf8')
+const packageJson = JSON.parse(
+  readFileSync(`${repositoryRoot}/package.json`, 'utf8')
+) as { version: string }
 
 function jobBlock(workflow: string, jobName: string): string {
   const marker = `\n  ${jobName}:\n`
@@ -27,6 +31,22 @@ describe('release workflow gate', () => {
     )
     expect(jobBlock(releaseWorkflow, 'build')).toContain('needs: verify')
     expect(jobBlock(releaseWorkflow, 'release')).toContain('needs: build')
+  })
+
+  it('verifies the release tag matches the package version before packaging', () => {
+    const verify = jobBlock(releaseWorkflow, 'verify')
+    expect(verify).toContain('Verify tag matches package version')
+    expect(verify).toContain('GITHUB_REF_NAME')
+    expect(verify).toContain("require('./package.json').version")
+    expect(verify).toContain('process.exit(1)')
+    expect(verify.indexOf('Verify tag matches package version')).toBeLessThan(
+      verify.indexOf('pnpm run build')
+    )
+    expect(jobBlock(releaseWorkflow, 'build')).toContain('needs: verify')
+  })
+
+  it('keeps the runtime app version in sync with package.json', () => {
+    expect(JIMO_APP_VERSION).toBe(packageJson.version)
   })
 
   it('keeps workflows read-only except for the final draft-release job', () => {

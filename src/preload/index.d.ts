@@ -1,4 +1,5 @@
 import type { BackendIpcEnvelope, JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 
 export interface JimoDesktopWindowBridge {
   readonly isElectron: true
@@ -18,6 +19,7 @@ export interface JimoDesktopWindowBridge {
   windowQuit(): Promise<void>
   openExternal(url: string): Promise<boolean>
   onWindowMaximizedChange(listener: (maximized: boolean) => void): () => void
+  onWorkspaceChanged(listener: (event: WorkspaceChangeEvent) => void): () => void
 }
 
 declare global {

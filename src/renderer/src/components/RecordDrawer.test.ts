@@ -303,7 +303,8 @@ describe('RecordDrawer boolean and nullable multi round-trip', () => {
     const buttons = wrapper.findAll('button').filter((button) => button.text().includes('保存记录'))
     await buttons[0]?.trigger('click')
     expect(save).toHaveBeenCalledWith(
-      expect.objectContaining({ fld_true: true, fld_false: false, fld_null: null })
+      expect.objectContaining({ fld_true: true, fld_false: false, fld_null: null }),
+      { expectedVersion: 3 }
     )
     wrapper.unmount()
   })
@@ -313,7 +314,9 @@ describe('RecordDrawer boolean and nullable multi round-trip', () => {
     const wrapper = mountValues({ fld_multi_null: null }, [multiField], { onSave: save })
     const buttons = wrapper.findAll('button').filter((button) => button.text().includes('保存记录'))
     await buttons[0]?.trigger('click')
-    expect(save).toHaveBeenCalledWith(expect.objectContaining({ fld_multi_null: null }))
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ fld_multi_null: null }), {
+      expectedVersion: 3
+    })
     wrapper.unmount()
   })
 
@@ -419,5 +422,90 @@ describe('Boolean switch row alignment', () => {
     expect(label.get('display')).toBe('inline-flex')
     expect(label.get('align-items')).toBe('center')
     expect(label.get('line-height')).toBe('1')
+  })
+})
+
+describe('RecordDrawer dirty draft protection', () => {
+  function mountDraft(onSave: (fields: Record<string, unknown>, options?: { expectedVersion?: number }) => void) {
+    return mount(RecordDrawer, {
+      props: {
+        visible: true,
+        record,
+        fields: [notesField],
+        saving: false,
+        error: null
+      },
+      attrs: { onSave },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+  }
+
+  function notesValue(wrapper: ReturnType<typeof mountDraft>): string {
+    return (wrapper.find('[data-field-id="fld_notes"] textarea').element as HTMLTextAreaElement)
+      .value
+  }
+
+  it('keeps an unsaved draft when an unrelated refresh raises a new record object', async () => {
+    const wrapper = mountDraft(vi.fn())
+    await wrapper.find('[data-field-id="fld_notes"] textarea').setValue('未保存草稿')
+    await wrapper.setProps({ record: { ...record, fields: { ...record.fields } } })
+
+    expect(notesValue(wrapper)).toBe('未保存草稿')
+    expect(wrapper.find('.external-change-banner').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the draft, surfaces the conflict and reuses the original version when the same row changes', async () => {
+    const save = vi.fn()
+    const wrapper = mountDraft(save)
+    await wrapper.find('[data-field-id="fld_notes"] textarea').setValue('草稿')
+    await wrapper.setProps({
+      record: {
+        ...record,
+        version: 4,
+        updatedAt: '2026-01-02T00:00:00.000Z',
+        fields: { ...record.fields, fld_notes: '外部数据' }
+      }
+    })
+
+    expect(notesValue(wrapper)).toBe('草稿')
+    const banner = wrapper.find('.external-change-banner')
+    expect(banner.attributes('data-state')).toBe('updated')
+    expect(banner.text()).toContain('加载最新数据')
+
+    const saveButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('保存记录'))
+    await saveButton?.trigger('click')
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ fld_notes: '草稿' }), {
+      expectedVersion: 3
+    })
+
+    await banner.find('button').trigger('click')
+    expect(notesValue(wrapper)).toBe('外部数据')
+    expect(wrapper.find('.external-change-banner').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps a dirty draft and reports deletion when the record disappears externally', async () => {
+    const wrapper = mountDraft(vi.fn())
+    await wrapper.find('[data-field-id="fld_notes"] textarea').setValue('草稿')
+    await wrapper.setProps({ record: null })
+
+    expect(notesValue(wrapper)).toBe('草稿')
+    const banner = wrapper.find('.external-change-banner')
+    expect(banner.attributes('data-state')).toBe('deleted')
+    expect(banner.text()).not.toContain('加载最新数据')
+    wrapper.unmount()
   })
 })

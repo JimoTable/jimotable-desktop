@@ -370,6 +370,11 @@ if (!gotSingleInstanceLock) {
       }),
       onError: (error: Error) => {
         console.error('[backend]', error.message)
+      },
+      onWorkspaceChanged: (event) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('jimo:workspace:changed', event)
+        }
       }
     })
     supervisor = nextSupervisor

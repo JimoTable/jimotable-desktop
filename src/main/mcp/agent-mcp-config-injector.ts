@@ -17,15 +17,23 @@ import { JimoError } from '@shared/errors/jimo-error'
 import {
   MCP_CLIENT_AGENTS,
   type DetectedMcpClientStatus,
-  type McpClientAgentId
+  type McpClientAgentId,
+  type McpTransportMode
 } from '@shared/runtime-config/access-config-types'
 import { getMcpClientCatalogEntry } from '@shared/runtime-config/mcp-client-catalog'
+import { assertValidCodexToml, decodeTomlBasicString } from './codex-toml-config'
 import {
+  detectJimotableDshTransport,
   hasJimotableDshPatch,
   removeJimotableDshPatch,
   upsertJimotableDshPatch
 } from './dsh-yaml-patch-editor'
-import { hasJson5Entry, removeJson5Entry, upsertJson5Entry } from './json5-config-editor'
+import {
+  detectJson5Transport,
+  readJson5Entry,
+  removeJson5Entry,
+  upsertJson5Entry
+} from './json5-config-editor'
 
 export interface McpServerCommand {
   command: string
@@ -39,6 +47,13 @@ export interface AgentMcpConfigInjectorOptions {
   configMap?: Partial<Record<McpClientAgentId, string>>
   serverCommand?: McpServerCommand
   env?: Readonly<Record<string, string | undefined>>
+  httpUrl?: string
+  writeHooks?: AgentMcpConfigWriteHooks
+}
+
+/** Test seam that replaces the final rename so multi-target commit failures are reproducible. */
+export interface AgentMcpConfigWriteHooks {
+  renameFile?: (from: string, to: string) => void
 }
 
 interface AgentPathContext {
@@ -149,6 +164,25 @@ function resolveTraeConfigPath(context: AgentPathContext): string {
   return defaultPath
 }
 
+function resolveAntigravityConfigPath(context: AgentPathContext): string {
+  // Antigravity CLI (2.0) and Antigravity Desktop IDE keep separate global configs.
+  const cliPath = join(context.homeDir, '.gemini', 'config', 'mcp_config.json')
+  const desktopPath = join(context.homeDir, '.gemini', 'antigravity', 'mcp_config.json')
+  if (isFile(cliPath)) {
+    return cliPath
+  }
+  if (isFile(desktopPath)) {
+    return desktopPath
+  }
+  if (isDirectoryPath(dirname(cliPath))) {
+    return cliPath
+  }
+  if (isDirectoryPath(dirname(desktopPath))) {
+    return desktopPath
+  }
+  return cliPath
+}
+
 function resolveCodebuddyConfigPath(context: AgentPathContext): string {
   const candidates = [
     join(context.homeDir, '.codebuddy', '.mcp.json'),
@@ -190,8 +224,9 @@ const AGENT_CONFIG_SPECS: Record<McpClientAgentId, AgentConfigSpec> = {
   antigravity: {
     format: 'json',
     defaultRelativePath: '.gemini/config/mcp_config.json',
-    detectRelativeDirs: ['.gemini/config', '.gemini/antigravity-cli'],
-    jsonPath: ['mcpServers']
+    detectRelativeDirs: ['.gemini/config', '.gemini/antigravity', '.gemini/antigravity-cli'],
+    jsonPath: ['mcpServers'],
+    resolvePath: resolveAntigravityConfigPath
   },
   'qwen-code': {
     format: 'json',
@@ -255,6 +290,7 @@ const AGENT_CONFIG_SPECS: Record<McpClientAgentId, AgentConfigSpec> = {
 
 const JIMOTABLE_KEY = 'jimotable'
 const TOML_ROOT_HEADER = '[mcp_servers.jimotable]'
+const DEFAULT_MCP_HTTP_URL = 'http://127.0.0.1:18420/mcp'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -281,6 +317,71 @@ interface ScannedTomlLine {
   headerSegments: string[] | null
 }
 
+/** Parses a dotted TOML key into decoded segments, including quoted segments. */
+function parseTomlKeySegments(content: string): string[] | null {
+  const segments: string[] = []
+  let current = ''
+  let quotedRaw = ''
+  let quote: '"' | "'" | null = null
+  let escaped = false
+  const pushSegment = (): boolean => {
+    const segment = current.trim()
+    if (segment.length === 0) {
+      return false
+    }
+    segments.push(segment)
+    current = ''
+    return true
+  }
+  for (const character of content) {
+    if (quote !== null) {
+      if (quote === '"') {
+        if (character === '\\' && !escaped) {
+          quotedRaw += character
+          escaped = true
+          continue
+        }
+        if (character === '"' && !escaped) {
+          current += decodeTomlBasicString(quotedRaw)
+          quotedRaw = ''
+          quote = null
+          continue
+        }
+        quotedRaw += character
+        escaped = false
+        continue
+      }
+      if (character === "'") {
+        current += quotedRaw
+        quotedRaw = ''
+        quote = null
+        continue
+      }
+      quotedRaw += character
+      continue
+    }
+    if (character === '"' || character === "'") {
+      quote = character
+      quotedRaw = ''
+      continue
+    }
+    if (character === '.') {
+      if (!pushSegment()) {
+        return null
+      }
+      continue
+    }
+    current += character
+  }
+  if (quote !== null) {
+    return null
+  }
+  if (!pushSegment()) {
+    return null
+  }
+  return segments
+}
+
 /** Parses a TOML table header into key segments, including quoted segments. */
 function parseTomlHeaderSegments(line: string): string[] | null {
   const trimmed = line.trim()
@@ -298,22 +399,22 @@ function parseTomlHeaderSegments(line: string): string[] | null {
   if (tail.length > 0 && !tail.startsWith('#')) {
     return null
   }
-  const content = trimmed.slice(openLength, closeIndex)
-  const segments: string[] = []
-  let current = ''
+  return parseTomlKeySegments(trimmed.slice(openLength, closeIndex))
+}
+
+function findTomlAssignmentEquals(line: string): number {
   let quote: '"' | "'" | null = null
   let escaped = false
-  for (const character of content) {
-    if (quote) {
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index]
+    if (quote !== null) {
       if (quote === '"' && character === '\\' && !escaped) {
         escaped = true
         continue
       }
       if (character === quote && !escaped) {
         quote = null
-        continue
       }
-      current += character
       escaped = false
       continue
     }
@@ -321,26 +422,21 @@ function parseTomlHeaderSegments(line: string): string[] | null {
       quote = character
       continue
     }
-    if (character === '.') {
-      const segment = current.trim()
-      if (segment.length === 0) {
-        return null
-      }
-      segments.push(segment)
-      current = ''
-      continue
+    if (character === '=') {
+      return index
     }
-    current += character
   }
-  if (quote !== null) {
-    return null
+  return -1
+}
+
+/** Decodes the final key segment of an assignment, so `"url" = ...` reads as `url`. */
+function parseTomlAssignmentKey(line: string): string | undefined {
+  const equalsIndex = findTomlAssignmentEquals(line)
+  if (equalsIndex < 0) {
+    return undefined
   }
-  const finalSegment = current.trim()
-  if (finalSegment.length === 0) {
-    return null
-  }
-  segments.push(finalSegment)
-  return segments
+  const segments = parseTomlKeySegments(line.slice(0, equalsIndex))
+  return segments?.[segments.length - 1]
 }
 
 function scanTomlLines(text: string): ScannedTomlLine[] {
@@ -389,6 +485,53 @@ function formatTomlCommand(command: McpServerCommand): string {
     `command = ${tomlString(command.command)}`,
     `args = [${command.args.map(tomlString).join(', ')}]`
   ].join('\n')
+}
+
+function formatTomlHttp(httpUrl: string): string {
+  return [TOML_ROOT_HEADER, `url = ${tomlString(httpUrl)}`].join('\n')
+}
+
+/** Reads the transport from a jimotable JSON entry without guessing beyond its own keys. */
+function detectJsonEntryTransport(entry: unknown): McpTransportMode | undefined {
+  if (!isRecord(entry)) {
+    return undefined
+  }
+  if (typeof entry.url === 'string' || typeof entry.serverUrl === 'string') {
+    return 'http'
+  }
+  if (typeof entry.command === 'string') {
+    return 'stdio'
+  }
+  if (Array.isArray(entry.command) && entry.command.every((part) => typeof part === 'string')) {
+    return 'stdio'
+  }
+  return undefined
+}
+
+/** Walks only the `[mcp_servers.jimotable]` section so unrelated TOML keys never affect detection. */
+function detectJimotableTomlTransport(text: string): McpTransportMode | undefined {
+  let insideSection = false
+  for (const { line, headerSegments } of scanTomlLines(text)) {
+    if (headerSegments) {
+      insideSection = isJimotableHeader(headerSegments)
+      continue
+    }
+    if (!insideSection) {
+      continue
+    }
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || trimmed.startsWith('#')) {
+      continue
+    }
+    const key = parseTomlAssignmentKey(trimmed)
+    if (key === 'url') {
+      return 'http'
+    }
+    if (key === 'command') {
+      return 'stdio'
+    }
+  }
+  return undefined
 }
 
 function removeJimotableTomlSection(text: string): string {
@@ -454,6 +597,21 @@ function setNestedJsonEntry(
   return updatedRoot
 }
 
+function readNestedJsonEntry(
+  root: Record<string, unknown>,
+  jsonPath: readonly string[],
+  entryKey: string
+): unknown {
+  let cursor: unknown = root
+  for (const segment of jsonPath) {
+    if (!isRecord(cursor)) {
+      return undefined
+    }
+    cursor = cursor[segment]
+  }
+  return isRecord(cursor) ? cursor[entryKey] : undefined
+}
+
 function removeNestedJsonEntry(
   root: Record<string, unknown>,
   jsonPath: readonly string[],
@@ -488,6 +646,8 @@ export class AgentMcpConfigInjector {
   private readonly configMap: Partial<Record<McpClientAgentId, string>>
   private readonly serverCommand: McpServerCommand
   private readonly env: Readonly<Record<string, string | undefined>>
+  private readonly httpUrl: string
+  private readonly writeHooks: AgentMcpConfigWriteHooks
 
   constructor(options: AgentMcpConfigInjectorOptions = {}) {
     this.homeDir = options.homeDir ?? homedir()
@@ -500,6 +660,8 @@ export class AgentMcpConfigInjector {
     }
     // Keep custom homeDir test instances isolated from host environment overrides.
     this.env = options.env ?? (options.homeDir ? {} : process.env)
+    this.httpUrl = options.httpUrl ?? DEFAULT_MCP_HTTP_URL
+    this.writeHooks = options.writeHooks ?? {}
   }
 
   getConfigPath(agentId: McpClientAgentId): string {
@@ -518,25 +680,28 @@ export class AgentMcpConfigInjector {
     const spec = AGENT_CONFIG_SPECS[agentId]
     const configPath = this.getConfigPath(agentId)
     const configFileExists = isFile(configPath)
+    const companionPath = this.companionConfigPath(agentId, configPath)
     let installed = false
+    let installedTransport: McpTransportMode | undefined
     if (configFileExists) {
       try {
-        const text = readOptionalText(configPath) ?? ''
-        if (spec.format === 'toml') {
-          installed = hasJimotableTomlSection(text)
-        } else if (spec.format === 'dsh-yaml') {
-          installed = hasJimotableDshPatch(text)
-        } else if (spec.format === 'json5') {
-          installed = hasJson5Entry(text, spec.jsonPath ?? [], JIMOTABLE_KEY, configPath)
+        const primary = this.readInstalledEntry(spec, configPath)
+        if (companionPath) {
+          // Both Antigravity hosts exist; only a matching pair is shown as installed,
+          // so the UI offers one click to sync them instead of reporting a half state.
+          const companion = this.readInstalledEntry(spec, companionPath)
+          installed =
+            primary.installed &&
+            companion.installed &&
+            primary.transport === companion.transport
+          installedTransport = installed ? primary.transport : undefined
         } else {
-          installed = hasNestedJsonEntry(
-            this.parseJsonRoot(text, configPath),
-            spec.jsonPath ?? [],
-            JIMOTABLE_KEY
-          )
+          installed = primary.installed
+          installedTransport = primary.transport
         }
       } catch {
         installed = false
+        installedTransport = undefined
       }
     }
     const detected =
@@ -548,7 +713,8 @@ export class AgentMcpConfigInjector {
       configPath,
       configFileExists,
       installed,
-      detected
+      detected,
+      ...(installedTransport ? { installedTransport } : {})
     }
   }
 
@@ -556,24 +722,43 @@ export class AgentMcpConfigInjector {
     return MCP_CLIENT_AGENTS.map((agentId) => this.detect(agentId))
   }
 
-  inject(agentId: McpClientAgentId): DetectedMcpClientStatus {
+  inject(
+    agentId: McpClientAgentId,
+    transport: McpTransportMode = 'stdio',
+    httpUrlOverride?: string
+  ): DetectedMcpClientStatus {
     const spec = AGENT_CONFIG_SPECS[agentId]
     const configPath = this.getConfigPath(agentId)
-    const entryValue = {
-      command: this.serverCommand.command,
-      args: [...this.serverCommand.args]
-    }
-    if (spec.format === 'toml') {
+    const httpUrl = httpUrlOverride ?? this.httpUrl
+    const entryValue = this.jsonEntryFor(agentId, transport, httpUrl)
+    const companionPath = this.companionConfigPath(agentId, configPath)
+    if (companionPath) {
+      // Prepare both payloads before touching disk, so an invalid companion file
+      // aborts the whole sync with neither file modified.
+      const primaryWrite = this.prepareJsonWrite(spec, configPath, entryValue)
+      const companionWrite = this.prepareJsonWrite(spec, companionPath, entryValue)
+      writeConfigFilesAtomically([primaryWrite, companionWrite], this.writeHooks)
+    } else if (spec.format === 'toml') {
       const existing = readOptionalText(configPath) ?? ''
+      // Refuse to rewrite a file we cannot parse, preserving the original bytes untouched.
+      assertValidCodexToml(existing, configPath)
       const cleaned = removeJimotableTomlSection(existing)
-      const block = formatTomlCommand(this.serverCommand)
-      writeTextAtomically(
-        configPath,
-        `${cleaned.length > 0 ? `${cleaned}\n\n` : ''}${block}\n`
-      )
+      const block =
+        transport === 'http' ? formatTomlHttp(httpUrl) : formatTomlCommand(this.serverCommand)
+      const rendered = `${cleaned.length > 0 ? `${cleaned}\n\n` : ''}${block}\n`
+      assertValidCodexToml(rendered, configPath)
+      writeConfigFilesAtomically([{ path: configPath, text: rendered }], this.writeHooks)
     } else if (spec.format === 'dsh-yaml') {
       const existing = readOptionalText(configPath) ?? ''
-      writeTextAtomically(configPath, upsertJimotableDshPatch(existing, this.serverCommand))
+      writeConfigFilesAtomically(
+        [
+          {
+            path: configPath,
+            text: upsertJimotableDshPatch(existing, this.dshPatchSource(transport, httpUrl))
+          }
+        ],
+        this.writeHooks
+      )
     } else if (spec.format === 'json5') {
       const existing = readOptionalText(configPath) ?? ''
       const updated = upsertJson5Entry(
@@ -583,19 +768,55 @@ export class AgentMcpConfigInjector {
         entryValue,
         configPath
       )
-      writeTextAtomically(configPath, updated.endsWith('\n') ? updated : `${updated}\n`)
-    } else {
-      const root = this.parseJsonRoot(readOptionalText(configPath) ?? '', configPath)
-      const updated = setNestedJsonEntry(
-        root,
-        spec.jsonPath ?? [],
-        JIMOTABLE_KEY,
-        entryValue,
-        configPath
+      writeConfigFilesAtomically(
+        [{ path: configPath, text: updated.endsWith('\n') ? updated : `${updated}\n` }],
+        this.writeHooks
       )
-      writeTextAtomically(configPath, `${JSON.stringify(updated, null, 2)}\n`)
+    } else {
+      const plan = this.prepareJsonWrite(spec, configPath, entryValue)
+      writeConfigFilesAtomically([plan], this.writeHooks)
     }
     return this.detect(agentId)
+  }
+
+  /** Maps client-specific transport shapes; every JSON client uses `{ url }` on http. */
+  private jsonEntryFor(
+    agentId: McpClientAgentId,
+    transport: McpTransportMode,
+    httpUrl: string
+  ): Record<string, unknown> {
+    if (transport === 'http') {
+      if (agentId === 'opencode') {
+        return { type: 'remote', url: httpUrl, enabled: true }
+      }
+      if (agentId === 'claude-code') {
+        return { type: 'http', url: httpUrl }
+      }
+      return { url: httpUrl }
+    }
+    if (agentId === 'opencode') {
+      return {
+        type: 'local',
+        command: [this.serverCommand.command, ...this.serverCommand.args],
+        enabled: true
+      }
+    }
+    return {
+      command: this.serverCommand.command,
+      args: [...this.serverCommand.args]
+    }
+  }
+
+  private dshPatchSource(
+    transport: McpTransportMode,
+    httpUrl: string
+  ): { transport: McpTransportMode; command: string; args: string[]; url: string } {
+    return {
+      transport,
+      command: this.serverCommand.command,
+      args: [...this.serverCommand.args],
+      url: httpUrl
+    }
   }
 
   remove(agentId: McpClientAgentId): DetectedMcpClientStatus {
@@ -604,12 +825,28 @@ export class AgentMcpConfigInjector {
     if (!isFile(configPath)) {
       return this.detect(agentId)
     }
-    if (spec.format === 'toml') {
-      const cleaned = removeJimotableTomlSection(readOptionalText(configPath) ?? '')
-      writeTextAtomically(configPath, cleaned.length > 0 ? `${cleaned}\n` : '')
+    const companionPath = this.companionConfigPath(agentId, configPath)
+    if (companionPath) {
+      const writes: Array<{ path: string; text: string }> = []
+      const primaryWrite = this.prepareJsonRemove(spec, configPath)
+      const companionWrite = this.prepareJsonRemove(spec, companionPath)
+      if (primaryWrite) {
+        writes.push(primaryWrite)
+      }
+      if (companionWrite) {
+        writes.push(companionWrite)
+      }
+      writeConfigFilesAtomically(writes, this.writeHooks)
+    } else if (spec.format === 'toml') {
+      const existing = readOptionalText(configPath) ?? ''
+      assertValidCodexToml(existing, configPath)
+      const cleaned = removeJimotableTomlSection(existing)
+      const rendered = cleaned.length > 0 ? `${cleaned}\n` : ''
+      assertValidCodexToml(rendered, configPath)
+      writeConfigFilesAtomically([{ path: configPath, text: rendered }], this.writeHooks)
     } else if (spec.format === 'dsh-yaml') {
       const cleaned = removeJimotableDshPatch(readOptionalText(configPath) ?? '')
-      writeTextAtomically(configPath, cleaned)
+      writeConfigFilesAtomically([{ path: configPath, text: cleaned }], this.writeHooks)
     } else if (spec.format === 'json5') {
       const updated = removeJson5Entry(
         readOptionalText(configPath) ?? '',
@@ -618,16 +855,114 @@ export class AgentMcpConfigInjector {
         configPath
       )
       if (updated !== null) {
-        writeTextAtomically(configPath, updated.endsWith('\n') ? updated : `${updated}\n`)
+        writeConfigFilesAtomically(
+          [{ path: configPath, text: updated.endsWith('\n') ? updated : `${updated}\n` }],
+          this.writeHooks
+        )
       }
     } else {
-      const root = this.parseJsonRoot(readOptionalText(configPath) ?? '', configPath)
-      const updated = removeNestedJsonEntry(root, spec.jsonPath ?? [], JIMOTABLE_KEY)
-      if (updated) {
-        writeTextAtomically(configPath, `${JSON.stringify(updated, null, 2)}\n`)
+      const plan = this.prepareJsonRemove(spec, configPath)
+      if (plan) {
+        writeConfigFilesAtomically([plan], this.writeHooks)
       }
     }
     return this.detect(agentId)
+  }
+
+  /**
+   * Returns the counterpart Antigravity global config only when both hosts have
+   * already written their file, so a single install is never duplicated.
+   */
+  private getAntigravityCompanionPath(primaryPath: string): string | undefined {
+    const cliPath = join(this.homeDir, '.gemini', 'config', 'mcp_config.json')
+    const desktopPath = join(this.homeDir, '.gemini', 'antigravity', 'mcp_config.json')
+    if (!isFile(cliPath) || !isFile(desktopPath)) {
+      return undefined
+    }
+    const resolvedPrimary = resolve(primaryPath)
+    if (resolvedPrimary === resolve(cliPath)) {
+      return desktopPath
+    }
+    if (resolvedPrimary === resolve(desktopPath)) {
+      return cliPath
+    }
+    return undefined
+  }
+
+  private companionConfigPath(
+    agentId: McpClientAgentId,
+    configPath: string
+  ): string | undefined {
+    // An explicit configMap override owns exactly one file and must never sync.
+    if (agentId !== 'antigravity' || this.configMap.antigravity) {
+      return undefined
+    }
+    return this.getAntigravityCompanionPath(configPath)
+  }
+
+  /** Reads one JSON-ish config and reports whether `jimotable` is present with which transport. */
+  private readInstalledEntry(
+    spec: AgentConfigSpec,
+    configPath: string
+  ): { installed: boolean; transport?: McpTransportMode } {
+    const text = readOptionalText(configPath) ?? ''
+    if (spec.format === 'toml') {
+      // A structurally invalid file or a non-table `mcp_servers` assignment is never ours.
+      assertValidCodexToml(text, configPath)
+      const installed = hasJimotableTomlSection(text)
+      return {
+        installed,
+        transport: installed ? detectJimotableTomlTransport(text) : undefined
+      }
+    }
+    if (spec.format === 'dsh-yaml') {
+      const installed = hasJimotableDshPatch(text)
+      return {
+        installed,
+        transport: installed ? detectJimotableDshTransport(text) : undefined
+      }
+    }
+    if (spec.format === 'json5') {
+      const entry = readJson5Entry(text, spec.jsonPath ?? [], JIMOTABLE_KEY, configPath)
+      const installed = entry !== undefined
+      return {
+        installed,
+        transport: installed ? detectJson5Transport(entry) : undefined
+      }
+    }
+    const root = this.parseJsonRoot(text, configPath)
+    const installed = hasNestedJsonEntry(root, spec.jsonPath ?? [], JIMOTABLE_KEY)
+    return {
+      installed,
+      transport: installed
+        ? detectJsonEntryTransport(readNestedJsonEntry(root, spec.jsonPath ?? [], JIMOTABLE_KEY))
+        : undefined
+    }
+  }
+
+  private prepareJsonWrite(
+    spec: AgentConfigSpec,
+    configPath: string,
+    entryValue: Record<string, unknown>
+  ): { path: string; text: string } {
+    const root = this.parseJsonRoot(readOptionalText(configPath) ?? '', configPath)
+    const updated = setNestedJsonEntry(
+      root,
+      spec.jsonPath ?? [],
+      JIMOTABLE_KEY,
+      entryValue,
+      configPath
+    )
+    return { path: configPath, text: `${JSON.stringify(updated, null, 2)}\n` }
+  }
+
+  private prepareJsonRemove(
+    spec: AgentConfigSpec,
+    configPath: string
+  ): { path: string; text: string } | null {
+    const root = this.parseJsonRoot(readOptionalText(configPath) ?? '', configPath)
+    const updated = removeNestedJsonEntry(root, spec.jsonPath ?? [], JIMOTABLE_KEY)
+    return updated ? { path: configPath, text: `${JSON.stringify(updated, null, 2)}\n` } : null
   }
 
   private pathContext(): AgentPathContext {
@@ -684,14 +1019,28 @@ function readOptionalText(path: string): string | null {
   }
 }
 
-function existingFileMode(path: string): number {
+type ConfigFileSnapshot =
+  | { exists: false; mode: number }
+  | { exists: true; bytes: Buffer; mode: number }
+
+/** Captures the bytes and mode needed to restore a target after a partial commit. */
+function snapshotConfigFile(logicalPath: string, targetPath: string): ConfigFileSnapshot {
+  let stats
   try {
-    return statSync(path).mode & 0o777
+    stats = lstatSync(targetPath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return 0o600
+      return { exists: false, mode: 0o600 }
     }
-    throw toStorageError(error, `Failed to inspect config file: ${path}`)
+    throw toStorageError(error, `Failed to inspect config file: ${logicalPath}`)
+  }
+  if (!stats.isFile()) {
+    throw new JimoError('STORAGE_ERROR', `Config path is not a regular file: ${logicalPath}`)
+  }
+  try {
+    return { exists: true, bytes: readFileSync(targetPath), mode: stats.mode & 0o777 }
+  } catch (error) {
+    throw toStorageError(error, `Failed to read config file: ${logicalPath}`)
   }
 }
 
@@ -805,26 +1154,137 @@ function toStorageError(error: unknown, message: string): JimoError {
   return new JimoError('STORAGE_ERROR', `${message}: ${detail}`)
 }
 
-function writeTextAtomically(path: string, text: string): void {
-  let targetPath: string
-  try {
-    targetPath = resolveWritableTarget(path)
-  } catch (error) {
-    throw toStorageError(error, `Failed to inspect config file: ${path}`)
+interface PreparedConfigWrite {
+  path: string
+  text: string
+}
+
+interface StagedConfigWrite {
+  logicalPath: string
+  targetPath: string
+  text: string
+  original: ConfigFileSnapshot
+  temporaryPath: string | null
+}
+
+/**
+ * Writes one or more config files as a unit.
+ *
+ * Logical paths are resolved to physical targets first and deduplicated, so two
+ * aliases of the same file (for example an Antigravity symlink) are written once.
+ * Every target is snapshotted and every temporary file is staged before the first
+ * rename; a later commit failure restores committed targets byte-for-byte.
+ */
+function writeConfigFilesAtomically(
+  writes: readonly PreparedConfigWrite[],
+  hooks: AgentMcpConfigWriteHooks
+): void {
+  if (writes.length === 0) {
+    return
   }
-  const temporaryPath = `${targetPath}.tmp-${randomUUID()}`
+  const renameFile = hooks.renameFile ?? renameSync
+  const staged: StagedConfigWrite[] = []
+  const committed: StagedConfigWrite[] = []
   try {
-    mkdirSync(dirname(targetPath), { recursive: true })
-    const mode = existingFileMode(targetPath)
-    writeFileSync(temporaryPath, text, { encoding: 'utf8', mode })
-    chmodSync(temporaryPath, mode)
-    renameSync(temporaryPath, targetPath)
+    const byTarget = new Map<string, StagedConfigWrite>()
+    for (const write of writes) {
+      let targetPath: string
+      try {
+        targetPath = resolveWritableTarget(write.path)
+      } catch (error) {
+        throw toStorageError(error, `Failed to inspect config file: ${write.path}`)
+      }
+      if (byTarget.has(targetPath)) {
+        continue
+      }
+      const entry: StagedConfigWrite = {
+        logicalPath: write.path,
+        targetPath,
+        text: write.text,
+        original: snapshotConfigFile(write.path, targetPath),
+        temporaryPath: null
+      }
+      byTarget.set(targetPath, entry)
+      staged.push(entry)
+    }
+    for (const entry of staged) {
+      const temporaryPath = `${entry.targetPath}.tmp-${randomUUID()}`
+      entry.temporaryPath = temporaryPath
+      try {
+        mkdirSync(dirname(entry.targetPath), { recursive: true })
+        writeFileSync(temporaryPath, entry.text, {
+          encoding: 'utf8',
+          mode: entry.original.mode
+        })
+        chmodSync(temporaryPath, entry.original.mode)
+      } catch (error) {
+        throw toStorageError(error, `Failed to write config file: ${entry.logicalPath}`)
+      }
+    }
+    for (const entry of staged) {
+      const temporaryPath = entry.temporaryPath as string
+      try {
+        renameFile(temporaryPath, entry.targetPath)
+      } catch (error) {
+        throw toStorageError(error, `Failed to write config file: ${entry.logicalPath}`)
+      }
+      entry.temporaryPath = null
+      committed.push(entry)
+    }
+  } catch (error) {
+    for (const entry of staged) {
+      if (entry.temporaryPath === null) {
+        continue
+      }
+      try {
+        rmSync(entry.temporaryPath, { force: true })
+      } catch {
+        // Cleanup must never mask the original write failure.
+      }
+      entry.temporaryPath = null
+    }
+    const rollbackFailures: string[] = []
+    for (const entry of [...committed].reverse()) {
+      try {
+        restoreConfigFile(entry, renameFile)
+      } catch (rollbackError) {
+        rollbackFailures.push(
+          rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+        )
+      }
+    }
+    if (rollbackFailures.length > 0) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new JimoError(
+        'STORAGE_ERROR',
+        `${detail}; rollback also failed: ${rollbackFailures.join('; ')}`
+      )
+    }
+    throw toStorageError(error, 'Failed to write config file')
+  }
+}
+
+function restoreConfigFile(
+  entry: StagedConfigWrite,
+  renameFile: (from: string, to: string) => void
+): void {
+  const { original, targetPath } = entry
+  if (!original.exists) {
+    // The target did not exist before this commit, so restoring absence is enough.
+    rmSync(targetPath, { force: true })
+    return
+  }
+  const restorePath = `${targetPath}.tmp-rollback-${randomUUID()}`
+  try {
+    writeFileSync(restorePath, original.bytes, { mode: original.mode })
+    chmodSync(restorePath, original.mode)
+    renameFile(restorePath, targetPath)
   } catch (error) {
     try {
-      rmSync(temporaryPath, { force: true })
+      rmSync(restorePath, { force: true })
     } catch {
-      // Cleanup must never mask the original write failure.
+      // Keep the rollback error as the reported cause.
     }
-    throw toStorageError(error, `Failed to write config file: ${path}`)
+    throw toStorageError(error, `Failed to restore config file: ${entry.logicalPath}`)
   }
 }

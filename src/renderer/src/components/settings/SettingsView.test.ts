@@ -118,6 +118,7 @@ function statusSnapshot(overrides: Partial<RuntimeStatusSnapshot> = {}): Runtime
       mcpHttpEnabled: true,
       trayKeepAlive: false,
     },
+    mcpEnvironment: { ephemeralStdioPath: false, recommendedTransport: 'http' },
     mcpClients: [
       {
         agentId: 'claude-code',
@@ -125,6 +126,7 @@ function statusSnapshot(overrides: Partial<RuntimeStatusSnapshot> = {}): Runtime
         configPath: '/home/user/.claude.json',
         configFileExists: true,
         installed: true,
+        installedTransport: 'stdio',
       },
       {
         agentId: 'cursor',
@@ -475,7 +477,7 @@ describe('SettingsView', () => {
     expect(inject.exists()).toBe(true)
     await inject.trigger('click')
     await flushPromises()
-    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('cursor')
+    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('cursor', 'http')
 
     const remove = wrapper.find('button[aria-label="移除 Claude Code MCP 配置"]')
     expect(remove.exists()).toBe(true)
@@ -522,7 +524,7 @@ describe('SettingsView', () => {
     ])
 
     const installedPill = wrapper.find('#setting-mcp-client-dsh .status-pill')
-    expect(installedPill.text()).toBe('已配置')
+    expect(installedPill.text()).toBe('已配置 · stdio')
     expect(installedPill.attributes('data-installed')).toBe('true')
     const installedDot = installedPill.find('.status-dot')
     expect(installedDot.exists()).toBe(true)
@@ -634,7 +636,7 @@ describe('SettingsView', () => {
 
     await wrapper.find('button[aria-label="注入 Qwen Code MCP 配置"]').trigger('click')
     await flushPromises()
-    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('qwen-code')
+    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('qwen-code', 'http')
 
     await wrapper.find('button[aria-label="移除 DeepSeek Harness MCP 配置"]').trigger('click')
     await flushPromises()
@@ -663,7 +665,7 @@ describe('SettingsView', () => {
     await inject.trigger('click')
     await flushPromises()
 
-    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('workbuddy')
+    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('workbuddy', 'http')
     const notice = visibleBanner(wrapper, 'success')
     expect(notice).toContain('WorkBuddy 配置已注入')
     expect(notice).toContain('请重启 WorkBuddy')
@@ -838,7 +840,7 @@ describe('SettingsView', () => {
     )
     // The shared tab switches so the manual protocol snippet shows the same transport.
     expect(wrapper.find('#settings-group-mcp-protocol .code-block').text()).toContain(
-      '"type": "streamableHttp"'
+      '"url": "http://127.0.0.1:18420/mcp"'
     )
     wrapper.unmount()
   })
@@ -890,6 +892,109 @@ describe('SettingsView', () => {
     await flushPromises()
     expect(visibleBanner(wrapper, 'success')).toContain('千问办公 stdio 配置已复制')
     expect(visibleBanner(wrapper, 'success')).not.toContain('请先开启')
+    wrapper.unmount()
+  })
+
+  it('switches the MCP transport, labels installed transports and reinjects on switch', async () => {
+    const { wrapper } = mountView()
+    await navItem(wrapper, 'AI 智能体 MCP').trigger('click')
+
+    const group = wrapper.find('[role="radiogroup"][aria-label="MCP 接入传输方式"]')
+    expect(group.exists()).toBe(true)
+    const httpOption = group
+      .findAll('[role="radio"]')
+      .find((option) => option.text() === 'Streamable HTTP（推荐）')
+    const stdioOption = group
+      .findAll('[role="radio"]')
+      .find((option) => option.text() === '本地 stdio')
+    expect(httpOption?.attributes('aria-checked')).toBe('true')
+
+    const text = wrapper.text()
+    expect(text).toContain('已配置 · stdio')
+    expect(text).toContain('已检测')
+
+    await stdioOption?.trigger('click')
+    await nextTick()
+    expect(stdioOption?.attributes('aria-checked')).toBe('true')
+    expect(wrapper.text()).not.toContain('切换为 stdio')
+
+    await httpOption?.trigger('click')
+    await nextTick()
+    const switchButton = wrapper
+      .findAll('button.settings-action')
+      .find((button) => button.text() === '切换为 HTTP')
+    expect(switchButton).toBeDefined()
+    await switchButton?.trigger('click')
+    await flushPromises()
+    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('claude-code', 'http')
+    wrapper.unmount()
+  })
+
+  it('labels an installed HTTP client and hides the switch action for the same transport', async () => {
+    const snapshot = statusSnapshot()
+    snapshot.mcpClients = [
+      {
+        agentId: 'claude-code',
+        displayName: 'Claude Code',
+        configPath: '/home/user/.claude.json',
+        configFileExists: true,
+        installed: true,
+        installedTransport: 'http',
+      },
+    ]
+    const { wrapper } = mountView({ runtimeStatus: snapshot })
+    await navItem(wrapper, 'AI 智能体 MCP').trigger('click')
+
+    expect(wrapper.text()).toContain('已配置 · HTTP')
+    const switchButton = wrapper
+      .findAll('button.settings-action')
+      .find((button) => button.text().startsWith('切换为'))
+    expect(switchButton).toBeUndefined()
+    expect(
+      wrapper.find('button[aria-label="移除 Claude Code MCP 配置"]').exists()
+    ).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('warns about AppImage ephemeral stdio paths when stdio is selected', async () => {
+    const { wrapper } = mountView({
+      runtimeStatus: statusSnapshot({
+        mcpEnvironment: { ephemeralStdioPath: true, recommendedTransport: 'http' },
+      }),
+    })
+    await navItem(wrapper, 'AI 智能体 MCP').trigger('click')
+
+    const warningTexts = () =>
+      wrapper.findAll('.section-banner.warning').map((banner) => banner.text())
+    expect(warningTexts().join(' ')).not.toContain('AppImage')
+
+    const stdioOption = wrapper
+      .findAll('[role="radiogroup"][aria-label="MCP 接入传输方式"] [role="radio"]')
+      .find((option) => option.text() === '本地 stdio')
+    await stdioOption?.trigger('click')
+    await nextTick()
+    expect(warningTexts().join(' ')).toContain('AppImage')
+    wrapper.unmount()
+  })
+
+  it('warns when HTTP transport is selected while the MCP HTTP endpoint is disabled', async () => {
+    const snapshot = statusSnapshot()
+    snapshot.accessConfig = { ...snapshot.accessConfig, mcpHttpEnabled: false }
+    snapshot.mcpEnvironment = { ephemeralStdioPath: false, recommendedTransport: 'http' }
+    const { wrapper } = mountView({ runtimeStatus: snapshot })
+    await navItem(wrapper, 'AI 智能体 MCP').trigger('click')
+
+    const warningTexts = () =>
+      wrapper.findAll('.section-banner.warning').map((banner) => banner.text())
+    expect(warningTexts().join(' ')).toContain('尚未启用')
+
+    const stdioOption = wrapper
+      .findAll('[role="radiogroup"][aria-label="MCP 接入传输方式"] [role="radio"]')
+      .find((option) => option.text() === '本地 stdio')
+    await stdioOption?.trigger('click')
+    await nextTick()
+    expect(warningTexts().join(' ')).not.toContain('尚未启用')
+
     wrapper.unmount()
   })
 

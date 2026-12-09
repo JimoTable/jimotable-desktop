@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { createServer, type Server } from 'node:net'
@@ -5,10 +6,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { afterEach, describe, expect, it } from 'vitest'
+import type { FastifyInstance } from 'fastify'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CatalogBase, CatalogTable } from '@shared/catalog/catalog-types'
 import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
+import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import { BackendCore } from '../backend/core-runtime'
+import { registerWorkspaceEventsRoute } from './workspace-events-route'
 
 const temporaryDirectories: string[] = []
 const cores: BackendCore[] = []
@@ -92,6 +96,57 @@ function jsonBody(value: unknown): RequestInit {
 
 function waitForRebind(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 120))
+}
+
+/** Reads one `workspace-changed` frame from an already opened SSE response. */
+async function readSseEvent(
+  response: Response,
+  timeoutMs = 3_000
+): Promise<WorkspaceChangeEvent> {
+  const body = response.body
+  if (!body) {
+    throw new Error('Expected an SSE response body')
+  }
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Timed out waiting for an SSE event')), timeoutMs)
+    timer.unref()
+  })
+  try {
+    return await Promise.race([
+      (async () => {
+        for (;;) {
+          const boundary = buffer.indexOf('\n\n')
+          if (boundary >= 0) {
+            const frame = buffer.slice(0, boundary)
+            buffer = buffer.slice(boundary + 2)
+            const dataLines = frame
+              .split('\n')
+              .filter((line) => line.startsWith('data:'))
+              .map((line) => (line.startsWith('data: ') ? line.slice(6) : line.slice(5)))
+            if (dataLines.length > 0) {
+              return JSON.parse(dataLines.join('\n')) as WorkspaceChangeEvent
+            }
+            continue
+          }
+          const { done, value } = await reader.read()
+          if (done) {
+            throw new Error('SSE stream ended before an event arrived')
+          }
+          buffer = `${buffer}${decoder.decode(value, { stream: true })}`.replace(/\r\n/g, '\n')
+        }
+      })(),
+      timeout
+    ])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+    reader.releaseLock()
+  }
 }
 
 function listenOnPort(server: Server, port: number): Promise<number> {
@@ -224,6 +279,8 @@ describe('HTTP API server', () => {
     expect(openApi.text).toContain('Name')
     expect(openApi.text).toContain(createdTable.body.tableId)
     expect(openApi.text).toContain('records/query')
+    expect(openApi.text).toContain('/api/v1/events')
+    expect(openApi.text).toContain('text/event-stream')
 
     if (hasBuiltWeb) {
       const rootPage = await fetch(`${baseUrl}/`)
@@ -677,6 +734,47 @@ describe('HTTP API server', () => {
 
   })
 
+  it('injects the requested MCP transport over HTTP and rejects invalid values', async () => {
+    const directory = createTempDirectory()
+    const configPath = join(directory, 'home', 'claude.json')
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      configMap: { 'claude-code': configPath },
+      httpPort: 0
+    })
+    cores.push(core)
+    const status = await core.start()
+    const injectUrl = `${status.loopbackApiUrl}/api/v1/runtime/mcp-clients/claude-code/inject`
+
+    const httpInject = await jsonRequest<{ installedTransport: string }>(injectUrl, {
+      method: 'POST',
+      ...jsonBody({ transport: 'http' })
+    })
+    expect(httpInject.status).toBe(200)
+    expect(httpInject.body.installedTransport).toBe('http')
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      mcpServers: Record<string, unknown>
+    }
+    expect(parsed.mcpServers.jimotable).toEqual({
+      type: 'http',
+      url: `http://127.0.0.1:${status.httpPort}/mcp`
+    })
+
+    const invalid = await jsonRequest<{ error: { code: string } }>(injectUrl, {
+      method: 'POST',
+      ...jsonBody({ transport: 'sse' })
+    })
+    expect(invalid.status).toBe(400)
+    expect(invalid.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const omitted = await jsonRequest<{ installedTransport: string }>(injectUrl, {
+      method: 'POST'
+    })
+    expect(omitted.status).toBe(200)
+    expect(omitted.body.installedTransport).toBe('stdio')
+  })
+
   it('hot rebinds the listener when LAN mode toggles', async () => {
     const directory = createTempDirectory()
     const core = createCore({
@@ -696,6 +794,185 @@ describe('HTTP API server', () => {
     expect(local.bindHost).toBe('127.0.0.1')
     expect(local.httpPort).toBe(first.httpPort)
     expect((await jsonRequest(`${local.loopbackApiUrl}/api/v1/health`)).status).toBe(200)
+  })
+})
+
+describe('workspace event stream', () => {
+  it('streams catalog events over SSE headers and stops with an open client', async () => {
+    const directory = createTempDirectory()
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    const status = await core.start()
+    const controller = new AbortController()
+    const response = await fetch(`${status.loopbackApiUrl}/api/v1/events`, {
+      headers: { accept: 'text/event-stream' },
+      signal: controller.signal
+    })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toContain('text/event-stream')
+    expect(response.headers.get('cache-control')).toBe('no-cache')
+    expect(response.headers.get('connection')).toBe('keep-alive')
+    expect(response.headers.get('x-accel-buffering')).toBe('no')
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(response.headers.get('x-frame-options')).toBe('DENY')
+    expect(response.headers.get('content-security-policy')).toBeTruthy()
+    expect(response.headers.get('referrer-policy')).toBe('no-referrer')
+
+    const eventPromise = readSseEvent(response)
+    const base = await core.createBase({ displayName: 'SSE Base' })
+    const event = await eventPromise
+    expect(event).toMatchObject({ scope: 'catalog', origin: 'ui', baseId: base.baseId })
+
+    const startedAt = Date.now()
+    await core.stop()
+    expect(Date.now() - startedAt).toBeLessThan(2_000)
+    controller.abort()
+  })
+
+  it('enforces Origin and LAN key protection without a query-string token', async () => {
+    const directory = createTempDirectory()
+    let spoofedRemote: string | undefined
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      resolveRemoteAddress: () => spoofedRemote
+    })
+    const initial = await core.start()
+
+    const untrusted = await fetch(`${initial.loopbackApiUrl}/api/v1/events`, {
+      headers: { accept: 'text/event-stream', origin: 'https://attacker.example' }
+    })
+    expect(untrusted.status).toBe(403)
+    await untrusted.arrayBuffer()
+
+    const lan = await core.updateAccessConfig({ lanEnabled: true })
+    spoofedRemote = '203.0.113.10'
+    const denied = await fetch(`${lan.loopbackApiUrl}/api/v1/events`, {
+      headers: { accept: 'text/event-stream' }
+    })
+    expect(denied.status).toBe(401)
+    const deniedBody = (await denied.json()) as { error: { code: string } }
+    expect(deniedBody.error.code).toBe('UNAUTHORIZED_LAN')
+
+    const queryKey = await fetch(
+      `${lan.loopbackApiUrl}/api/v1/events?accessKey=${encodeURIComponent(lan.accessConfig.lanAccessKey)}`,
+      { headers: { accept: 'text/event-stream' } }
+    )
+    expect(queryKey.status).toBe(401)
+    await queryKey.arrayBuffer()
+
+    const allowed = await fetch(`${lan.loopbackApiUrl}/api/v1/events`, {
+      headers: {
+        accept: 'text/event-stream',
+        'x-jimo-access-key': lan.accessConfig.lanAccessKey
+      }
+    })
+    expect(allowed.status).toBe(200)
+    await core.stop()
+  })
+
+  it('closes open SSE clients before a hot rebind completes', async () => {
+    const directory = createTempDirectory()
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    const initial = await core.start()
+    const controller = new AbortController()
+    const stream = await fetch(`${initial.loopbackApiUrl}/api/v1/events`, {
+      headers: { accept: 'text/event-stream' },
+      signal: controller.signal
+    })
+    expect(stream.status).toBe(200)
+
+    const startedAt = Date.now()
+    const lan = await core.updateAccessConfig({ lanEnabled: true })
+    expect(Date.now() - startedAt).toBeLessThan(2_000)
+
+    const rebound = await fetch(`${lan.loopbackApiUrl}/api/v1/events`, {
+      headers: { accept: 'text/event-stream' }
+    })
+    expect(rebound.status).toBe(200)
+    controller.abort()
+    await core.stop()
+  })
+
+  it('labels LAN browser writes as lan_api even when the request says provenance ui', async () => {
+    const directory = createTempDirectory()
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    const status = await core.start()
+    const base = await core.createBase({ displayName: 'LAN Origin Base' })
+    const table = await core.createTable({ baseId: base.baseId, displayName: 'LAN Origin Table' })
+    const field = await core.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text'
+    })
+    const controller = new AbortController()
+    const stream = await fetch(`${status.loopbackApiUrl}/api/v1/events`, {
+      headers: { accept: 'text/event-stream' },
+      signal: controller.signal
+    })
+    expect(stream.status).toBe(200)
+
+    const eventPromise = readSseEvent(stream)
+    const response = await fetch(
+      `${status.loopbackApiUrl}/api/v1/bases/${base.baseId}/tables/${table.tableId}/records/change-sets:commit`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          operations: [{ kind: 'CREATE', fields: { [field.fieldId]: 'browser write' } }],
+          provenance: 'ui'
+        })
+      }
+    )
+    expect(response.status).toBe(200)
+    const event = await eventPromise
+    expect(event).toMatchObject({ scope: 'records', origin: 'lan_api' })
+
+    controller.abort()
+    await core.stop()
+  })
+
+  it('labels MCP HTTP writes with origin mcp', async () => {
+    const directory = createTempDirectory()
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    const status = await core.start()
+    const controller = new AbortController()
+    const stream = await fetch(`${status.loopbackApiUrl}/api/v1/events`, {
+      headers: { accept: 'text/event-stream' },
+      signal: controller.signal
+    })
+    expect(stream.status).toBe(200)
+
+    const eventPromise = readSseEvent(stream)
+    const client = new Client({ name: 'sse-origin-mcp', version: '1.0.0' })
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${status.loopbackApiUrl}/mcp`))
+    )
+    const created = await client.callTool({
+      name: 'jimo_create_base',
+      arguments: { displayName: 'MCP SSE Base' }
+    })
+    expect(created.isError).not.toBe(true)
+
+    const event = await eventPromise
+    expect(event).toMatchObject({ scope: 'catalog', origin: 'mcp' })
+    expect(event.baseId).toBeTruthy()
+
+    await client.close()
+    await core.stop()
+    controller.abort()
   })
 })
 
@@ -767,5 +1044,180 @@ describe('HTTP MCP local file guard', () => {
     expect(toolText(denied)).toContain('FORBIDDEN')
     expect(toolText(denied)).toContain('loopback_required')
     await lanClient.close()
+  })
+})
+
+/** Minimal Fastify stand-in so route-level backpressure can be driven without a real socket. */
+class FakeEventResponse extends EventEmitter {
+  writableLength = 0
+  writableEnded = false
+  readonly frames: string[] = []
+  acceptWrites = true
+
+  write(chunk: string): boolean {
+    this.frames.push(chunk)
+    if (!this.acceptWrites) {
+      this.writableLength += chunk.length
+      return false
+    }
+    this.writableLength = 0
+    return true
+  }
+
+  writeHead(): this {
+    return this
+  }
+
+  flushHeaders(): void {}
+
+  end(): void {
+    this.writableEnded = true
+  }
+
+  destroy(): void {
+    this.writableEnded = true
+    this.emit('close')
+  }
+}
+
+class FakeEventReply {
+  readonly raw = new FakeEventResponse()
+  statusCode = 200
+  payload: unknown
+  hijacked = false
+
+  code(status: number): this {
+    this.statusCode = status
+    return this
+  }
+
+  send(payload: unknown): this {
+    this.payload = payload
+    return this
+  }
+
+  hijack(): void {
+    this.hijacked = true
+  }
+}
+
+type FakeEventListener = (request: unknown, reply: FakeEventReply) => Promise<void>
+
+function createFakeEventApp(): {
+  handlers: Map<string, FakeEventListener>
+  get: (path: string, handler: FakeEventListener) => void
+} {
+  const handlers = new Map<string, FakeEventListener>()
+  return {
+    handlers,
+    get(path: string, handler: FakeEventListener) {
+      handlers.set(path, handler)
+    }
+  }
+}
+
+function routeHandler(
+  handlers: Map<string, FakeEventListener>
+): FakeEventListener {
+  const handler = handlers.get('/api/v1/events')
+  if (!handler) {
+    throw new Error('Expected /api/v1/events handler')
+  }
+  return handler
+}
+
+describe('workspace event stream backpressure and limits', () => {
+  it('rejects connections beyond the active SSE cap with a 503 JSON error', async () => {
+    const harness = createFakeEventApp()
+    const handle = registerWorkspaceEventsRoute(harness as unknown as FastifyInstance, {
+      subscribeWorkspaceChanges: () => () => {},
+      maxConnections: 1
+    })
+    const open = routeHandler(harness.handlers)
+
+    const first = new FakeEventReply()
+    await open({}, first)
+    expect(first.hijacked).toBe(true)
+
+    const second = new FakeEventReply()
+    await open({}, second)
+    expect(second.hijacked).toBe(false)
+    expect(second.statusCode).toBe(503)
+    expect(second.payload).toEqual({
+      error: {
+        code: 'STORAGE_ERROR',
+        message: 'Too many active event stream connections'
+      }
+    })
+
+    await handle.closeActiveConnections()
+    const afterClose = new FakeEventReply()
+    await open({}, afterClose)
+    expect(afterClose.hijacked).toBe(true)
+    await handle.closeActiveConnections()
+  })
+
+  it('coalesces frames while backpressured and closes a stream that never drains', async () => {
+    vi.useFakeTimers()
+    let emit: ((event: WorkspaceChangeEvent) => void) | undefined
+    const unsubscribe = vi.fn()
+    const harness = createFakeEventApp()
+    const handle = registerWorkspaceEventsRoute(harness as unknown as FastifyInstance, {
+      subscribeWorkspaceChanges: (listener) => {
+        emit = listener
+        return unsubscribe
+      },
+      maxBufferedBytes: 1_024,
+      backpressureDeadlineMs: 500,
+      pingIntervalMs: 60_000
+    })
+    const reply = new FakeEventReply()
+    await routeHandler(harness.handlers)({}, reply)
+    expect(reply.hijacked).toBe(true)
+    expect(reply.raw.frames).toHaveLength(1)
+
+    reply.raw.acceptWrites = false
+    emit?.({
+      seq: 1,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      scope: 'records',
+      origin: 'mcp'
+    })
+    expect(reply.raw.frames).toHaveLength(2)
+    const framesAfterBackpressure = reply.raw.frames.length
+
+    emit?.({
+      seq: 2,
+      timestamp: '2026-01-01T00:00:01.000Z',
+      scope: 'records',
+      origin: 'mcp'
+    })
+    emit?.({
+      seq: 3,
+      timestamp: '2026-01-01T00:00:02.000Z',
+      scope: 'catalog',
+      origin: 'mcp'
+    })
+    expect(reply.raw.frames).toHaveLength(framesAfterBackpressure)
+
+    reply.raw.acceptWrites = true
+    reply.raw.writableLength = 0
+    reply.raw.emit('drain')
+    expect(reply.raw.frames).toHaveLength(framesAfterBackpressure + 1)
+    expect(reply.raw.frames.at(-1)).toContain('"scope":"external"')
+
+    reply.raw.acceptWrites = false
+    emit?.({
+      seq: 4,
+      timestamp: '2026-01-01T00:00:03.000Z',
+      scope: 'records',
+      origin: 'mcp'
+    })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(reply.raw.writableEnded).toBe(true)
+    expect(unsubscribe).toHaveBeenCalled()
+
+    await handle.closeActiveConnections()
+    vi.useRealTimers()
   })
 })
