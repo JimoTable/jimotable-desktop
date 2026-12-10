@@ -1,4 +1,5 @@
-import type { CatalogField, FieldType } from '@shared/catalog/catalog-types'
+import type { CatalogField, ColumnSummaryOp, FieldType } from '@shared/catalog/catalog-types'
+import { COLUMN_SUMMARY_OPS } from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
 import {
   quoteSqliteIdentifier,
@@ -9,11 +10,13 @@ import {
   QUERY_DSL_LIMITS,
   QUERY_OPERATORS,
   QUERY_VALUE_TYPES,
+  type ColumnSummaryResult,
   type DataRecord,
   type ExpandedRelationItem,
   type QueryFilterNode,
   type QueryGroupSpec,
   type QuerySortSpec,
+  type QuerySummarySpec,
   type RecordGroupBucket,
   type RecordQueryRequest,
   type SortDirection,
@@ -59,6 +62,29 @@ export interface CompiledExpandPlan {
   includeDeleted: boolean
 }
 
+export interface CompiledSummaryOverflowRecovery {
+  /** Every non-integer-SUM aggregate plus COUNT(*), evaluated in one retry query. */
+  sql: string
+  /** Integer SUMs retried independently so only a truly overflowing column changes semantics. */
+  integerSums: Array<{
+    index: number
+    sumSql: string
+    fallbackSql: string
+  }>
+}
+
+export interface CompiledSummaryPlan {
+  specs: QuerySummarySpec[]
+  fields: CatalogField[]
+  sql: string
+  params: SyncDatabaseValue[]
+  /**
+   * Integer SUM() throws SQLite `integer overflow` past int64. Recovery is per aggregate so an
+   * overflowing sum never changes the exactness of unrelated sums or an all-null column's null.
+   */
+  overflowRecovery?: CompiledSummaryOverflowRecovery
+}
+
 export interface CompiledRecordQuery {
   sql: string
   params: SyncDatabaseValue[]
@@ -68,6 +94,7 @@ export interface CompiledRecordQuery {
   offset: number
   groups?: CompiledGroupPlan
   expands: CompiledExpandPlan[]
+  summaries?: CompiledSummaryPlan
 }
 
 interface Clause {
@@ -86,6 +113,37 @@ export function escapeLikePattern(input: string): string {
 
 function columnExpr(field: CatalogField): string {
   return quoteSqliteIdentifier(toPhysicalColumnName(field.fieldId))
+}
+
+const UNIVERSAL_SUMMARY_OPS: ReadonlySet<ColumnSummaryOp> = new Set([
+  'count_all',
+  'count_filled',
+  'count_empty',
+  'percent_filled',
+  'percent_empty',
+  'count_unique'
+])
+
+/** Summary operators are constrained per field type so SQLite never coerces text into numbers. */
+export function isSummaryOpSupportedForField(
+  fieldType: FieldType,
+  op: ColumnSummaryOp
+): boolean {
+  if (UNIVERSAL_SUMMARY_OPS.has(op)) {
+    return true
+  }
+  switch (fieldType) {
+    case 'integer':
+    case 'decimal':
+      return op === 'sum' || op === 'avg' || op === 'min' || op === 'max'
+    case 'date':
+    case 'datetime':
+      return op === 'earliest' || op === 'latest'
+    case 'boolean':
+      return op === 'checked_count' || op === 'checked_percent'
+    default:
+      return false
+  }
 }
 
 function readTypedQueryValue(
@@ -673,6 +731,249 @@ function selectedColumns(fields: CatalogField[]): string {
   return [...system, ...custom].join(', ')
 }
 
+function isJsonArrayLikeField(field: CatalogField): boolean {
+  if (field.fieldType === 'multi_select' || field.fieldType === 'attachment') {
+    return true
+  }
+  return field.fieldType === 'relation' && getRelationConfig(field)?.cardinality === 'MULTIPLE'
+}
+
+/** One physical value counts as filled; JSON arrays additionally treat '[]' as empty. */
+function filledCondition(field: CatalogField): string {
+  const column = columnExpr(field)
+  if (TEXT_LIKE_TYPES.has(field.fieldType)) {
+    return `(${column} IS NOT NULL AND ${column} <> '')`
+  }
+  if (isJsonArrayLikeField(field)) {
+    return `(${column} IS NOT NULL AND ${column} <> '' AND ${column} <> '[]')`
+  }
+  return `(${column} IS NOT NULL)`
+}
+
+function emptyCondition(field: CatalogField): string {
+  const column = columnExpr(field)
+  if (TEXT_LIKE_TYPES.has(field.fieldType)) {
+    return `(${column} IS NULL OR ${column} = '')`
+  }
+  if (isJsonArrayLikeField(field)) {
+    return `(${column} IS NULL OR ${column} = '' OR ${column} = '[]')`
+  }
+  return `(${column} IS NULL)`
+}
+
+function summaryAggregateExpression(
+  field: CatalogField,
+  op: ColumnSummaryOp,
+  index: number
+): string {
+  const column = columnExpr(field)
+  const alias = `AS summary_${index}`
+  switch (op) {
+    case 'count_all':
+      return `COUNT(*) ${alias}`
+    case 'count_filled':
+      return `COUNT(CASE WHEN ${filledCondition(field)} THEN 1 END) ${alias}`
+    case 'count_empty':
+      return `COUNT(CASE WHEN ${emptyCondition(field)} THEN 1 END) ${alias}`
+    case 'percent_filled':
+      return `ROUND(COUNT(CASE WHEN ${filledCondition(field)} THEN 1 END) * 100.0 / COUNT(*), 2) ${alias}`
+    case 'percent_empty':
+      return `ROUND(COUNT(CASE WHEN ${emptyCondition(field)} THEN 1 END) * 100.0 / COUNT(*), 2) ${alias}`
+    case 'count_unique':
+      return `COUNT(DISTINCT ${column}) ${alias}`
+    case 'sum':
+      // Reading the plan with setReadBigInts keeps int64 sums exact; an int64 overflow is
+      // recovered per aggregate instead of aborting the whole record query.
+      return `SUM(${column}) ${alias}`
+    case 'avg':
+      return `AVG(${column}) ${alias}`
+    case 'min':
+      return `MIN(${column}) ${alias}`
+    case 'max':
+      return `MAX(${column}) ${alias}`
+    case 'earliest':
+      return `MIN(${column}) ${alias}`
+    case 'latest':
+      return `MAX(${column}) ${alias}`
+    case 'checked_count':
+      return `COUNT(CASE WHEN ${column} = 1 THEN 1 END) ${alias}`
+    case 'checked_percent':
+      return `ROUND(COUNT(CASE WHEN ${column} = 1 THEN 1 END) * 100.0 / COUNT(*), 2) ${alias}`
+  }
+}
+
+/**
+ * One integer SUM read in isolation. The primary form keeps int64 exactness; the REAL fallback
+ * only runs when this column alone overflows, and CASE keeps an all-null column at null not 0.
+ */
+function integerSumRecoverySql(
+  field: CatalogField,
+  table: string,
+  whereSql: string,
+  realFallback: boolean
+): string {
+  const column = columnExpr(field)
+  const expression = realFallback
+    ? `CASE WHEN COUNT(${column}) = 0 THEN NULL ELSE TOTAL(${column}) END`
+    : `SUM(${column})`
+  return `SELECT ${expression} AS val FROM ${table} WHERE ${whereSql}`
+}
+
+function compileSummaries(
+  requested: QuerySummarySpec[] | undefined,
+  fieldById: Map<string, CatalogField>,
+  table: string,
+  whereSql: string,
+  whereParams: SyncDatabaseValue[]
+): CompiledSummaryPlan | undefined {
+  if (requested === undefined) {
+    return undefined
+  }
+  if (!Array.isArray(requested)) {
+    invalidQuery('summaries must be an array')
+  }
+  // An explicitly empty array means "no summary plan"; emitting `SELECT , COUNT(*)` is invalid SQL.
+  if (requested.length === 0) {
+    return undefined
+  }
+  if (requested.length > QUERY_DSL_LIMITS.maxSummaries) {
+    invalidQuery(`At most ${QUERY_DSL_LIMITS.maxSummaries} summaries are allowed`)
+  }
+  const seenFieldIds = new Set<string>()
+  const specs: QuerySummarySpec[] = []
+  const fields: CatalogField[] = []
+  const expressions: string[] = []
+  const integerSumIndexes: number[] = []
+  for (const spec of requested) {
+    if (!spec || typeof spec !== 'object' || typeof spec.fieldId !== 'string') {
+      invalidQuery('Each summary requires a fieldId')
+    }
+    if (seenFieldIds.has(spec.fieldId)) {
+      invalidQuery(`Duplicate summary field: ${spec.fieldId}`)
+    }
+    if (
+      typeof spec.op !== 'string' ||
+      !(COLUMN_SUMMARY_OPS as readonly string[]).includes(spec.op)
+    ) {
+      invalidQuery(`Unsupported summary operator: ${String(spec.op)}`)
+    }
+    const field = fieldById.get(spec.fieldId)
+    if (!field) {
+      invalidQuery(`Unknown summary field: ${spec.fieldId}`)
+    }
+    if (!isSummaryOpSupportedForField(field.fieldType, spec.op)) {
+      invalidQuery(`Summary operator ${spec.op} is not supported for ${field.fieldType}`, {
+        fieldId: spec.fieldId,
+        fieldType: field.fieldType,
+        op: spec.op
+      })
+    }
+    seenFieldIds.add(spec.fieldId)
+    specs.push({ fieldId: spec.fieldId, op: spec.op })
+    fields.push(field)
+    const index = specs.length - 1
+    expressions.push(summaryAggregateExpression(field, spec.op, index))
+    if (spec.op === 'sum' && field.fieldType === 'integer') {
+      integerSumIndexes.push(index)
+    }
+  }
+  const selectFor = (expressionList: string[]): string =>
+    `SELECT ${[...expressionList, 'COUNT(*) AS summary_total'].join(', ')} FROM ${table} WHERE ${whereSql}`
+  const plan: CompiledSummaryPlan = {
+    specs,
+    fields,
+    sql: selectFor(expressions),
+    params: whereParams
+  }
+  if (integerSumIndexes.length > 0) {
+    const integerSumIndexSet = new Set(integerSumIndexes)
+    plan.overflowRecovery = {
+      sql: selectFor(expressions.filter((_expression, index) => !integerSumIndexSet.has(index))),
+      integerSums: integerSumIndexes.map((index) => ({
+        index,
+        sumSql: integerSumRecoverySql(fields[index], table, whereSql, false),
+        fallbackSql: integerSumRecoverySql(fields[index], table, whereSql, true)
+      }))
+    }
+  }
+  return plan
+}
+
+/** Decodes one aggregate row; an empty filtered set yields 0 percentages and null numeric summaries. */
+export function decodeColumnSummaries(
+  plan: CompiledSummaryPlan,
+  row: Record<string, SyncDatabaseValue> | undefined
+): Record<string, ColumnSummaryResult> {
+  const total = Number(row?.summary_total ?? 0)
+  const summaries: Record<string, ColumnSummaryResult> = {}
+  plan.specs.forEach((spec, index) => {
+    const raw = row?.[`summary_${index}`]
+    summaries[spec.fieldId] = {
+      fieldId: spec.fieldId,
+      op: spec.op,
+      value: decodeSummaryValue(spec.op, raw, total)
+    }
+  })
+  return summaries
+}
+
+/**
+ * Keeps safe integers as numbers and preserves unsafe ones as exact decimal strings, which the
+ * result contract already allows (`ColumnSummaryResult.value: number | string | null`).
+ */
+function decodeAggregateNumber(raw: unknown): number | string | null {
+  if (raw === null || raw === undefined) {
+    return null
+  }
+  if (typeof raw === 'bigint') {
+    return raw >= BigInt(-Number.MAX_SAFE_INTEGER) && raw <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(raw)
+      : raw.toString()
+  }
+  const value = Number(raw)
+  if (Number.isFinite(value)) {
+    return value
+  }
+  if (Number.isNaN(value)) {
+    return null
+  }
+  // JSON would serialize ±Infinity as null; surface it explicitly instead of losing the overflow.
+  return value > 0 ? 'Infinity' : '-Infinity'
+}
+
+function decodeSummaryValue(
+  op: ColumnSummaryOp,
+  raw: SyncDatabaseValue | undefined,
+  total: number
+): number | string | null {
+  switch (op) {
+    case 'count_all':
+      return total
+    case 'count_filled':
+    case 'count_empty':
+    case 'count_unique':
+    case 'checked_count':
+      return raw === null || raw === undefined
+        ? 0
+        : (decodeAggregateNumber(raw) ?? 0)
+    case 'percent_filled':
+    case 'percent_empty':
+    case 'checked_percent':
+      if (total === 0 || raw === null || raw === undefined) {
+        return 0
+      }
+      return Math.round(Number(raw) * 100) / 100
+    case 'sum':
+    case 'avg':
+    case 'min':
+    case 'max':
+      return decodeAggregateNumber(raw)
+    case 'earliest':
+    case 'latest':
+      return raw === null || raw === undefined ? null : String(raw)
+  }
+}
+
 /**
  * Compiles a Query DSL request into 100% parameterized SQL plus expand metadata.
  * Every identifier comes from the guard; every user value is bound.
@@ -732,6 +1033,10 @@ export function compileRecordQuery(
     limit,
     offset,
     expands
+  }
+  const summaryPlan = compileSummaries(request.summaries, fieldById, table, whereSql, whereParams)
+  if (summaryPlan) {
+    compiled.summaries = summaryPlan
   }
   if (groups.length > 0) {
     const groupColumns = groups.map((group) => column(group.fieldId))

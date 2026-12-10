@@ -1,0 +1,558 @@
+import { describe, expect, it } from 'vitest'
+import type { CatalogField, NamedViewConfig } from '@shared/catalog/catalog-types'
+import type { QueryFilterNode } from '@shared/query-dsl/query-dsl-types'
+import {
+  buildNamedViewConfigFromWorkingState,
+  findInvalidFilterFieldIds,
+  isNamedViewConfigDirty,
+  orderFieldsByView,
+  reconcileNamedViewConfig,
+  type NamedViewWorkingState
+} from './named-view-config-diff'
+
+const now = '2026-01-01T00:00:00.000Z'
+
+function viewField(fieldId: string, displayName: string, ordinal = 0): CatalogField {
+  return {
+    fieldId,
+    baseId: 'base_1',
+    tableId: 'tbl_1',
+    displayName,
+    fieldType: 'short_text',
+    ordinal,
+    unique: false,
+    definition: { type: 'short_text', config: {}, nullable: true, defaultValue: null },
+    createdAt: now,
+    updatedAt: now
+  }
+}
+
+const titleField = viewField('fld_title', '标题')
+const statusField: CatalogField = {
+  ...viewField('fld_status', '状态'),
+  fieldType: 'single_select',
+  definition: {
+    type: 'single_select',
+    config: { options: [{ key: 'todo', label: '待处理', color: 'blue' }] },
+    nullable: true,
+    defaultValue: null
+  }
+}
+const fields = [titleField, statusField]
+
+function workingState(
+  overrides: Partial<NamedViewWorkingState> = {}
+): NamedViewWorkingState {
+  return {
+    filter: { kind: 'matchAll' },
+    sorts: [],
+    groups: [],
+    hiddenFieldIds: [],
+    columnWidths: {},
+    fieldOrder: [],
+    ...overrides
+  }
+}
+
+const predicateFilter: QueryFilterNode = {
+  kind: 'predicate',
+  fieldId: statusField.fieldId,
+  operator: 'EQ',
+  value: { type: 'STRING', value: 'todo' }
+}
+
+describe('buildNamedViewConfigFromWorkingState', () => {
+  it('drops deleted fields and empty optional collections without writing density', () => {
+    const config = buildNamedViewConfigFromWorkingState(
+      workingState({
+        filter: predicateFilter,
+        sorts: [
+          { fieldId: titleField.fieldId, direction: 'ASC' },
+          { fieldId: 'fld_deleted', direction: 'DESC' }
+        ],
+        groups: [],
+        hiddenFieldIds: [statusField.fieldId, 'fld_deleted'],
+        columnWidths: { [titleField.fieldId]: 220, fld_deleted: 180 },
+        columnSummaries: {}
+      }),
+      fields
+    )
+
+    expect(config).toEqual({
+      filter: predicateFilter,
+      sorts: [{ fieldId: titleField.fieldId, direction: 'ASC' }],
+      hiddenFieldIds: [statusField.fieldId],
+      columnWidths: { [titleField.fieldId]: 220 }
+    })
+    expect(config).not.toHaveProperty('density')
+    expect(config).not.toHaveProperty('groups')
+    expect(config).not.toHaveProperty('columnSummaries')
+  })
+
+  it('keeps non-empty groups and column summaries', () => {
+    const config = buildNamedViewConfigFromWorkingState(
+      workingState({
+        groups: [{ fieldId: statusField.fieldId, direction: 'ASC' }],
+        columnSummaries: { [titleField.fieldId]: 'count_filled', fld_deleted: 'sum' }
+      }),
+      fields
+    )
+
+    expect(config.groups).toEqual([{ fieldId: statusField.fieldId, direction: 'ASC' }])
+    expect(config.columnSummaries).toEqual({ [titleField.fieldId]: 'count_filled' })
+  })
+})
+
+const firstOrderedField = viewField('fld_first', '第一', 0)
+const secondOrderedField = viewField('fld_second', '第二', 1)
+const thirdOrderedField = viewField('fld_third', '第三', 2)
+const orderedTableFields = [firstOrderedField, secondOrderedField, thirdOrderedField]
+
+describe('orderFieldsByView', () => {
+  it('returns the table ordinal order when fieldOrder is absent or empty', () => {
+    expect(orderFieldsByView(orderedTableFields).map((field) => field.fieldId)).toEqual([
+      'fld_first',
+      'fld_second',
+      'fld_third'
+    ])
+    const copied = orderFieldsByView(orderedTableFields, [])
+    expect(copied.map((field) => field.fieldId)).toEqual([
+      'fld_first',
+      'fld_second',
+      'fld_third'
+    ])
+    expect(copied).not.toBe(orderedTableFields)
+  })
+
+  it('applies the view order while ignoring unknown, deleted and duplicate ids', () => {
+    expect(
+      orderFieldsByView(orderedTableFields, [
+        'fld_third',
+        'fld_deleted',
+        'fld_first',
+        'fld_third'
+      ]).map((field) => field.fieldId)
+    ).toEqual(['fld_third', 'fld_first', 'fld_second'])
+  })
+
+  it('appends newly added fields in ordinal order after the saved prefix', () => {
+    // fld_third is not in the saved order (it was added after the view was saved).
+    expect(
+      orderFieldsByView(orderedTableFields, ['fld_second', 'fld_first']).map(
+        (field) => field.fieldId
+      )
+    ).toEqual(['fld_second', 'fld_first', 'fld_third'])
+  })
+
+  it('orders remaining fields by ordinal even when the input is not sorted', () => {
+    expect(
+      orderFieldsByView(
+        [thirdOrderedField, firstOrderedField, secondOrderedField],
+        ['fld_second']
+      ).map((field) => field.fieldId)
+    ).toEqual(['fld_second', 'fld_first', 'fld_third'])
+  })
+})
+
+describe('buildNamedViewConfigFromWorkingState field order', () => {
+  it('persists a custom order after dropping deleted and duplicate ids', () => {
+    const config = buildNamedViewConfigFromWorkingState(
+      workingState({
+        fieldOrder: ['fld_third', 'fld_deleted', 'fld_third', 'fld_first']
+      }),
+      orderedTableFields
+    )
+
+    expect(config.fieldOrder).toEqual(['fld_third', 'fld_first'])
+  })
+
+  it('omits an order that is identical to the table ordinal order', () => {
+    const config = buildNamedViewConfigFromWorkingState(
+      workingState({ fieldOrder: ['fld_first', 'fld_second', 'fld_third'] }),
+      orderedTableFields
+    )
+
+    expect(config).not.toHaveProperty('fieldOrder')
+  })
+
+  it('omits empty orders and orders made only of deleted fields', () => {
+    expect(
+      buildNamedViewConfigFromWorkingState(
+        workingState({ fieldOrder: [] }),
+        orderedTableFields
+      )
+    ).not.toHaveProperty('fieldOrder')
+    expect(
+      buildNamedViewConfigFromWorkingState(
+        workingState({ fieldOrder: ['fld_deleted'] }),
+        orderedTableFields
+      )
+    ).not.toHaveProperty('fieldOrder')
+  })
+})
+
+describe('isNamedViewConfigDirty custom field order', () => {
+  const savedWithOrder: NamedViewConfig = {
+    filter: { kind: 'matchAll' },
+    sorts: [],
+    hiddenFieldIds: [],
+    columnWidths: {},
+    fieldOrder: ['fld_second', 'fld_first']
+  }
+
+  it('is clean when the saved custom order is untouched', () => {
+    expect(
+      isNamedViewConfigDirty(
+        savedWithOrder,
+        workingState({ fieldOrder: ['fld_second', 'fld_first'] }),
+        orderedTableFields
+      )
+    ).toBe(false)
+  })
+
+  it('flags an order change and cleans up after saving the table default order', () => {
+    const revertedWorking = workingState({
+      fieldOrder: ['fld_first', 'fld_second', 'fld_third']
+    })
+    expect(isNamedViewConfigDirty(savedWithOrder, revertedWorking, orderedTableFields)).toBe(
+      true
+    )
+
+    // Saving a view whose effective order equals the table default stays minimal...
+    const savedAfterRevert = buildNamedViewConfigFromWorkingState(
+      revertedWorking,
+      orderedTableFields
+    )
+    expect(savedAfterRevert).not.toHaveProperty('fieldOrder')
+    // ...and the view is clean again, so the save genuinely cleared the dirty state.
+    expect(
+      isNamedViewConfigDirty(savedAfterRevert, revertedWorking, orderedTableFields)
+    ).toBe(false)
+  })
+
+  it('becomes dirty and clean again when starting from a default-order view', () => {
+    const savedDefaultOrder: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    const reorderedWorking = workingState({
+      fieldOrder: ['fld_second', 'fld_first']
+    })
+    expect(
+      isNamedViewConfigDirty(savedDefaultOrder, reorderedWorking, orderedTableFields)
+    ).toBe(true)
+
+    const savedCustomOrder = buildNamedViewConfigFromWorkingState(
+      reorderedWorking,
+      orderedTableFields
+    )
+    expect(savedCustomOrder.fieldOrder).toEqual(['fld_second', 'fld_first'])
+    expect(
+      isNamedViewConfigDirty(savedCustomOrder, reorderedWorking, orderedTableFields)
+    ).toBe(false)
+  })
+
+  it('does not report false dirty when a new table field is appended', () => {
+    expect(
+      isNamedViewConfigDirty(
+        savedWithOrder,
+        workingState({ fieldOrder: ['fld_second', 'fld_first'] }),
+        orderedTableFields
+      )
+    ).toBe(false)
+    // An explicit trailing id is the same effective order as the implicit append.
+    expect(
+      isNamedViewConfigDirty(
+        savedWithOrder,
+        workingState({ fieldOrder: ['fld_second', 'fld_first', 'fld_third'] }),
+        orderedTableFields
+      )
+    ).toBe(false)
+  })
+})
+
+describe('reconcileNamedViewConfig field order', () => {
+  it('drops deleted ids and deduplicates without changing a valid custom order', () => {
+    const reconciled = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        fieldOrder: ['fld_third', 'fld_deleted', 'fld_third', 'fld_first']
+      },
+      orderedTableFields
+    )
+
+    expect(reconciled.config.fieldOrder).toEqual(['fld_third', 'fld_first'])
+  })
+
+  it('omits fieldOrder when every stored id no longer exists', () => {
+    const reconciled = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        fieldOrder: ['fld_deleted']
+      },
+      orderedTableFields
+    )
+
+    expect(reconciled.config).not.toHaveProperty('fieldOrder')
+  })
+})
+
+describe('isNamedViewConfigDirty', () => {
+  it('is clean for an untouched view including legacy density and empty collections', () => {
+    const saved: NamedViewConfig = {
+      filter: predicateFilter,
+      sorts: [{ fieldId: titleField.fieldId, direction: 'ASC' }],
+      groups: [],
+      hiddenFieldIds: [],
+      columnWidths: {},
+      density: 'comfortable'
+    }
+    const current = workingState({
+      filter: predicateFilter,
+      sorts: [{ fieldId: titleField.fieldId, direction: 'ASC' }],
+      groups: [],
+      hiddenFieldIds: [],
+      columnWidths: {},
+      columnSummaries: {}
+    })
+
+    expect(isNamedViewConfigDirty(saved, current, fields)).toBe(false)
+  })
+
+  it('is clean when key order differs or summaries are omitted vs empty', () => {
+    const saved: NamedViewConfig = {
+      filter: {
+        kind: 'and',
+        children: [predicateFilter]
+      },
+      sorts: [],
+      hiddenFieldIds: [statusField.fieldId, titleField.fieldId],
+      columnWidths: { [statusField.fieldId]: 100, [titleField.fieldId]: 200 },
+      columnSummaries: {}
+    }
+    const current = workingState({
+      filter: predicateFilter,
+      hiddenFieldIds: [titleField.fieldId, statusField.fieldId],
+      columnWidths: { [titleField.fieldId]: 200, [statusField.fieldId]: 100 }
+    })
+
+    expect(isNamedViewConfigDirty(saved, current, fields)).toBe(false)
+  })
+
+  it('ignores references to fields deleted from the schema', () => {
+    const saved: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [{ fieldId: 'fld_deleted', direction: 'ASC' }],
+      groups: [{ fieldId: 'fld_deleted', direction: 'DESC' }],
+      hiddenFieldIds: ['fld_deleted'],
+      columnWidths: { fld_deleted: 150 },
+      columnSummaries: { fld_deleted: 'count_all' }
+    }
+
+    expect(isNamedViewConfigDirty(saved, workingState(), fields)).toBe(false)
+  })
+
+  it('flags real filter, sort, hidden, width and summary changes', () => {
+    const saved: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {},
+      columnSummaries: { [titleField.fieldId]: 'count_all' }
+    }
+
+    expect(
+      isNamedViewConfigDirty(saved, workingState({ filter: predicateFilter }), fields)
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        saved,
+        workingState({ sorts: [{ fieldId: titleField.fieldId, direction: 'DESC' }] }),
+        fields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        saved,
+        workingState({ hiddenFieldIds: [titleField.fieldId] }),
+        fields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        saved,
+        workingState({ columnWidths: { [titleField.fieldId]: 300 } }),
+        fields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        saved,
+        workingState({ columnSummaries: { [titleField.fieldId]: 'sum' } }),
+        fields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(saved, workingState({ columnSummaries: {} }), fields)
+    ).toBe(true)
+  })
+})
+
+describe('isNamedViewConfigDirty filter canonicalization truth table', () => {
+  it('never treats logical false or([]) as logical true matchAll', () => {
+    const savedEmptyOr: NamedViewConfig = {
+      filter: { kind: 'or', children: [] },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+
+    // or([]) matches nothing, matchAll matches everything: this is a real change.
+    expect(isNamedViewConfigDirty(savedEmptyOr, workingState(), fields)).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        savedEmptyOr,
+        workingState({ filter: { kind: 'or', children: [] } }),
+        fields
+      )
+    ).toBe(false)
+  })
+
+  it('treats and([]) and matchAll and single-child wrappers as equivalent logical true', () => {
+    const savedEmptyAnd: NamedViewConfig = {
+      filter: { kind: 'and', children: [] },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    expect(isNamedViewConfigDirty(savedEmptyAnd, workingState(), fields)).toBe(false)
+    expect(
+      isNamedViewConfigDirty(
+        { ...savedEmptyAnd, filter: { kind: 'and', children: [predicateFilter] } },
+        workingState({ filter: predicateFilter }),
+        fields
+      )
+    ).toBe(false)
+  })
+
+  it('is clean for an unchanged Apply on mixed matchAll/empty-group trees', () => {
+    const mixedFilter: QueryFilterNode = {
+      kind: 'and',
+      children: [{ kind: 'or', children: [] }, predicateFilter]
+    }
+    const saved: NamedViewConfig = {
+      filter: mixedFilter,
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    expect(isNamedViewConfigDirty(saved, workingState({ filter: mixedFilter }), fields)).toBe(
+      false
+    )
+
+    const matchAllChild: QueryFilterNode = {
+      kind: 'or',
+      children: [{ kind: 'matchAll' }, predicateFilter]
+    }
+    expect(
+      isNamedViewConfigDirty(
+        { ...saved, filter: matchAllChild },
+        workingState({ filter: matchAllChild }),
+        fields
+      )
+    ).toBe(false)
+  })
+
+  it('flags a change from empty OR to empty AND inside a nested group', () => {
+    const saved: NamedViewConfig = {
+      filter: { kind: 'and', children: [{ kind: 'or', children: [] }, predicateFilter] },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    const current = workingState({
+      filter: { kind: 'and', children: [{ kind: 'and', children: [] }, predicateFilter] }
+    })
+    expect(isNamedViewConfigDirty(saved, current, fields)).toBe(true)
+  })
+})
+
+describe('findInvalidFilterFieldIds / reconcileNamedViewConfig', () => {
+  it('collects every deleted field referenced by nested predicates', () => {
+    const filter: QueryFilterNode = {
+      kind: 'or',
+      children: [
+        predicateFilter,
+        {
+          kind: 'and',
+          children: [
+            { kind: 'predicate', fieldId: 'fld_gone', operator: 'IS_NULL' },
+            {
+              kind: 'or',
+              children: [
+                {
+                  kind: 'predicate',
+                  fieldId: 'fld_gone',
+                  operator: 'EQ',
+                  value: { type: 'STRING', value: 'x' }
+                }
+              ]
+            }
+          ]
+        },
+        { kind: 'matchAll' }
+      ]
+    }
+
+    expect(findInvalidFilterFieldIds(filter, fields)).toEqual(['fld_gone'])
+    expect(findInvalidFilterFieldIds({ kind: 'matchAll' }, fields)).toEqual([])
+  })
+
+  it('drops stale sort/group/hidden/width/summary references but keeps the filter for the caller', () => {
+    const reconciled = reconcileNamedViewConfig(
+      {
+        filter: predicateFilter,
+        sorts: [
+          { fieldId: titleField.fieldId, direction: 'ASC' },
+          { fieldId: 'fld_deleted', direction: 'DESC' }
+        ],
+        groups: [{ fieldId: 'fld_deleted', direction: 'ASC' }],
+        hiddenFieldIds: ['fld_deleted', statusField.fieldId],
+        columnWidths: { fld_deleted: 180, [titleField.fieldId]: 220 },
+        columnSummaries: { fld_deleted: 'sum', [titleField.fieldId]: 'count_all' }
+      },
+
+      fields
+    )
+
+    expect(reconciled.invalidFilterFieldIds).toEqual([])
+    expect(reconciled.config.filter).toEqual(predicateFilter)
+    expect(reconciled.config.sorts).toEqual([{ fieldId: titleField.fieldId, direction: 'ASC' }])
+    expect(reconciled.config.groups).toBeUndefined()
+    expect(reconciled.config.hiddenFieldIds).toEqual([statusField.fieldId])
+    expect(reconciled.config.columnWidths).toEqual({ [titleField.fieldId]: 220 })
+    expect(reconciled.config.columnSummaries).toEqual({ [titleField.fieldId]: 'count_all' })
+  })
+
+  it('reports a filter that references deleted fields so loading can fall back safely', () => {
+    const reconciled = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'predicate', fieldId: 'fld_deleted', operator: 'IS_NULL' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {}
+      },
+      fields
+    )
+
+    expect(reconciled.invalidFilterFieldIds).toEqual(['fld_deleted'])
+  })
+})

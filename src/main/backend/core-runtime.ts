@@ -41,6 +41,7 @@ import type {
   DetectedMcpClientStatus,
   LocalAccessConfig,
   McpClientAgentId,
+  McpDiagnosticsReport,
   McpTransportMode,
   RuntimeStatusSnapshot,
   UpdateLocalAccessConfigInput
@@ -56,6 +57,7 @@ import {
 import { LocalAttachmentStorage } from '../table-engine/local-attachment-storage'
 import { HttpApiServer, type HttpApiRuntimeControl } from '../server/http-api-server'
 import { AgentMcpConfigInjector, type McpServerCommand } from '../mcp/agent-mcp-config-injector'
+import { runMcpDiagnostics } from '../mcp/mcp-diagnostics-service'
 import { AccessConfigStore } from './access-config-store'
 import { listLanIpv4Addresses } from './lan-network-addresses'
 import { JIMO_APP_VERSION } from '../runtime-version'
@@ -515,6 +517,19 @@ export class BackendCore implements JimoBackendApi {
 
   async removeMcpClientConfig(agentId: McpClientAgentId): Promise<DetectedMcpClientStatus> {
     return this.mcpInjector.remove(agentId)
+  }
+
+  async diagnoseMcpSetup(): Promise<McpDiagnosticsReport> {
+    const config = this.accessConfig.get()
+    return runMcpDiagnostics({
+      accessConfig: config,
+      httpListening: this.httpServer?.isListening === true,
+      livePort: this.httpServer?.port ?? config.httpPort,
+      mcpStdioCommand: this.mcpStdioCommand,
+      ephemeralStdioPath: this.ephemeralStdioPath,
+      userDataDir: this.userDataDir,
+      injector: this.mcpInjector
+    })
   }
 
   /** Live workspace changes (own writes and independent SQLite writers). */

@@ -70,12 +70,16 @@ function loopbackFor(request: FastifyRequest, context: V1ApiRouteContext): boole
   return isLoopbackAddress(resolveRemoteAddress(request, context.resolveRemoteAddress))
 }
 
-function assertLoopback(request: FastifyRequest, context: V1ApiRouteContext): void {
+function assertLoopback(
+  request: FastifyRequest,
+  context: V1ApiRouteContext,
+  errorCode: 'UNAUTHORIZED_LAN' | 'FORBIDDEN' = 'UNAUTHORIZED_LAN'
+): void {
   if (loopbackFor(request, context)) {
     return
   }
   throw new JimoError(
-    'UNAUTHORIZED_LAN',
+    errorCode,
     'This operation is only available from the loopback interface',
     { reason: 'loopback_required' }
   )
@@ -211,6 +215,12 @@ export function registerV1ApiRoutes(
   app.delete('/api/v1/runtime/mcp-clients/:agentId', mutation(async (request) => {
     assertLoopback(request, context)
     return api.removeMcpClientConfig(parseAgentId(pathParam(request, 'agentId')))
+  }))
+
+  // Host paths and raw config contents must never leak to LAN callers.
+  app.post('/api/v1/runtime/mcp-diagnostics', mutation(async (request) => {
+    assertLoopback(request, context, 'FORBIDDEN')
+    return api.diagnoseMcpSetup()
   }))
 
   const exportBackup = mutation(async (request: FastifyRequest) => {

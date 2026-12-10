@@ -459,6 +459,8 @@ export class RuntimeTransport implements JimoBackendApi {
           'DELETE',
           `/api/v1/runtime/mcp-clients/${encodeSegment(String(args[0]))}`
         )
+      case 'diagnoseMcpSetup':
+        return this.request<T>('POST', '/api/v1/runtime/mcp-diagnostics')
       case 'exportWorkspaceBackup':
         return this.request<T>('POST', '/api/v1/runtime/backup/export', {
           destinationFilePath: args[0]
@@ -714,6 +716,9 @@ export class RuntimeTransport implements JimoBackendApi {
     agentId: Parameters<JimoBackendApi['removeMcpClientConfig']>[0]
   ): ReturnType<JimoBackendApi['removeMcpClientConfig']> {
     return this.call('removeMcpClientConfig', [agentId])
+  }
+  async diagnoseMcpSetup(): ReturnType<JimoBackendApi['diagnoseMcpSetup']> {
+    return this.call('diagnoseMcpSetup', [])
   }
   async exportWorkspaceBackup(
     destinationFilePath: string

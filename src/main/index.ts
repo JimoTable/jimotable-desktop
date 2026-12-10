@@ -5,6 +5,7 @@ import {
   ipcMain,
   Menu,
   nativeTheme,
+  screen,
   shell,
   Tray
 } from 'electron'
@@ -22,6 +23,12 @@ import {
   JIMO_BACKEND_RPC_METHODS,
   serializeBackendError
 } from './backend/backend-rpc-bridge'
+import {
+  attachWindowStatePersistence,
+  resolveRestoredWindowBounds,
+  WindowStateStore,
+  type WindowStatePersistence
+} from './window-state-store'
 
 const BACKGROUND_LAUNCH = process.env.JIMO_BACKGROUND_LAUNCH === '1'
 const SAFE_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
@@ -49,6 +56,8 @@ if (!gotSingleInstanceLock) {
   let supervisor: BackendSupervisor | undefined
   let stopBackendRebuildWatcher: (() => void) | undefined
   let trayTimer: NodeJS.Timeout | undefined
+  let windowStateStore: WindowStateStore | undefined
+  let windowStatePersistence: WindowStatePersistence | undefined
   let isQuitting = false
   let shutdownStarted = false
   let shutdownComplete = false
@@ -68,11 +77,22 @@ if (!gotSingleInstanceLock) {
   }
 
   function createMainWindow(): BrowserWindow {
+    const store =
+      windowStateStore ??
+      (windowStateStore = WindowStateStore.forUserData(app.getPath('userData')))
+    const restored = resolveRestoredWindowBounds(
+      store.load(),
+      screen.getAllDisplays(),
+      screen.getPrimaryDisplay()
+    )
     const win = new BrowserWindow({
-      width: 1360,
-      height: 860,
-      minWidth: 960,
-      minHeight: 640,
+      ...(restored.x === undefined || restored.y === undefined
+        ? {}
+        : { x: restored.x, y: restored.y }),
+      width: restored.width,
+      height: restored.height,
+      minWidth: restored.minWidth,
+      minHeight: restored.minHeight,
       show: false,
       ...(process.platform === 'darwin'
         ? { titleBarStyle: 'hiddenInset' as const }
@@ -87,6 +107,21 @@ if (!gotSingleInstanceLock) {
         sandbox: true
       }
     })
+    // A background launch never shows or maximizes the window, so persist its restored
+    // maximize preference until a real visible window event proves otherwise.
+    windowStatePersistence = attachWindowStatePersistence(
+      win,
+      store,
+      BACKGROUND_LAUNCH
+        ? {
+            preserveMaximizedUntilVisible: true,
+            initialIsMaximized: restored.isMaximized
+          }
+        : {}
+    )
+    if (restored.isMaximized && !BACKGROUND_LAUNCH) {
+      win.maximize()
+    }
 
     if (process.platform !== 'darwin') {
       win.setMenuBarVisibility(false)
@@ -144,6 +179,8 @@ if (!gotSingleInstanceLock) {
     win.on('closed', () => {
       if (mainWindow === win) {
         mainWindow = undefined
+        windowStatePersistence?.dispose()
+        windowStatePersistence = undefined
       }
     })
 
@@ -308,6 +345,9 @@ if (!gotSingleInstanceLock) {
 
   async function shutdown(): Promise<void> {
     isQuitting = true
+    windowStatePersistence?.flush()
+    windowStatePersistence?.dispose()
+    windowStatePersistence = undefined
     stopBackendRebuildWatcher?.()
     stopBackendRebuildWatcher = undefined
     if (trayTimer) {

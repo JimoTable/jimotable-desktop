@@ -1,0 +1,311 @@
+import type {
+  CatalogField,
+  ColumnSummaryOp,
+  NamedViewConfig
+} from '@shared/catalog/catalog-types'
+import type {
+  QueryFilterNode,
+  QueryGroupSpec,
+  QuerySortSpec
+} from '@shared/query-dsl/query-dsl-types'
+
+/**
+ * The live table state the UI saves into a named view. `density` is deliberately
+ * absent: DESIGN.md §3 defines one desktop scale, and legacy stored density is
+ * only tolerated on read, never written by a UI save.
+ */
+export interface NamedViewWorkingState {
+  filter: QueryFilterNode
+  sorts: QuerySortSpec[]
+  groups: QueryGroupSpec[]
+  hiddenFieldIds: string[]
+  columnWidths: Record<string, number>
+  columnSummaries?: Record<string, ColumnSummaryOp>
+  /** Custom column order for the active view; an empty list means the table `ordinal` order. */
+  fieldOrder: string[]
+}
+
+function existingFieldIds(fields: CatalogField[]): Set<string> {
+  return new Set(fields.map((field) => field.fieldId))
+}
+
+function uniqueExistingIds(ids: readonly string[], existing: Set<string>): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const id of ids) {
+    if (!existing.has(id) || seen.has(id)) {
+      continue
+    }
+    seen.add(id)
+    result.push(id)
+  }
+  return result
+}
+
+function filterSortSpecs<T extends QuerySortSpec>(
+  specs: readonly T[],
+  existing: Set<string>
+): T[] {
+  return specs.filter((spec) => existing.has(spec.fieldId))
+}
+
+function filterWidths(
+  widths: Record<string, number>,
+  existing: Set<string>
+): Record<string, number> {
+  const filtered: Record<string, number> = {}
+  for (const [fieldId, width] of Object.entries(widths)) {
+    if (existing.has(fieldId) && Number.isFinite(width)) {
+      filtered[fieldId] = width
+    }
+  }
+  return filtered
+}
+
+function filterSummaries(
+  summaries: Record<string, ColumnSummaryOp> | undefined,
+  existing: Set<string>
+): Record<string, ColumnSummaryOp> | undefined {
+  if (!summaries) {
+    return undefined
+  }
+  const filtered: Record<string, ColumnSummaryOp> = {}
+  for (const [fieldId, op] of Object.entries(summaries)) {
+    if (existing.has(fieldId)) {
+      filtered[fieldId] = op
+    }
+  }
+  return Object.keys(filtered).length > 0 ? filtered : undefined
+}
+
+export function sameFieldOrder(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index])
+}
+
+/**
+ * Orders fields for display under a view-owned `fieldOrder`: listed fields first (deduplicated,
+ * unknown/deleted ids ignored), then every remaining field in its table `ordinal` order so newly
+ * added fields always land at the end instead of disappearing or jumping to the front.
+ */
+export function orderFieldsByView(
+  fields: readonly CatalogField[],
+  fieldOrder?: readonly string[]
+): CatalogField[] {
+  if (!fieldOrder || fieldOrder.length === 0) {
+    return [...fields]
+  }
+  const byId = new Map(fields.map((field) => [field.fieldId, field]))
+  const ordered: CatalogField[] = []
+  const seen = new Set<string>()
+  for (const fieldId of fieldOrder) {
+    if (seen.has(fieldId)) {
+      continue
+    }
+    const field = byId.get(fieldId)
+    if (!field) {
+      continue
+    }
+    seen.add(fieldId)
+    ordered.push(field)
+  }
+  const remaining = fields
+    .filter((field) => !seen.has(field.fieldId))
+    .sort((left, right) => left.ordinal - right.ordinal)
+  return [...ordered, ...remaining]
+}
+
+/**
+ * Builds the normalized config persisted for the current table state. Missing
+ * fields and empty optional collections are dropped so re-saving an untouched
+ * view never manufactures a difference.
+ */
+export function buildNamedViewConfigFromWorkingState(
+  state: NamedViewWorkingState,
+  fields: CatalogField[]
+): NamedViewConfig {
+  const existing = existingFieldIds(fields)
+  const groups = filterSortSpecs(state.groups, existing)
+  const summaries = filterSummaries(state.columnSummaries, existing)
+  const fieldOrder = uniqueExistingIds(state.fieldOrder ?? [], existing)
+  const config: NamedViewConfig = {
+    filter: state.filter,
+    sorts: filterSortSpecs(state.sorts, existing),
+    hiddenFieldIds: uniqueExistingIds(state.hiddenFieldIds, existing),
+    columnWidths: filterWidths(state.columnWidths, existing)
+  }
+  // A view stays minimal: an order that matches the table's own ordinal order is not persisted,
+  // so saving cannot turn an untouched default-order view into a dirty custom-order view.
+  const effectiveFieldOrder = orderFieldsByView(fields, fieldOrder).map((field) => field.fieldId)
+  const naturalFieldOrder = fields.map((field) => field.fieldId)
+  if (fieldOrder.length > 0 && !sameFieldOrder(effectiveFieldOrder, naturalFieldOrder)) {
+    config.fieldOrder = fieldOrder
+  }
+  if (groups.length > 0) {
+    config.groups = groups
+  }
+  if (summaries) {
+    config.columnSummaries = summaries
+  }
+  return config
+}
+
+/**
+ * Collects predicate field ids that no longer exist in the schema. A saved view that filtered on
+ * a deleted field must never be sent to the backend: it would reject every record query.
+ */
+export function findInvalidFilterFieldIds(
+  filter: QueryFilterNode,
+  fields: CatalogField[]
+): string[] {
+  const existing = existingFieldIds(fields)
+  const invalid = new Set<string>()
+  const walk = (node: QueryFilterNode): void => {
+    if (node.kind === 'predicate') {
+      if (!existing.has(node.fieldId)) {
+        invalid.add(node.fieldId)
+      }
+      return
+    }
+    if (node.kind === 'and' || node.kind === 'or') {
+      for (const child of node.children) {
+        walk(child)
+      }
+    }
+  }
+  walk(filter)
+  return [...invalid]
+}
+
+export interface ReconciledNamedViewConfig {
+  config: NamedViewConfig
+  /** Predicate fields the saved filter references that no longer exist. */
+  invalidFilterFieldIds: string[]
+}
+
+/**
+ * Reconciles a stored view against the live schema before it is applied: stale sort/group/
+ * hidden/width/summary references are dropped safely, and invalid filter references are reported
+ * so the caller can fall back to match-all with a recoverable notice instead of a rejected query.
+ */
+export function reconcileNamedViewConfig(
+  config: NamedViewConfig,
+  fields: CatalogField[]
+): ReconciledNamedViewConfig {
+  const existing = existingFieldIds(fields)
+  const reconciledConfig = buildNamedViewConfigFromWorkingState(
+    {
+      filter: config.filter,
+      sorts: Array.isArray(config.sorts) ? config.sorts : [],
+      groups: Array.isArray(config.groups) ? config.groups : [],
+      hiddenFieldIds: Array.isArray(config.hiddenFieldIds) ? config.hiddenFieldIds : [],
+      columnWidths: config.columnWidths ?? {},
+      columnSummaries: config.columnSummaries,
+      fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : []
+    },
+    fields
+  )
+  const fieldOrder = uniqueExistingIds(
+    Array.isArray(config.fieldOrder) ? config.fieldOrder : [],
+    existing
+  )
+  // Reconciled views keep an explicit order even when it matches the table default; only stale
+  // or empty orders are dropped, so applying never silently rewrites a stored view.
+  if (fieldOrder.length > 0) {
+    reconciledConfig.fieldOrder = fieldOrder
+  }
+  return {
+    config: reconciledConfig,
+    invalidFilterFieldIds: findInvalidFilterFieldIds(config.filter, fields)
+  }
+}
+
+/**
+ * Collapses redundant single-child groups so equivalent trees compare equal, while keeping the
+ * logical distinction the DSL assigns to empty groups: `and([])`/`matchAll` are true (both
+ * canonicalize to matchAll), but `or([])` is false and MUST NOT become matchAll.
+ */
+function canonicalizeFilter(node: QueryFilterNode): QueryFilterNode {
+  if (node.kind === 'matchAll' || node.kind === 'predicate') {
+    return node
+  }
+  const children = node.children.map(canonicalizeFilter)
+  if (children.length === 0) {
+    return node.kind === 'and' ? { kind: 'matchAll' } : { kind: 'or', children: [] }
+  }
+  if (children.length === 1) {
+    return children[0] as QueryFilterNode
+  }
+  return { kind: node.kind, children }
+}
+
+function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): unknown {
+  const normalized = buildNamedViewConfigFromWorkingState(
+    {
+      filter: canonicalizeFilter(config.filter),
+      sorts: Array.isArray(config.sorts) ? config.sorts : [],
+      groups: Array.isArray(config.groups) ? config.groups : [],
+      hiddenFieldIds: Array.isArray(config.hiddenFieldIds) ? config.hiddenFieldIds : [],
+      columnWidths: config.columnWidths ?? {},
+      columnSummaries: config.columnSummaries,
+      fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : []
+    },
+    fields
+  )
+  return {
+    filter: normalized.filter,
+    sorts: normalized.sorts,
+    // Key order never matters for hidden columns or summary preferences.
+    hiddenFieldIds: [...normalized.hiddenFieldIds].sort(),
+    columnWidths: normalized.columnWidths,
+    // Compare the *effective* order, never the raw stored list: a view saved with an explicit
+    // prefix and one whose order is completed by newly added fields are the same visual order.
+    ...(normalized.fieldOrder
+      ? {
+          fieldOrder: orderFieldsByView(fields, normalized.fieldOrder).map(
+            (field) => field.fieldId
+          )
+        }
+      : {}),
+    ...(normalized.groups ? { groups: normalized.groups } : {}),
+    ...(normalized.columnSummaries ? { columnSummaries: normalized.columnSummaries } : {})
+  }
+}
+
+function stableStringify(value: unknown): string {
+  if (value === undefined) {
+    return 'null'
+  }
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => stableStringify(entry)).join(',')}]`
+  }
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort()
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+    .join(',')}}`
+}
+
+/**
+ * Compares the saved config against the live state without false positives:
+ * legacy `density`, `groups: []` vs omitted, empty `columnSummaries`, field
+ * ordering and fields deleted from the schema are all ignored.
+ */
+export function isNamedViewConfigDirty(
+  savedConfig: NamedViewConfig,
+  currentState: NamedViewWorkingState,
+  fields: CatalogField[]
+): boolean {
+  const saved = stableStringify(canonicalizeConfig(savedConfig, fields))
+  const current = stableStringify(
+    canonicalizeConfig(
+      buildNamedViewConfigFromWorkingState(currentState, fields),
+      fields
+    )
+  )
+  return saved !== current
+}

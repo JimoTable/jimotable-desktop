@@ -124,13 +124,42 @@ export interface BaseSchemaSnapshot {
 
 export type WorkspaceDensity = 'compact' | 'standard' | 'comfortable'
 
+export const COLUMN_SUMMARY_OPS = [
+  'count_all',
+  'count_filled',
+  'count_empty',
+  'percent_filled',
+  'percent_empty',
+  'count_unique',
+  'sum',
+  'avg',
+  'min',
+  'max',
+  'earliest',
+  'latest',
+  'checked_count',
+  'checked_percent'
+] as const
+
+export type ColumnSummaryOp = (typeof COLUMN_SUMMARY_OPS)[number]
+
+/** Payload cap shared by the table engine and the MCP schema for `NamedViewConfig.fieldOrder`. */
+export const MAX_NAMED_VIEW_FIELD_ORDER = 500
+
 export interface NamedViewConfig {
   filter: QueryFilterNode
   sorts: QuerySortSpec[]
   groups?: QueryGroupSpec[]
   hiddenFieldIds: string[]
   columnWidths: Record<string, number>
+  /**
+   * Custom column order owned by this view only; absent means the table's `ordinal` order.
+   * Never mirrors a table-level reorder, so views stay independent of `jt_fields.ordinal`.
+   */
+  fieldOrder?: string[]
+  /** Legacy compatibility field: density toggles are intentionally not exposed in the UI. */
   density?: WorkspaceDensity
+  columnSummaries?: Record<string, ColumnSummaryOp>
 }
 
 export interface NamedView {

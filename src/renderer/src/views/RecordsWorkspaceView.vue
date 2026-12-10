@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { CatalogField } from '@shared/catalog/catalog-types'
+import type { CatalogField, ColumnSummaryOp } from '@shared/catalog/catalog-types'
 import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
 import DataGrid from '../components/DataGrid.vue'
 import SelectionBar from '../components/SelectionBar.vue'
@@ -22,7 +22,7 @@ const deletingField = ref<CatalogField | null>(null)
 const transferVisible = ref(false)
 
 const activeTable = computed(() => workspace.activeTable)
-const tableFields = computed(() => workspace.fields)
+const tableFields = computed(() => recordsStore.orderedFields)
 const recordCount = computed(() => recordsStore.totalCount)
 const selectedCount = computed(() => recordsStore.selectedRecordIds.length)
 
@@ -117,6 +117,45 @@ function resizeColumn(payload: { fieldId: string; width: number }): void {
   recordsStore.setColumnWidth(payload.fieldId, payload.width)
 }
 
+async function reorderField(payload: {
+  fieldId: string
+  targetOrdinal: number
+}): Promise<void> {
+  // A named view owns its column order; only the default table view may touch jt_fields.ordinal.
+  if (recordsStore.activeViewId !== null) {
+    recordsStore.reorderViewField(payload.fieldId, payload.targetOrdinal)
+    return
+  }
+  const tableId = workspace.activeTableId
+  if (!tableId) {
+    return
+  }
+  await workspace.reorderField(tableId, payload.fieldId, payload.targetOrdinal)
+}
+
+async function updateColumnSummary(payload: {
+  fieldId: string
+  op: ColumnSummaryOp | null
+}): Promise<void> {
+  await recordsStore.setColumnSummary(payload.fieldId, payload.op)
+}
+
+async function updateView(): Promise<void> {
+  await recordsStore.updateActiveView()
+}
+
+async function revertView(): Promise<void> {
+  await recordsStore.revertActiveView()
+}
+
+async function renameView(viewId: string, displayName: string): Promise<void> {
+  await recordsStore.renameView(viewId, displayName)
+}
+
+async function setDefaultView(viewId: string, isDefault: boolean): Promise<void> {
+  await recordsStore.setDefaultView(viewId, isDefault)
+}
+
 </script>
 
 <template>
@@ -128,12 +167,18 @@ function resizeColumn(payload: { fieldId: string; width: number }): void {
       :loading="recordsStore.loading"
       :views="recordsStore.views"
       :active-view-id="recordsStore.activeViewId"
+      :active-view-dirty="recordsStore.isActiveViewDirty"
+      :saving-view="recordsStore.savingView"
       @add-record="openAddRecord"
       @add-field="openAddField"
       @rename="openRenameTable"
       @select-view="(viewId) => recordsStore.applyView(viewId)"
       @save-view="saveView"
       @delete-view="deleteView"
+      @update-view="updateView"
+      @revert-view="revertView"
+      @rename-view="renameView"
+      @set-default-view="setDefaultView"
       @open-transfer="openTransfer"
     />
 
@@ -158,12 +203,18 @@ function resizeColumn(payload: { fieldId: string; width: number }): void {
       @update:sorts="(value) => { recordsStore.setSorts(value); void recordsStore.loadRecords() }"
       @update:groups="(value) => { recordsStore.setGroups(value); void recordsStore.loadRecords() }"
       @toggle-field="recordsStore.toggleFieldHidden"
+      @show-all-fields="recordsStore.showAllFields"
+      @reorder-field="reorderField"
       @refresh="recordsStore.loadForActiveTable"
     />
 
     <div v-if="recordsStore.error" class="workspace-error" role="alert">
       <span>{{ recordsStore.error }}</span>
       <a-button size="mini" type="text" @click="recordsStore.clearError">关闭</a-button>
+    </div>
+    <div v-if="recordsStore.viewNotice" class="workspace-notice" role="status">
+      <span>{{ recordsStore.viewNotice }}</span>
+      <a-button size="mini" type="text" @click="recordsStore.dismissViewNotice">关闭</a-button>
     </div>
 
     <DataGrid
@@ -177,6 +228,8 @@ function resizeColumn(payload: { fieldId: string; width: number }): void {
       :selected-record-ids="recordsStore.selectedRecordIds"
       :offset="recordsStore.offset"
       :loading="recordsStore.loading"
+      :column-summaries="recordsStore.columnSummaries"
+      :summary-results="recordsStore.summaryResults"
       @toggle-select="recordsStore.toggleRecordSelection"
       @toggle-all="recordsStore.toggleSelectAll"
       @update-cell="updateCell"
@@ -188,6 +241,8 @@ function resizeColumn(payload: { fieldId: string; width: number }): void {
       @sort-field="(fieldId) => { recordsStore.toggleSort(fieldId); void recordsStore.loadRecords() }"
       @hide-field="recordsStore.toggleFieldHidden"
       @resize-column="resizeColumn"
+      @reorder-field="reorderField"
+      @update-column-summary="updateColumnSummary"
     />
 
     <TableTransferDrawer v-model:visible="transferVisible" />
@@ -241,6 +296,17 @@ function resizeColumn(payload: { fieldId: string; width: number }): void {
   border-bottom: 1px solid var(--jt-danger-border, var(--jt-border));
   background: var(--jt-danger-bg);
   color: var(--jt-danger);
+  font-size: 11px;
+}
+.workspace-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--jt-space-2);
+  padding: 6px var(--jt-space-3);
+  border-bottom: 1px solid var(--jt-warning-border);
+  background: var(--jt-warning-bg);
+  color: var(--jt-warning);
   font-size: 11px;
 }
 </style>

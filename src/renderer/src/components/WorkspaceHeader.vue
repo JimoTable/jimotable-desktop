@@ -9,6 +9,8 @@ defineProps<{
   loading: boolean
   views: NamedView[]
   activeViewId: string | null
+  activeViewDirty?: boolean
+  savingView?: boolean
 }>()
 const emit = defineEmits<{
   'add-record': []
@@ -17,6 +19,10 @@ const emit = defineEmits<{
   'select-view': [viewId: string | null]
   'save-view': [displayName: string]
   'delete-view': [viewId: string]
+  'update-view': []
+  'revert-view': []
+  'rename-view': [viewId: string, displayName: string]
+  'set-default-view': [viewId: string, isDefault: boolean]
   'open-transfer': []
 }>()
 </script>
@@ -42,9 +48,15 @@ const emit = defineEmits<{
         compact
         :views="views"
         :active-view-id="activeViewId"
+        :active-view-dirty="activeViewDirty"
+        :saving-view="savingView"
         @select="(viewId) => emit('select-view', viewId)"
         @save="(name) => emit('save-view', name)"
         @delete="(viewId) => emit('delete-view', viewId)"
+        @update="emit('update-view')"
+        @revert="emit('revert-view')"
+        @rename="(viewId, name) => emit('rename-view', viewId, name)"
+        @set-default="(viewId, isDefault) => emit('set-default-view', viewId, isDefault)"
       />
       <span class="action-separator" aria-hidden="true" />
       <a-button

@@ -90,6 +90,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let baseRequestSeq = 0
   // Monotonic counter: a schema refresh that resolves after a user table switch must not undo it.
   let tableSelectionSeq = 0
+  // Every schema replacement/mutation bumps this; stale rollbacks must never clobber a newer one.
+  let schemaGeneration = 0
 
   const activeBase = computed(
     () => bases.value.find((base) => base.baseId === activeBaseId.value) ?? null
@@ -184,6 +186,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return
       }
       schema.value = snapshot
+      schemaGeneration += 1
       // Resolve the table to keep from the selection at response time. A user switch that lands
       // while the refresh is in flight therefore wins over the stale pre-await choice.
       const currentTableId = activeTableId.value
@@ -376,6 +379,66 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  /**
+   * Drag reorder is optimistic: headers reorder instantly, then the server
+   * schema is reconciled so persisted ordinals stay the single source of truth.
+   */
+  async function reorderField(
+    tableId: string,
+    fieldId: string,
+    targetOrdinal: number
+  ): Promise<boolean> {
+    const baseId = activeBaseId.value
+    const currentFields = schema.value?.fieldsByTableId[tableId]
+    if (!baseId || !currentFields || currentFields.length === 0) {
+      return false
+    }
+    const fromIndex = currentFields.findIndex((field) => field.fieldId === fieldId)
+    if (fromIndex < 0) {
+      return false
+    }
+    const clamped = Math.min(
+      Math.max(0, Math.trunc(targetOrdinal)),
+      currentFields.length - 1
+    )
+    if (clamped === fromIndex) {
+      return true
+    }
+    const previousFields = currentFields
+    const reordered = [...currentFields]
+    const [moved] = reordered.splice(fromIndex, 1)
+    if (!moved) {
+      return false
+    }
+    reordered.splice(clamped, 0, moved)
+    // The optimistic mutation owns this generation until a newer schema change supersedes it.
+    const mutationGeneration = (schemaGeneration += 1)
+    schema.value!.fieldsByTableId[tableId] = reordered.map((field, index) =>
+      field.ordinal === index ? field : { ...field, ordinal: index }
+    )
+    try {
+      await runtimeApi.updateField({ baseId, tableId, fieldId, ordinal: clamped })
+      if (activeBaseId.value === baseId) {
+        // Silent reconcile keeps the grid mounted while ordinals settle server-side.
+        await refreshActiveSchema({ silent: true })
+      }
+      return true
+    } catch (cause) {
+      if (activeBaseId.value === baseId && schemaGeneration === mutationGeneration) {
+        // The exact pre-drag snapshot is still current, so restoring it is lossless.
+        if (schema.value) {
+          schema.value.fieldsByTableId[tableId] = previousFields
+        }
+      } else if (activeBaseId.value === baseId) {
+        // A live refresh, field mutation or later reorder already replaced the schema; reconcile
+        // from the backend instead of resurrecting deleted fields or hiding new ones.
+        await refreshActiveSchema({ silent: true })
+      }
+      error.value = readableJimoErrorMessage(cause)
+      return false
+    }
+  }
+
   async function deleteField(tableId: string, fieldId: string): Promise<void> {
     if (!activeBaseId.value) {
       return
@@ -471,6 +534,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     softDeleteTable,
     createField,
     updateField,
+    reorderField,
     deleteField,
     createSampleWorkspace
   }

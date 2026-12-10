@@ -1,18 +1,37 @@
-import type {
-  NamedView,
-  NamedViewConfig,
-  WorkspaceDensity
+import {
+  COLUMN_SUMMARY_OPS,
+  MAX_NAMED_VIEW_FIELD_ORDER,
+  type NamedView,
+  type NamedViewConfig,
+  type WorkspaceDensity
 } from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
 import { generateEntityId } from '@shared/identifiers/sql-identifier-guard'
-import { QUERY_OPERATORS } from '@shared/query-dsl/query-dsl-types'
+import {
+  QUERY_DSL_LIMITS,
+  QUERY_OPERATORS
+} from '@shared/query-dsl/query-dsl-types'
 import type { SaveViewInput } from '@shared/rpc/backend-rpc-contract'
 import type { SyncDatabase } from '../sqlite/sync-database'
 import type { CatalogStore } from './catalog-store'
 
 const MAX_VIEW_CONFIG_LENGTH = 200_000
 const MAX_DISPLAY_NAME_LENGTH = 120
+export const MAX_VIEW_FIELD_ORDER = MAX_NAMED_VIEW_FIELD_ORDER
 const DENSITIES: ReadonlySet<WorkspaceDensity> = new Set(['compact', 'standard', 'comfortable'])
+const FORBIDDEN_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype'
+])
+
+function assertNoForbiddenKeys(value: Record<string, unknown>, label: string): void {
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_CONFIG_KEYS.has(key)) {
+      throw new JimoError('INVALID_PAYLOAD', `${label} contains a forbidden key: ${key}`)
+    }
+  }
+}
 
 interface ViewRow {
   view_id: string
@@ -97,6 +116,35 @@ function validateFilterNode(value: unknown, depth: number): void {
   throw new JimoError('INVALID_PAYLOAD', `Unknown view filter node kind: ${String(value.kind)}`)
 }
 
+function assertFieldOrder(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new JimoError('INVALID_PAYLOAD', 'View fieldOrder must be an array of field ids')
+  }
+  if (value.length > MAX_VIEW_FIELD_ORDER) {
+    throw new JimoError(
+      'INVALID_PAYLOAD',
+      `View fieldOrder supports at most ${MAX_VIEW_FIELD_ORDER} field ids`
+    )
+  }
+  const seen = new Set<string>()
+  for (const fieldId of value) {
+    if (typeof fieldId !== 'string' || fieldId.trim().length === 0) {
+      throw new JimoError('INVALID_PAYLOAD', 'View fieldOrder entries must be field ids')
+    }
+    if (FORBIDDEN_CONFIG_KEYS.has(fieldId)) {
+      throw new JimoError(
+        'INVALID_PAYLOAD',
+        `View fieldOrder contains a forbidden key: ${fieldId}`
+      )
+    }
+    if (seen.has(fieldId)) {
+      throw new JimoError('INVALID_PAYLOAD', `View fieldOrder contains a duplicate: ${fieldId}`)
+    }
+    seen.add(fieldId)
+  }
+  return value as string[]
+}
+
 function validateViewConfig(config: unknown): NamedViewConfig {
   if (!isPlainObject(config)) {
     throw new JimoError('INVALID_PAYLOAD', 'View config must be an object')
@@ -111,9 +159,13 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   if (!Array.isArray(config.hiddenFieldIds) || config.hiddenFieldIds.some((id) => typeof id !== 'string')) {
     throw new JimoError('INVALID_PAYLOAD', 'View hiddenFieldIds must be an array of field ids')
   }
+  if (config.fieldOrder !== undefined) {
+    assertFieldOrder(config.fieldOrder)
+  }
   if (!isPlainObject(config.columnWidths)) {
     throw new JimoError('INVALID_PAYLOAD', 'View columnWidths must be an object')
   }
+  assertNoForbiddenKeys(config.columnWidths, 'View columnWidths')
   for (const width of Object.values(config.columnWidths)) {
     if (typeof width !== 'number' || !Number.isFinite(width) || width < 0) {
       throw new JimoError('INVALID_PAYLOAD', 'View column widths must be non-negative numbers')
@@ -121,6 +173,30 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   }
   if (config.density !== undefined && !DENSITIES.has(config.density as WorkspaceDensity)) {
     throw new JimoError('INVALID_PAYLOAD', 'View density must be compact, standard, or comfortable')
+  }
+  if (config.columnSummaries !== undefined) {
+    if (!isPlainObject(config.columnSummaries)) {
+      throw new JimoError('INVALID_PAYLOAD', 'View columnSummaries must be an object')
+    }
+    assertNoForbiddenKeys(config.columnSummaries, 'View columnSummaries')
+    const summaryCount = Object.keys(config.columnSummaries).length
+    if (summaryCount > QUERY_DSL_LIMITS.maxSummaries) {
+      throw new JimoError(
+        'INVALID_PAYLOAD',
+        `View columnSummaries supports at most ${QUERY_DSL_LIMITS.maxSummaries} entries`
+      )
+    }
+    for (const [fieldId, op] of Object.entries(config.columnSummaries)) {
+      if (fieldId.trim().length === 0) {
+        throw new JimoError('INVALID_PAYLOAD', 'View columnSummaries keys must be field ids')
+      }
+      if (typeof op !== 'string' || !(COLUMN_SUMMARY_OPS as readonly string[]).includes(op)) {
+        throw new JimoError(
+          'INVALID_PAYLOAD',
+          `View columnSummaries has an invalid operator: ${String(op)}`
+        )
+      }
+    }
   }
   let serialized: string
   try {

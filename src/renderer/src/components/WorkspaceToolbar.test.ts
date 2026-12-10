@@ -142,6 +142,7 @@ function mountToolbar(
   listeners: Record<string, unknown> = {}
 ) {
   return mount(WorkspaceToolbar, {
+    attachTo: document.body,
     attrs: listeners,
     props: {
       fields: overrides.fields ?? toolbarFields,
@@ -277,7 +278,11 @@ describe('WorkspaceToolbar fields popover', () => {
       .filter((field) => field.fieldId !== roleField.fieldId)
       .map((field) => field.fieldId)
     const toggleField = vi.fn()
-    const wrapper = mountToolbar({ hiddenFieldIds }, { onToggleField: toggleField })
+    const showAllFields = vi.fn()
+    const wrapper = mountToolbar(
+      { hiddenFieldIds },
+      { onToggleField: toggleField, onShowAllFields: showAllFields }
+    )
 
     const roleRow = wrapper
       .findAll('.fields-panel .field-toggle-row')
@@ -291,7 +296,9 @@ describe('WorkspaceToolbar fields popover', () => {
     expect(toggleField).not.toHaveBeenCalled()
 
     await buttonByText(wrapper, '全部显示').trigger('click')
-    expect(toggleField).toHaveBeenCalledTimes(hiddenFieldIds.length)
+    // One batched event lets the store refresh configured summaries exactly once.
+    expect(showAllFields).toHaveBeenCalledTimes(1)
+    expect(toggleField).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -364,6 +371,89 @@ describe('WorkspaceToolbar hide-non-primary column semantics', () => {
       hiddenFieldIds: [bField.fieldId, cField.fieldId]
     })
     expect(hideButton(wrapper).attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+})
+
+function stubToolbarRowRects(): void {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 0,
+    width: 240,
+    height: 28,
+    top: 0,
+    left: 0,
+    right: 240,
+    bottom: 28,
+    toJSON: () => ({})
+  } as DOMRect)
+}
+
+describe('WorkspaceToolbar fields popover reordering', () => {
+  it('drags a row below another and emits the full-list target ordinal', async () => {
+    stubToolbarRowRects()
+    const reorderField = vi.fn()
+    const wrapper = mountToolbar({}, { onReorderField: reorderField })
+    const rows = wrapper.findAll('.fields-panel .field-toggle-row')
+    expect(rows[0]?.attributes('draggable')).toBe('true')
+    expect(rows[0]?.find('.field-drag-grip').text()).toBe('⋮⋮')
+
+    await rows[0]?.trigger('dragstart')
+    await rows[1]?.trigger('dragover', { clientY: 20 })
+    expect(rows[1]?.classes()).toContain('drop-target-below')
+    await rows[1]?.trigger('drop')
+
+    expect(reorderField).toHaveBeenCalledWith({
+      fieldId: toolbarFields[0]?.fieldId,
+      targetOrdinal: 1
+    })
+    vi.restoreAllMocks()
+    wrapper.unmount()
+  })
+
+  it('exposes keyboard-friendly up/down buttons disabled at the edges', async () => {
+    const reorderField = vi.fn()
+    const wrapper = mountToolbar({}, { onReorderField: reorderField })
+    const rows = wrapper.findAll('.fields-panel .field-toggle-row')
+    expect(
+      rows[0]?.find('button[aria-label="上移 姓名"]').attributes('disabled')
+    ).toBeDefined()
+    expect(
+      wrapper
+        .findAll('.fields-panel .field-toggle-row')
+        .at(-1)
+        ?.find(`button[aria-label="下移 ${toolbarFields.at(-1)?.displayName}"]`)
+        .attributes('disabled')
+    ).toBeDefined()
+
+    await rows[0]?.find('button[aria-label="下移 姓名"]').trigger('click')
+    expect(reorderField).toHaveBeenLastCalledWith({
+      fieldId: toolbarFields[0]?.fieldId,
+      targetOrdinal: 1
+    })
+
+    await rows[1]?.find('button[aria-label="上移 备注"]').trigger('click')
+    expect(reorderField).toHaveBeenLastCalledWith({
+      fieldId: toolbarFields[1]?.fieldId,
+      targetOrdinal: 0
+    })
+    wrapper.unmount()
+  })
+
+  it('disables dragging while the field search filters the list', async () => {
+    const reorderField = vi.fn()
+    const wrapper = mountToolbar({}, { onReorderField: reorderField })
+    await wrapper.find('.fields-panel .fields-search-input').setValue('角色')
+
+    const rows = wrapper.findAll('.fields-panel .field-toggle-row')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.attributes('draggable')).toBe('false')
+    expect(rows[0]?.find('.field-drag-grip').exists()).toBe(false)
+    expect(rows[0]?.find('.field-order-actions').exists()).toBe(false)
+    expect(wrapper.find('.fields-reorder-hint').text()).toBe('清空搜索后可拖拽调序')
+
+    await rows[0]?.trigger('dragstart')
+    expect(reorderField).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

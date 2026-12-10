@@ -3,13 +3,20 @@ import { computed, nextTick, ref, watch } from 'vue'
 import type {
   AttachmentItemMetadata,
   CatalogField,
+  ColumnSummaryOp,
   SelectColor
 } from '@shared/catalog/catalog-types'
 import type {
+  ColumnSummaryResult,
   DataRecord,
   QueryGroupSpec,
   RecordGroupBucket
 } from '@shared/query-dsl/query-dsl-types'
+import {
+  columnSummaryLabel,
+  formatColumnSummaryValue,
+  summaryOpsForField
+} from '../query/column-summary-format'
 import { displayFieldValue } from '../query/field-query-value'
 
 const props = withDefaults(
@@ -24,8 +31,15 @@ const props = withDefaults(
     loading: boolean
     groups?: QueryGroupSpec[]
     groupBuckets?: RecordGroupBucket[]
+    columnSummaries?: Record<string, ColumnSummaryOp>
+    summaryResults?: Record<string, ColumnSummaryResult>
   }>(),
-  { groups: () => [], groupBuckets: () => [] }
+  {
+    groups: () => [],
+    groupBuckets: () => [],
+    columnSummaries: () => ({}),
+    summaryResults: () => ({})
+  }
 )
 
 const emit = defineEmits<{
@@ -40,6 +54,10 @@ const emit = defineEmits<{
   'sort-field': [fieldId: string]
   'hide-field': [fieldId: string]
   'resize-column': [payload: { fieldId: string; width: number }]
+  'reorder-field': [payload: { fieldId: string; targetOrdinal: number }]
+  'update-column-summary': [
+    payload: { fieldId: string; op: ColumnSummaryOp | null }
+  ]
 }>()
 
 interface EditingCell {
@@ -387,6 +405,172 @@ watch(() => props.fields, resetCollapsedGroups, { deep: true })
 function columnWidth(field: CatalogField): string {
   const width = props.columnWidths[field.fieldId]
   return `${width ?? 160}px`
+}
+
+function visibleFieldIndex(field: CatalogField): number {
+  return visibleFields.value.findIndex((candidate) => candidate.fieldId === field.fieldId)
+}
+
+function summaryOp(field: CatalogField): ColumnSummaryOp | undefined {
+  return props.columnSummaries[field.fieldId]
+}
+
+function summaryTriggerText(field: CatalogField): string {
+  const op = summaryOp(field)
+  if (!op) {
+    return '计算 ▾'
+  }
+  const label = columnSummaryLabel(op)
+  const result = props.summaryResults[field.fieldId]
+  return result && result.op === op
+    ? `${label} ${formatColumnSummaryValue(field, result)}`
+    : `${label} —`
+}
+
+function summaryOptions(
+  field: CatalogField
+): Array<{ label: string; value: string }> {
+  return [
+    ...summaryOpsForField(field.fieldType).map((op) => ({
+      label: columnSummaryLabel(op),
+      value: op as string
+    })),
+    { label: '不显示', value: '' }
+  ]
+}
+
+function onSummarySelect(field: CatalogField, key: unknown): void {
+  const action = String(key ?? '')
+  emit('update-column-summary', {
+    fieldId: field.fieldId,
+    op: action.length > 0 ? (action as ColumnSummaryOp) : null
+  })
+}
+
+const draggedFieldId = ref<string | null>(null)
+const dropTarget = ref<{ fieldId: string; side: 'left' | 'right' } | null>(null)
+// Column resizing and the per-column menu own their pointer gestures, never a drag.
+const suppressHeaderDrag = ref(false)
+
+function onHeaderMouseDown(event: MouseEvent): void {
+  const target = event.target as HTMLElement | null
+  suppressHeaderDrag.value = Boolean(target?.closest('.column-resizer, .field-more'))
+}
+
+function dropSideFor(header: HTMLElement | null, clientX: number): 'left' | 'right' {
+  const rect = header?.getBoundingClientRect()
+  if (!rect || rect.width <= 0) {
+    // Detached/jsdom headers have no layout; defaulting to the trailing edge still
+    // lets a forward drag produce the intuitive target ordinal.
+    return 'right'
+  }
+  return clientX < rect.left + rect.width / 2 ? 'left' : 'right'
+}
+
+function onHeaderDragStart(event: DragEvent, field: CatalogField): void {
+  if (suppressHeaderDrag.value) {
+    event.preventDefault()
+    return
+  }
+  draggedFieldId.value = field.fieldId
+  dropTarget.value = null
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', field.fieldId)
+  }
+}
+
+function onHeaderDragOver(event: DragEvent, field: CatalogField): void {
+  if (!draggedFieldId.value || draggedFieldId.value === field.fieldId) {
+    return
+  }
+  event.preventDefault()
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+  dropTarget.value = {
+    fieldId: field.fieldId,
+    side: dropSideFor(event.currentTarget as HTMLElement | null, event.clientX)
+  }
+}
+
+function onHeaderDragLeave(event: DragEvent, field: CatalogField): void {
+  const related = event.relatedTarget as Node | null
+  if (related && (event.currentTarget as HTMLElement | null)?.contains(related)) {
+    return
+  }
+  if (dropTarget.value?.fieldId === field.fieldId) {
+    dropTarget.value = null
+  }
+}
+
+function onHeaderDrop(event: DragEvent, field: CatalogField): void {
+  event.preventDefault()
+  const draggedId = draggedFieldId.value ?? event.dataTransfer?.getData('text/plain') ?? null
+  const side = dropTarget.value?.fieldId === field.fieldId
+    ? dropTarget.value.side
+    : dropSideFor(event.currentTarget as HTMLElement | null, event.clientX)
+  dropTarget.value = null
+  draggedFieldId.value = null
+  if (!draggedId || draggedId === field.fieldId) {
+    return
+  }
+  const fromIndex = props.fields.findIndex((candidate) => candidate.fieldId === draggedId)
+  const targetIndex = props.fields.findIndex(
+    (candidate) => candidate.fieldId === field.fieldId
+  )
+  if (fromIndex < 0 || targetIndex < 0) {
+    return
+  }
+  let insertIndex = side === 'right' ? targetIndex + 1 : targetIndex
+  if (fromIndex < insertIndex) {
+    insertIndex -= 1
+  }
+  const targetOrdinal = Math.min(
+    Math.max(insertIndex, 0),
+    props.fields.length - 1
+  )
+  if (targetOrdinal !== fromIndex) {
+    emit('reorder-field', { fieldId: draggedId, targetOrdinal })
+  }
+}
+
+function endHeaderDrag(): void {
+  draggedFieldId.value = null
+  dropTarget.value = null
+  suppressHeaderDrag.value = false
+}
+
+function moveFieldByVisibleStep(field: CatalogField, step: number): void {
+  const index = visibleFieldIndex(field)
+  const neighbor = visibleFields.value[index + step]
+  if (!neighbor) {
+    return
+  }
+  const targetOrdinal = props.fields.findIndex(
+    (candidate) => candidate.fieldId === neighbor.fieldId
+  )
+  if (targetOrdinal < 0) {
+    return
+  }
+  emit('reorder-field', { fieldId: field.fieldId, targetOrdinal })
+}
+
+function handleFieldMenu(field: CatalogField, key: unknown): void {
+  const action = String(key ?? '')
+  if (action === 'edit') {
+    emit('edit-field', field)
+  } else if (action === 'delete') {
+    emit('delete-field', field)
+  } else if (action === 'hide') {
+    emit('hide-field', field.fieldId)
+  } else if (action === 'move-left') {
+    moveFieldByVisibleStep(field, -1)
+  } else if (action === 'move-right') {
+    moveFieldByVisibleStep(field, 1)
+  } else {
+    emit('sort-field', field.fieldId)
+  }
 }
 
 function onRowClick(record: DataRecord, event: MouseEvent): void {
@@ -821,7 +1005,26 @@ function recordLabel(record: DataRecord): string {
               <span class="row-number">#</span>
             </label>
           </th>
-          <th v-for="field in visibleFields" :key="field.fieldId" scope="col" class="field-header">
+          <th
+            v-for="field in visibleFields"
+            :key="field.fieldId"
+            scope="col"
+            class="field-header"
+            draggable="true"
+            :data-field-id="field.fieldId"
+            :class="{
+              'drop-target-left':
+                dropTarget?.fieldId === field.fieldId && dropTarget.side === 'left',
+              'drop-target-right':
+                dropTarget?.fieldId === field.fieldId && dropTarget.side === 'right'
+            }"
+            @mousedown="onHeaderMouseDown"
+            @dragstart="onHeaderDragStart($event, field)"
+            @dragover="onHeaderDragOver($event, field)"
+            @dragleave="onHeaderDragLeave($event, field)"
+            @drop="onHeaderDrop($event, field)"
+            @dragend="endHeaderDrag"
+          >
             <div class="field-header-inner">
               <button
                 type="button"
@@ -836,15 +1039,7 @@ function recordLabel(record: DataRecord): string {
               <a-dropdown
                 position="br"
                 trigger="click"
-                @select="
-                  (key) => {
-                    const action = String(key ?? '')
-                    if (action === 'edit') emit('edit-field', field)
-                    else if (action === 'delete') emit('delete-field', field)
-                    else if (action === 'hide') emit('hide-field', field.fieldId)
-                    else emit('sort-field', field.fieldId)
-                  }
-                "
+                @select="(key) => handleFieldMenu(field, key)"
               >
                 <button
                   type="button"
@@ -855,6 +1050,19 @@ function recordLabel(record: DataRecord): string {
                   ⋯
                 </button>
                 <template #content>
+                  <a-doption
+                    value="move-left"
+                    :disabled="visibleFieldIndex(field) === 0"
+                  >
+                    向左移一列
+                  </a-doption>
+                  <a-doption
+                    value="move-right"
+                    :disabled="visibleFieldIndex(field) === visibleFields.length - 1"
+                  >
+                    向右移一列
+                  </a-doption>
+                  <div class="jt-dropdown-divider" role="separator" />
                   <a-doption value="sort">排序 / 切换方向</a-doption>
                   <a-doption value="hide">隐藏此列</a-doption>
                   <a-doption value="edit">编辑字段</a-doption>
@@ -1149,6 +1357,42 @@ function recordLabel(record: DataRecord): string {
           </td>
         </tr>
       </tbody>
+      <tfoot class="summary-footer">
+        <tr class="summary-row">
+          <td class="index-cell summary-index">汇总</td>
+          <td
+            v-for="field in visibleFields"
+            :key="field.fieldId"
+            class="summary-cell"
+            :data-field-id="field.fieldId"
+          >
+            <a-dropdown
+              position="tr"
+              trigger="click"
+              @select="(key) => onSummarySelect(field, key)"
+            >
+              <button
+                type="button"
+                class="summary-trigger"
+                :class="{ unset: !summaryOp(field) }"
+                :aria-label="`${field.displayName} 列统计`"
+                :title="`${field.displayName} 列统计`"
+              >
+                {{ summaryTriggerText(field) }}
+              </button>
+              <template #content>
+                <a-doption
+                  v-for="option in summaryOptions(field)"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </a-doption>
+              </template>
+            </a-dropdown>
+          </td>
+        </tr>
+      </tfoot>
     </table>
   </div>
 </template>
@@ -1189,6 +1433,31 @@ function recordLabel(record: DataRecord): string {
   font-weight: 600;
   text-align: left;
   white-space: nowrap;
+}
+
+.field-header {
+  position: relative;
+}
+
+/* A crisp 2px insertion line marks the exact side the column will land on. */
+.field-header.drop-target-left::before,
+.field-header.drop-target-right::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  width: 2px;
+  background: var(--ring);
+  content: '';
+  pointer-events: none;
+}
+
+.field-header.drop-target-left::before {
+  left: -1px;
+}
+
+.field-header.drop-target-right::before {
+  right: -1px;
 }
 
 .field-header-inner {
@@ -1667,6 +1936,68 @@ function recordLabel(record: DataRecord): string {
   font-size: 10px;
 }
 
+.summary-row td {
+  position: sticky;
+  bottom: 0;
+  z-index: var(--jt-sticky-header);
+  height: 30px;
+  padding: 0 8px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--jt-border);
+  border-right: 1px solid var(--jt-border);
+  background: var(--jt-surface-subtle);
+  color: var(--jt-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.summary-index {
+  color: var(--jt-text-muted);
+  font-family: var(--jt-font-ui);
+  font-size: 10px;
+}
+
+.summary-cell {
+  overflow: hidden;
+  text-align: left;
+}
+
+.summary-trigger {
+  display: block;
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--jt-radius-sm);
+  background: transparent;
+  color: var(--jt-text-secondary);
+  font-family: var(--jt-font-data);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.summary-trigger.unset {
+  opacity: 0.55;
+}
+
+.summary-trigger:hover,
+.summary-trigger:focus-visible {
+  background: var(--jt-surface-hover);
+  color: var(--jt-text);
+  opacity: 1;
+}
+
+.summary-trigger:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
 .add-row td {
   padding: 4px 6px;
   border-bottom: 1px solid var(--jt-border);
@@ -1694,6 +2025,7 @@ function recordLabel(record: DataRecord): string {
 .data-grid input[type='checkbox']:focus-visible,
 .field-name:focus-visible,
 .field-more:focus-visible,
+.summary-trigger:focus-visible,
 .expand-button:focus-visible,
 .add-row-button:focus-visible {
   outline: none;

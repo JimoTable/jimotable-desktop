@@ -1084,3 +1084,207 @@ describe('DataGrid collapse reset on field schema changes', () => {
     wrapper.unmount()
   })
 })
+
+const ADropdownStub = {
+  name: 'ADropdown',
+  emits: ['select', 'update:visible'],
+  template: '<div class="stub-dropdown"><slot /><slot name="content" /></div>'
+}
+
+const ADoptionStub = defineComponent({
+  name: 'ADoption',
+  props: {
+    value: { type: String, default: '' },
+    disabled: { type: Boolean, default: false }
+  },
+  setup(props, { slots }) {
+    return () =>
+      h(
+        'div',
+        {
+          class: 'stub-doption',
+          'data-value': props.value,
+          'data-disabled': props.disabled ? 'true' : undefined
+        },
+        slots.default?.()
+      )
+  }
+})
+
+function mountReorderGrid(
+  props: Record<string, unknown> = {},
+  listeners: Record<string, unknown> = {}
+) {
+  return mount(DataGrid, {
+    attachTo: document.body,
+    attrs: listeners,
+    props: {
+      fields,
+      records,
+      hiddenFieldIds: [],
+      columnWidths: {},
+      allSelected: false,
+      selectedRecordIds: [],
+      offset: 0,
+      loading: false,
+      ...props
+    },
+    global: {
+      components: {
+        'a-dropdown': ADropdownStub,
+        ADropdown: ADropdownStub,
+        'a-doption': ADoptionStub,
+        ADoption: ADoptionStub,
+        'a-menu': SlotStub,
+        'a-switch': SwitchStub,
+        'a-tag': TagStub,
+        'a-select': SelectStub
+      }
+    }
+  })
+}
+
+function stubHeaderRects(): void {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 32,
+    top: 0,
+    left: 0,
+    right: 100,
+    bottom: 32,
+    toJSON: () => ({})
+  } as DOMRect)
+}
+
+describe('DataGrid header drag reordering', () => {
+  it('emits a target ordinal computed against the full field list', async () => {
+    stubHeaderRects()
+    const reorderField = vi.fn()
+    const wrapper = mountReorderGrid({}, { onReorderField: reorderField })
+    const headers = wrapper.findAll('th.field-header')
+
+    await headers[0]?.trigger('dragstart')
+    await headers[1]?.trigger('dragover', { clientX: 80 })
+    expect(headers[1]?.classes()).toContain('drop-target-right')
+    await headers[1]?.trigger('drop')
+
+    expect(reorderField).toHaveBeenCalledWith({
+      fieldId: fields[0]?.fieldId,
+      targetOrdinal: 1
+    })
+    vi.restoreAllMocks()
+    wrapper.unmount()
+  })
+
+  it('never starts a drag from the resizer or the column menu button', async () => {
+    stubHeaderRects()
+    const reorderField = vi.fn()
+    const wrapper = mountReorderGrid({}, { onReorderField: reorderField })
+    const headers = wrapper.findAll('th.field-header')
+
+    await headers[0]?.find('.column-resizer').trigger('mousedown')
+    await headers[0]?.trigger('dragstart')
+    await headers[1]?.trigger('dragover', { clientX: 80 })
+    await headers[1]?.trigger('drop')
+    expect(reorderField).not.toHaveBeenCalled()
+
+    await headers[0]?.find('.field-more').trigger('mousedown')
+    await headers[0]?.trigger('dragstart')
+    await headers[1]?.trigger('dragover', { clientX: 80 })
+    await headers[1]?.trigger('drop')
+    expect(reorderField).not.toHaveBeenCalled()
+
+    vi.restoreAllMocks()
+    wrapper.unmount()
+  })
+
+  it('offers accessible move-left / move-right menu actions with edge disabling', async () => {
+    const reorderField = vi.fn()
+    const wrapper = mountReorderGrid({}, { onReorderField: reorderField })
+    const menuOptions = wrapper
+      .findAllComponents({ name: 'ADoption' })
+      .filter((option) => ['move-left', 'move-right'].includes(String(option.props('value'))))
+    expect(menuOptions.map((option) => option.text())).toContain('向左移一列')
+    expect(menuOptions.map((option) => option.text())).toContain('向右移一列')
+
+    const headerDropdowns = wrapper.findAllComponents({ name: 'ADropdown' })
+    await headerDropdowns[0]?.vm.$emit('select', 'move-right')
+    expect(reorderField).toHaveBeenLastCalledWith({
+      fieldId: fields[0]?.fieldId,
+      targetOrdinal: 1
+    })
+
+    const firstHeaderLeft = menuOptions[0]
+    const lastHeaderRight = menuOptions[3]
+    expect(firstHeaderLeft?.props('disabled')).toBe(true)
+    expect(lastHeaderRight?.props('disabled')).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('DataGrid sticky summary footer', () => {
+  it('renders the active summary label with its formatted value', () => {
+    const wrapper = mountReorderGrid({
+      columnSummaries: { [fields[0]?.fieldId ?? '']: 'count_filled' },
+      summaryResults: {
+        [fields[0]?.fieldId ?? '']: {
+          fieldId: fields[0]?.fieldId,
+          op: 'count_filled',
+          value: 3
+        }
+      }
+    })
+
+    const footer = wrapper.find('tfoot.summary-footer')
+    expect(footer.exists()).toBe(true)
+    expect(footer.find('.summary-index').text()).toBe('汇总')
+    const titleCell = footer.find(
+      `.summary-cell[data-field-id="${fields[0]?.fieldId}"]`
+    )
+    expect(titleCell.find('.summary-trigger').text()).toBe('已填 3')
+    const noteCell = footer.find(
+      `.summary-cell[data-field-id="${fields[1]?.fieldId}"]`
+    )
+    expect(noteCell.find('.summary-trigger').text()).toBe('计算 ▾')
+    expect(noteCell.find('.summary-trigger').classes()).toContain('unset')
+    wrapper.unmount()
+  })
+
+  it('emits the selected operator and clears it with 不显示', async () => {
+    const updateSummary = vi.fn()
+    const wrapper = mountReorderGrid({}, { onUpdateColumnSummary: updateSummary })
+    expect(
+      wrapper.find(`.summary-cell[data-field-id="${fields[0]?.fieldId}"]`).exists()
+    ).toBe(true)
+    const optionLabels = wrapper
+      .findAllComponents({ name: 'ADoption' })
+      .map((option) => option.text())
+    expect(optionLabels).toContain('总计')
+    expect(optionLabels).toContain('不显示')
+
+    // Header dropdowns render first, then one summary dropdown per visible field.
+    const dropdown = wrapper.findAllComponents({ name: 'ADropdown' })[2]
+    dropdown?.vm.$emit('select', 'count_all')
+    expect(updateSummary).toHaveBeenLastCalledWith({
+      fieldId: fields[0]?.fieldId,
+      op: 'count_all'
+    })
+
+    dropdown?.vm.$emit('select', '')
+    expect(updateSummary).toHaveBeenLastCalledWith({
+      fieldId: fields[0]?.fieldId,
+      op: null
+    })
+    wrapper.unmount()
+  })
+
+  it('keeps the footer sticky, 30px tall and monochrome in source styles', () => {
+    expect(dataGridSource).toContain('.summary-row td')
+    expect(dataGridSource).toContain('position: sticky')
+    expect(dataGridSource).toContain('bottom: 0')
+    expect(dataGridSource).toContain('height: 30px')
+    expect(dataGridSource).toContain('border-top: 1px solid var(--border)')
+  })
+})

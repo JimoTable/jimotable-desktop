@@ -155,6 +155,21 @@ export async function buildDynamicOpenApiDocument(
         }
       }
     },
+    '/api/v1/runtime/mcp-diagnostics': {
+      post: {
+        operationId: 'diagnoseMcpSetup',
+        summary: 'Run the loopback-only MCP connection self-check',
+        description:
+          'Probes the live /mcp endpoint, verifies stdio paths and reports installed MCP client drift. Only loopback callers are allowed; LAN callers receive 403.',
+        responses: {
+          '200': jsonResponse(
+            'MCP diagnostics report',
+            '#/components/schemas/McpDiagnosticsReport'
+          ),
+          '403': { description: 'Loopback-only: LAN callers are rejected' }
+        }
+      }
+    },
     '/api/v1/tabular/preview': {
       post: {
         operationId: 'previewTabularImport',
@@ -462,6 +477,27 @@ export async function buildDynamicOpenApiDocument(
             agentId: { type: 'string', enum: [...MCP_CLIENT_AGENTS] },
             installed: { type: 'boolean' },
             installedTransport: { type: 'string', enum: ['http', 'stdio'] }
+          }
+        },
+        McpDiagnosticsReport: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            generatedAt: { type: 'string', format: 'date-time' },
+            overall: { type: 'string', enum: ['ok', 'warning', 'error'] },
+            httpProbe: {
+              type: 'object',
+              additionalProperties: true,
+              properties: {
+                attempted: { type: 'boolean' },
+                ok: { type: 'boolean' },
+                url: { type: 'string' },
+                latencyMs: { type: 'number' }
+              }
+            },
+            stdioProbe: { type: 'object', additionalProperties: true },
+            clients: { type: 'array', items: { type: 'object', additionalProperties: true } },
+            items: { type: 'array', items: { type: 'object', additionalProperties: true } }
           }
         },
         CatalogBase: {

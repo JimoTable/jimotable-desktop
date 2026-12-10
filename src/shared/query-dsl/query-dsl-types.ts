@@ -1,3 +1,5 @@
+import type { ColumnSummaryOp } from '../catalog/catalog-types'
+
 export const QUERY_OPERATORS = [
   'EQ',
   'NE',
@@ -76,8 +78,20 @@ export const QUERY_DSL_LIMITS = {
   minPageSize: 1,
   maxPageSize: 500,
   defaultPageSize: 100,
-  maxChangeSetOps: 1000
+  maxChangeSetOps: 1000,
+  maxSummaries: 100
 } as const
+
+export interface QuerySummarySpec {
+  fieldId: string
+  op: ColumnSummaryOp
+}
+
+export interface ColumnSummaryResult {
+  fieldId: string
+  op: ColumnSummaryOp
+  value: number | string | null
+}
 
 export interface RecordQueryRequest {
   filter?: QueryFilterNode
@@ -85,6 +99,7 @@ export interface RecordQueryRequest {
   sorts?: QuerySortSpec[]
   groups?: QueryGroupSpec[]
   expands?: QueryExpandSpec[]
+  summaries?: QuerySummarySpec[]
   limit?: number
   offset?: number
 }
@@ -117,6 +132,7 @@ export interface RecordQueryResponse {
   offset: number
   hasMore: boolean
   groupBuckets?: RecordGroupBucket[]
+  summaries?: Record<string, ColumnSummaryResult>
 }
 
 export type RecordMutationOp =

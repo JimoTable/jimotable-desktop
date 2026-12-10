@@ -21,16 +21,19 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { parse as parseYaml } from 'yaml'
 import { afterEach, describe, expect, it } from 'vitest'
-import type {
-  CatalogBase,
-  CatalogField,
-  CatalogTable,
-  NamedView
+import {
+  MAX_NAMED_VIEW_FIELD_ORDER,
+  type CatalogBase,
+  type CatalogField,
+  type CatalogTable,
+  type NamedView
 } from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
+import { QUERY_DSL_LIMITS } from '@shared/query-dsl/query-dsl-types'
 import { MCP_CLIENT_AGENTS } from '@shared/runtime-config/access-config-types'
 import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import { BackendCore } from '../backend/core-runtime'
+import { namedViewConfigSchema } from './mcp-tool-schemas'
 import {
   AgentMcpConfigInjector,
   type McpServerCommand
@@ -508,6 +511,200 @@ describe('JimoTable MCP strict schemas and named views', () => {
       tableId: table.tableId
     })
     expect(afterDelete).toEqual([])
+  })
+
+  it('accepts a view-owned fieldOrder and rejects duplicate, prototype and oversized orders', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+    const otherField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Other',
+      fieldType: 'short_text'
+    })) as unknown as CatalogField
+    const baseConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+
+    const saved = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: '有序视图',
+      config: {
+        ...baseConfig,
+        fieldOrder: [otherField.fieldId, field.fieldId]
+      }
+    })) as unknown as NamedView
+    expect(saved.config.fieldOrder).toEqual([otherField.fieldId, field.fieldId])
+
+    const listed = (await callTool(client, 'jimo_list_views', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })) as unknown as NamedView[]
+    expect(listed[0]?.config.fieldOrder).toEqual([otherField.fieldId, field.fieldId])
+
+    const invalidOrders: unknown[] = [
+      [field.fieldId, field.fieldId],
+      [''],
+      ['__proto__'],
+      ['constructor'],
+      ['prototype'],
+      Array.from(
+        { length: MAX_NAMED_VIEW_FIELD_ORDER + 1 },
+        (_, index) => `fld_cap_${index}`
+      )
+    ]
+    for (const fieldOrder of invalidOrders) {
+      const rejected = await client.callTool({
+        name: 'jimo_save_view',
+        arguments: {
+          baseId: base.baseId,
+          tableId: table.tableId,
+          displayName: '非法列顺序',
+          config: { ...baseConfig, fieldOrder }
+        }
+      })
+      expect(rejected.isError).toBe(true)
+    }
+
+    // Prototype-sensitive array entries must be rejected by the shared schema itself, before any
+    // transport normalization, mirroring the backend guard.
+    const parsed = namedViewConfigSchema.safeParse({
+      ...baseConfig,
+      fieldOrder: ['__proto__']
+    })
+    expect(parsed.success).toBe(false)
+  })
+
+  it('exposes column summaries in queries and named view configs', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+    const quantityField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Quantity',
+      fieldType: 'integer'
+    })) as unknown as CatalogField
+
+    await callTool(client, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      request: {
+        operations: [
+          { kind: 'CREATE', fields: { [field.fieldId]: 'alpha', [quantityField.fieldId]: 3 } },
+          { kind: 'CREATE', fields: { [field.fieldId]: 'beta', [quantityField.fieldId]: 5 } }
+        ]
+      }
+    })
+
+    const queried = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      query: {
+        limit: 1,
+        summaries: [
+          { fieldId: quantityField.fieldId, op: 'sum' },
+          { fieldId: field.fieldId, op: 'count_filled' }
+        ]
+      }
+    })
+    const summaries = queried.summaries as Record<string, { value: unknown }>
+    expect(queried.totalCount).toBe(2)
+    expect(summaries[quantityField.fieldId]?.value).toBe(8)
+    expect(summaries[field.fieldId]?.value).toBe(2)
+
+    const emptySummaries = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      query: { summaries: [] }
+    })
+    expect(emptySummaries.totalCount).toBe(2)
+    expect(emptySummaries.summaries).toBeUndefined()
+
+    const invalidOp = await client.callTool({
+      name: 'jimo_query_records',
+      arguments: {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        query: { summaries: [{ fieldId: quantityField.fieldId, op: 'median' }] }
+      }
+    })
+    expect(invalidOp.isError).toBe(true)
+
+    const saved = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: '汇总视图',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: { [quantityField.fieldId]: 160 },
+        columnSummaries: { [quantityField.fieldId]: 'sum' }
+      }
+    })) as unknown as NamedView
+    expect(saved.config.columnSummaries).toEqual({ [quantityField.fieldId]: 'sum' })
+
+    const invalidSummary = await client.callTool({
+      name: 'jimo_save_view',
+      arguments: {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        displayName: '非法汇总',
+        config: {
+          filter: { kind: 'matchAll' },
+          sorts: [],
+          hiddenFieldIds: [],
+          columnWidths: {},
+          columnSummaries: { [quantityField.fieldId]: 'median' }
+        }
+      }
+    })
+    expect(invalidSummary.isError).toBe(true)
+
+    const oversizedSummaries: Record<string, string> = {}
+    for (let index = 0; index <= QUERY_DSL_LIMITS.maxSummaries; index += 1) {
+      oversizedSummaries[`fld_ai_${index}`] = 'count_all'
+    }
+    const oversized = await client.callTool({
+      name: 'jimo_save_view',
+      arguments: {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        displayName: '超限汇总',
+        config: {
+          filter: { kind: 'matchAll' },
+          sorts: [],
+          hiddenFieldIds: [],
+          columnWidths: {},
+          columnSummaries: oversizedSummaries
+        }
+      }
+    })
+    expect(oversized.isError).toBe(true)
+
+    // Prototype keys must be rejected by the shared MCP schema itself (JSON transport may drop
+    // an own `__proto__` key before it reaches the backend, so assert on the schema directly).
+    const prototypeSummaryConfig = JSON.parse(
+      '{"filter":{"kind":"matchAll"},"sorts":[],"hiddenFieldIds":[],"columnWidths":{},"columnSummaries":{"__proto__":"sum"}}'
+    ) as unknown
+    expect(namedViewConfigSchema.safeParse(prototypeSummaryConfig).success).toBe(false)
+    const prototypeWidthConfig = JSON.parse(
+      '{"filter":{"kind":"matchAll"},"sorts":[],"hiddenFieldIds":[],"columnWidths":{"__proto__":120}}'
+    ) as unknown
+    expect(namedViewConfigSchema.safeParse(prototypeWidthConfig).success).toBe(false)
+    expect(
+      namedViewConfigSchema.safeParse({
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        columnSummaries: oversizedSummaries
+      }).success
+    ).toBe(false)
   })
 })
 

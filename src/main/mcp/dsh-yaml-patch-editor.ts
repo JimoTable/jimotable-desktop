@@ -286,6 +286,18 @@ function buildPatchValue(source: DshPatchSource): unknown {
 
 /** Reads `config.transport` from the JimoTable patch entries; absent means not installed. */
 export function detectJimotableDshTransport(text: string): McpTransportMode | undefined {
+  return readJimotableDshConfig(text)?.transport
+}
+
+export interface JimotableDshConfig {
+  transport: McpTransportMode
+  command?: string
+  args?: string[]
+  url?: string
+}
+
+/** Read-only view of the JimoTable DSH patch entry used by MCP diagnostics. */
+export function readJimotableDshConfig(text: string): JimotableDshConfig | undefined {
   const { seq } = parseDshDocument(text)
   if (seq === null) {
     return undefined
@@ -296,12 +308,35 @@ export function detectJimotableDshTransport(text: string): McpTransportMode | un
       if (!configPair || !isMap(configPair.value)) {
         continue
       }
-      const transportPair = configPair.value.items.find(
-        (pair) => scalarKey(pair.key) === 'transport'
-      )
+      const configMap = configPair.value
+      const transportPair = configMap.items.find((pair) => scalarKey(pair.key) === 'transport')
       const transport = scalarValue(transportPair?.value)
-      if (transport === 'http' || transport === 'stdio') {
-        return transport
+      if (transport !== 'http' && transport !== 'stdio') {
+        continue
+      }
+      const readString = (key: string): string | undefined => {
+        const pair = configMap.items.find((entry) => scalarKey(entry.key) === key)
+        const value = scalarValue(pair?.value)
+        return typeof value === 'string' ? value : undefined
+      }
+      const readArgs = (): string[] | undefined => {
+        const pair = configMap.items.find((entry) => scalarKey(entry.key) === 'args')
+        if (!pair || !isSeq(pair.value)) {
+          return undefined
+        }
+        const values = pair.value.items.map((entry) => scalarValue(entry))
+        return values.every((entry): entry is string => typeof entry === 'string')
+          ? values
+          : undefined
+      }
+      const command = readString('command')
+      const args = readArgs()
+      const url = readString('url')
+      return {
+        transport,
+        ...(command === undefined ? {} : { command }),
+        ...(args === undefined ? {} : { args }),
+        ...(url === undefined ? {} : { url })
       }
     }
   }

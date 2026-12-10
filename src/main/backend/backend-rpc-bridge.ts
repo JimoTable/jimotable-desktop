@@ -82,6 +82,7 @@ export const JIMO_BACKEND_RPC_METHODS = [
   'updateAccessConfig',
   'injectMcpClientConfig',
   'removeMcpClientConfig',
+  'diagnoseMcpSetup',
   'exportWorkspaceBackup',
   'importWorkspaceBackup',
   'listBases',

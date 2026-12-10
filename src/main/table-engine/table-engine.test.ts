@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  COLUMN_SUMMARY_OPS,
   FIELD_TYPES,
   type AttachmentItemMetadata,
   type CatalogField,
+  type ColumnSummaryOp,
   type FieldDefinition,
   type FieldType,
   type SelectOptionDefinition
@@ -15,15 +17,18 @@ import {
   toPhysicalColumnName,
   toPhysicalTableName
 } from '@shared/identifiers/sql-identifier-guard'
-import type {
-  DataRecord,
-  QueryFilterNode,
-  QueryOperator,
-  RecordQueryRequest,
-  TypedQueryValue
+import {
+  QUERY_DSL_LIMITS,
+  type DataRecord,
+  type QueryFilterNode,
+  type QueryOperator,
+  type RecordQueryRequest,
+  type TypedQueryValue
 } from '@shared/query-dsl/query-dsl-types'
 import { SyncDatabase } from '../sqlite/sync-database'
+import { MAX_VIEW_FIELD_ORDER } from './named-view-store'
 import { uniqueFieldIndexName } from './physical-table-ddl'
+import { isSummaryOpSupportedForField } from './query-sql-compiler'
 import { TableEngine } from './table-engine'
 
 const temporaryDirectories: string[] = []
@@ -1622,6 +1627,51 @@ describe('TableEngine named views and trash', () => {
     )
   })
 
+  it('persists a view-owned fieldOrder and rejects malformed column orders', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const first = await addField(engine, fixture, 'First', 'short_text')
+    const second = await addField(engine, fixture, 'Second', 'short_text')
+    const baseConfig = {
+      filter: { kind: 'matchAll' as const },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Custom order',
+      config: { ...baseConfig, fieldOrder: [second.fieldId, first.fieldId] }
+    })
+    expect(saved.config.fieldOrder).toEqual([second.fieldId, first.fieldId])
+
+    const listed = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(listed[0]?.config.fieldOrder).toEqual([second.fieldId, first.fieldId])
+
+    const invalidOrders: unknown[] = [
+      [first.fieldId, first.fieldId],
+      [''],
+      ['   '],
+      ['__proto__'],
+      ['constructor'],
+      ['prototype'],
+      Array.from({ length: MAX_VIEW_FIELD_ORDER + 1 }, (_, index) => `fld_cap_${index}`),
+      'not-an-array'
+    ]
+    for (const fieldOrder of invalidOrders) {
+      await expect(
+        engine.saveView({
+          baseId: fixture.baseId,
+          tableId: fixture.tableId,
+          displayName: 'Invalid order',
+          config: { ...baseConfig, fieldOrder: fieldOrder as string[] }
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    }
+  })
+
   it('lists trash entries, restores records and empties the base trash', async () => {
     const engine = createEngine()
     const fixture = await createBaseWithTable(engine)
@@ -2686,5 +2736,529 @@ describe('TableEngine physical table cleanup', () => {
         toPhysicalTableName(second.tableId)
       )
     ).toBeUndefined()
+  })
+})
+
+describe('TableEngine column summaries', () => {
+  it('maps every summary operator to its compatible field types', () => {
+    const universal = new Set<ColumnSummaryOp>([
+      'count_all',
+      'count_filled',
+      'count_empty',
+      'percent_filled',
+      'percent_empty',
+      'count_unique'
+    ])
+    for (const fieldType of FIELD_TYPES) {
+      for (const op of COLUMN_SUMMARY_OPS) {
+        let expected = universal.has(op)
+        if (['integer', 'decimal'].includes(fieldType)) {
+          expected = expected || ['sum', 'avg', 'min', 'max'].includes(op)
+        } else if (['date', 'datetime'].includes(fieldType)) {
+          expected = expected || ['earliest', 'latest'].includes(op)
+        } else if (fieldType === 'boolean') {
+          expected = expected || ['checked_count', 'checked_percent'].includes(op)
+        }
+        expect(isSummaryOpSupportedForField(fieldType, op), `${fieldType}:${op}`).toBe(expected)
+      }
+    }
+  })
+
+  it('summarizes the full filtered dataset across pages for every field family', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const nameField = await addField(engine, fixture, 'Name', 'short_text')
+    const quantityField = await addField(engine, fixture, 'Quantity', 'integer')
+    const priceField = await addField(engine, fixture, 'Price', 'decimal')
+    const doneField = await addField(engine, fixture, 'Done', 'boolean')
+    const dueField = await addField(engine, fixture, 'Due', 'date')
+    const tagsField = await addField(engine, fixture, 'Tags', 'multi_select', {
+      definition: {
+        type: 'multi_select',
+        config: {
+          options: [
+            { key: 'x', label: 'X', color: 'blue' },
+            { key: 'y', label: 'Y', color: 'green' }
+          ]
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+
+    await createRecord(engine, fixture, {
+      [nameField.fieldId]: 'alpha',
+      [quantityField.fieldId]: 10,
+      [priceField.fieldId]: 1.5,
+      [doneField.fieldId]: true,
+      [dueField.fieldId]: '2026-01-10',
+      [tagsField.fieldId]: ['x']
+    })
+    await createRecord(engine, fixture, {
+      [nameField.fieldId]: 'beta',
+      [quantityField.fieldId]: 20,
+      [priceField.fieldId]: 2.5,
+      [doneField.fieldId]: false,
+      [dueField.fieldId]: '2026-02-20',
+      [tagsField.fieldId]: []
+    })
+    await createRecord(engine, fixture, {
+      [nameField.fieldId]: '',
+      [quantityField.fieldId]: 30,
+      [priceField.fieldId]: null,
+      [doneField.fieldId]: true,
+      [dueField.fieldId]: '2025-12-05',
+      [tagsField.fieldId]: ['x', 'y']
+    })
+
+    const filtered = {
+      filter: filter(quantityField.fieldId, 'GTE', integerValue(10))
+    }
+    const firstPage = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      ...filtered,
+      limit: 1,
+      summaries: [
+        { fieldId: nameField.fieldId, op: 'count_filled' },
+        { fieldId: quantityField.fieldId, op: 'sum' },
+        { fieldId: priceField.fieldId, op: 'avg' },
+        { fieldId: doneField.fieldId, op: 'checked_count' },
+        { fieldId: dueField.fieldId, op: 'earliest' },
+        { fieldId: tagsField.fieldId, op: 'count_empty' }
+      ]
+    })
+    expect(firstPage.totalCount).toBe(3)
+    expect(firstPage.records).toHaveLength(1)
+    expect(firstPage.summaries?.[nameField.fieldId]?.value).toBe(2)
+    expect(firstPage.summaries?.[quantityField.fieldId]?.value).toBe(60)
+    expect(firstPage.summaries?.[priceField.fieldId]?.value).toBe(2)
+    expect(firstPage.summaries?.[doneField.fieldId]?.value).toBe(2)
+    expect(firstPage.summaries?.[dueField.fieldId]?.value).toBe('2025-12-05')
+    expect(firstPage.summaries?.[tagsField.fieldId]?.value).toBe(1)
+
+    const secondQuery = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      ...filtered,
+      summaries: [
+        { fieldId: nameField.fieldId, op: 'percent_filled' },
+        { fieldId: quantityField.fieldId, op: 'min' },
+        { fieldId: priceField.fieldId, op: 'max' },
+        { fieldId: doneField.fieldId, op: 'checked_percent' },
+        { fieldId: dueField.fieldId, op: 'latest' },
+        { fieldId: tagsField.fieldId, op: 'count_filled' }
+      ]
+    })
+    expect(secondQuery.summaries?.[nameField.fieldId]?.value).toBe(66.67)
+    expect(secondQuery.summaries?.[quantityField.fieldId]?.value).toBe(10)
+    expect(secondQuery.summaries?.[priceField.fieldId]?.value).toBe(2.5)
+    expect(secondQuery.summaries?.[doneField.fieldId]?.value).toBe(66.67)
+    expect(secondQuery.summaries?.[dueField.fieldId]?.value).toBe('2026-02-20')
+    expect(secondQuery.summaries?.[tagsField.fieldId]?.value).toBe(2)
+
+    const thirdQuery = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      ...filtered,
+      summaries: [
+        { fieldId: quantityField.fieldId, op: 'avg' },
+        { fieldId: priceField.fieldId, op: 'sum' },
+        { fieldId: nameField.fieldId, op: 'count_empty' },
+        { fieldId: tagsField.fieldId, op: 'count_unique' }
+      ]
+    })
+    expect(thirdQuery.summaries?.[quantityField.fieldId]?.value).toBe(20)
+    expect(thirdQuery.summaries?.[priceField.fieldId]?.value).toBe(4)
+    expect(thirdQuery.summaries?.[nameField.fieldId]?.value).toBe(1)
+    expect(thirdQuery.summaries?.[tagsField.fieldId]?.value).toBe(3)
+  })
+
+  it('counts filled values consistently across all 14 field types', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const targetTable = await engine.createTable({
+      baseId: fixture.baseId,
+      displayName: 'Targets'
+    })
+    const targetField = await engine.createField({
+      baseId: fixture.baseId,
+      tableId: targetTable.tableId,
+      displayName: 'Label',
+      fieldType: 'short_text'
+    })
+    const targetRecord = await createRecord(
+      engine,
+      { baseId: fixture.baseId, tableId: targetTable.tableId },
+      { [targetField.fieldId]: 'target' }
+    )
+    const selectDefinition = (type: 'single_select' | 'multi_select'): FieldDefinition => ({
+      type,
+      config: {
+        options: [{ key: 'open', label: 'Open', color: 'blue' }]
+      },
+      nullable: true,
+      defaultValue: null
+    })
+    const relationDefinitionFor = (cardinality: 'SINGLE' | 'MULTIPLE'): FieldDefinition => ({
+      type: 'relation',
+      config: {
+        cardinality,
+        targetTableId: targetTable.tableId,
+        labelFieldId: targetField.fieldId,
+        onDelete: 'SET_NULL'
+      },
+      nullable: true,
+      defaultValue: null
+    })
+
+    const fields: Record<FieldType, CatalogField> = {
+      short_text: await addField(engine, fixture, 'Short text', 'short_text'),
+      long_text: await addField(engine, fixture, 'Long text', 'long_text'),
+      integer: await addField(engine, fixture, 'Integer', 'integer'),
+      decimal: await addField(engine, fixture, 'Decimal', 'decimal'),
+      boolean: await addField(engine, fixture, 'Boolean', 'boolean'),
+      date: await addField(engine, fixture, 'Date', 'date'),
+      datetime: await addField(engine, fixture, 'Datetime', 'datetime'),
+      single_select: await addField(engine, fixture, 'Single select', 'single_select', {
+        definition: selectDefinition('single_select')
+      }),
+      multi_select: await addField(engine, fixture, 'Multi select', 'multi_select', {
+        definition: selectDefinition('multi_select')
+      }),
+      url: await addField(engine, fixture, 'Url', 'url'),
+      email: await addField(engine, fixture, 'Email', 'email'),
+      json: await addField(engine, fixture, 'Json', 'json'),
+      relation: await addField(engine, fixture, 'Relation', 'relation', {
+        definition: relationDefinitionFor('SINGLE')
+      }),
+      attachment: await addField(engine, fixture, 'Attachment', 'attachment')
+    }
+
+    await createRecord(engine, fixture, {
+      [fields.short_text.fieldId]: 'text',
+      [fields.long_text.fieldId]: 'long text',
+      [fields.integer.fieldId]: 1,
+      [fields.decimal.fieldId]: 1.5,
+      [fields.boolean.fieldId]: true,
+      [fields.date.fieldId]: '2026-01-01',
+      [fields.datetime.fieldId]: '2026-01-01T00:00:00Z',
+      [fields.single_select.fieldId]: 'open',
+      [fields.multi_select.fieldId]: ['open'],
+      [fields.url.fieldId]: 'https://example.com',
+      [fields.email.fieldId]: 'person@example.com',
+      [fields.json.fieldId]: { nested: true },
+      [fields.relation.fieldId]: targetRecord.id,
+      [fields.attachment.fieldId]: [ATTACHMENT]
+    })
+    await createRecord(engine, fixture, {
+      [fields.short_text.fieldId]: '',
+      [fields.long_text.fieldId]: '',
+      [fields.integer.fieldId]: null,
+      [fields.decimal.fieldId]: null,
+      [fields.boolean.fieldId]: null,
+      [fields.date.fieldId]: null,
+      [fields.datetime.fieldId]: null,
+      [fields.single_select.fieldId]: null,
+      [fields.multi_select.fieldId]: [],
+      [fields.url.fieldId]: null,
+      [fields.email.fieldId]: null,
+      [fields.json.fieldId]: null,
+      [fields.relation.fieldId]: null,
+      [fields.attachment.fieldId]: []
+    })
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      summaries: Object.values(fields).map((field) => ({
+        fieldId: field.fieldId,
+        op: 'count_filled' as const
+      }))
+    })
+    expect(response.totalCount).toBe(2)
+    for (const field of Object.values(fields)) {
+      expect(response.summaries?.[field.fieldId]?.value, field.fieldType).toBe(1)
+    }
+  })
+
+  it('returns empty-set percentages as zero and numeric summaries as null', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const nameField = await addField(engine, fixture, 'Name', 'short_text')
+    const quantityField = await addField(engine, fixture, 'Quantity', 'integer')
+    const dueField = await addField(engine, fixture, 'Due', 'date')
+
+    const empty = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      filter: filter(nameField.fieldId, 'EQ', stringValue('missing')),
+      summaries: [
+        { fieldId: nameField.fieldId, op: 'percent_filled' },
+        { fieldId: quantityField.fieldId, op: 'sum' },
+        { fieldId: dueField.fieldId, op: 'count_all' }
+      ]
+    })
+    expect(empty.totalCount).toBe(0)
+    expect(empty.summaries?.[nameField.fieldId]?.value).toBe(0)
+    expect(empty.summaries?.[quantityField.fieldId]?.value).toBeNull()
+    expect(empty.summaries?.[dueField.fieldId]?.value).toBe(0)
+  })
+
+  it('rejects unsupported, unknown, duplicate and oversized summary requests', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const nameField = await addField(engine, fixture, 'Name', 'short_text')
+
+    await expect(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        summaries: [{ fieldId: nameField.fieldId, op: 'sum' }]
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
+    await expect(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        summaries: [{ fieldId: 'fld_missing', op: 'count_all' }]
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
+    await expect(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        summaries: [
+          { fieldId: nameField.fieldId, op: 'count_all' },
+          { fieldId: nameField.fieldId, op: 'count_filled' }
+        ]
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
+    await expect(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        summaries: [{ fieldId: nameField.fieldId, op: 'median' as ColumnSummaryOp }]
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
+    await expect(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        summaries: 'count_all' as never
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
+  })
+
+  it('treats an explicitly empty summaries array as no summary plan', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const nameField = await addField(engine, fixture, 'Name', 'short_text')
+    await createRecord(engine, fixture, { [nameField.fieldId]: 'alpha' })
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      summaries: []
+    })
+
+    expect(response.totalCount).toBe(1)
+    expect(response.records).toHaveLength(1)
+    expect(response.summaries).toBeUndefined()
+    expect(() => JSON.stringify(response)).not.toThrow()
+  })
+
+  it('keeps unsafe integer sums exact and surfaces decimal infinity explicitly', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const bigField = await addField(engine, fixture, 'Big', 'integer')
+    const priceField = await addField(engine, fixture, 'Price', 'decimal')
+    await createRecord(engine, fixture, {
+      [bigField.fieldId]: Number.MAX_SAFE_INTEGER,
+      [priceField.fieldId]: 1e308
+    })
+    await createRecord(engine, fixture, {
+      [bigField.fieldId]: 2,
+      [priceField.fieldId]: 1e308
+    })
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      summaries: [
+        { fieldId: bigField.fieldId, op: 'sum' },
+        { fieldId: priceField.fieldId, op: 'sum' }
+      ]
+    })
+
+    // MAX_SAFE_INTEGER + 2 stays exact as a string instead of throwing ERR_OUT_OF_RANGE.
+    expect(response.summaries?.[bigField.fieldId]?.value).toBe('9007199254740993')
+    // 1e308 + 1e308 overflows to +Infinity; it must stay visible instead of serializing to null.
+    expect(response.summaries?.[priceField.fieldId]?.value).toBe('Infinity')
+    const serialized = JSON.parse(JSON.stringify(response.summaries)) as Record<
+      string,
+      { value: unknown }
+    >
+    expect(serialized[priceField.fieldId]?.value).toBe('Infinity')
+    expect(serialized[bigField.fieldId]?.value).toBe('9007199254740993')
+  })
+
+  it('falls back to a REAL aggregate when SUM overflows int64', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const bigField = await addField(engine, fixture, 'Big', 'integer')
+    for (let batch = 0; batch < 2; batch += 1) {
+      const operations = Array.from({ length: batch === 0 ? 1000 : 25 }, () => ({
+        kind: 'CREATE' as const,
+        fields: { [bigField.fieldId]: Number.MAX_SAFE_INTEGER }
+      }))
+      await engine.commitChangeSet(fixture.baseId, fixture.tableId, { operations })
+    }
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      summaries: [{ fieldId: bigField.fieldId, op: 'sum' }]
+    })
+    const value = response.summaries?.[bigField.fieldId]?.value
+    expect(typeof value).toBe('number')
+    expect(Number.isFinite(value as number)).toBe(true)
+    expect(value as number).toBeGreaterThan(Number.MAX_SAFE_INTEGER)
+  })
+
+  it('isolates an overflowing integer SUM from exact and all-null sums in the same plan', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const overflowField = await addField(engine, fixture, 'Overflow', 'integer')
+    const exactField = await addField(engine, fixture, 'Exact', 'integer')
+    const allNullField = await addField(engine, fixture, 'AllNull', 'integer')
+    for (let batch = 0; batch < 2; batch += 1) {
+      const operations = Array.from({ length: batch === 0 ? 1000 : 25 }, (_unused, index) => {
+        const fields: Record<string, unknown> = {
+          [overflowField.fieldId]: Number.MAX_SAFE_INTEGER
+        }
+        if (batch === 0 && index === 0) {
+          fields[exactField.fieldId] = Number.MAX_SAFE_INTEGER
+        } else if (batch === 0 && index === 1) {
+          fields[exactField.fieldId] = 2
+        }
+        return { kind: 'CREATE' as const, fields }
+      })
+      await engine.commitChangeSet(fixture.baseId, fixture.tableId, { operations })
+    }
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      summaries: [
+        { fieldId: overflowField.fieldId, op: 'sum' },
+        { fieldId: exactField.fieldId, op: 'sum' },
+        { fieldId: allNullField.fieldId, op: 'sum' }
+      ]
+    })
+
+    const overflowValue = response.summaries?.[overflowField.fieldId]?.value
+    expect(typeof overflowValue).toBe('number')
+    expect(Number.isFinite(overflowValue as number)).toBe(true)
+    expect(overflowValue as number).toBeGreaterThan(Number.MAX_SAFE_INTEGER)
+    // MAX_SAFE_INTEGER + 2 fits int64, so this column stays exact even though a sibling overflowed.
+    expect(response.summaries?.[exactField.fieldId]?.value).toBe('9007199254740993')
+    // TOTAL() alone would turn an all-null SUM into 0; the targeted fallback keeps null.
+    expect(response.summaries?.[allNullField.fieldId]?.value).toBeNull()
+  })
+
+  it('persists columnSummaries on named views and rejects invalid operators', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const nameField = await addField(engine, fixture, 'Name', 'short_text')
+    const quantityField = await addField(engine, fixture, 'Quantity', 'integer')
+
+    const baseConfig = {
+      filter: { kind: 'matchAll' as const },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Summaries',
+      config: {
+        ...baseConfig,
+        columnSummaries: {
+          [nameField.fieldId]: 'count_filled',
+          [quantityField.fieldId]: 'sum'
+        }
+      }
+    })
+    expect(saved.config.columnSummaries).toEqual({
+      [nameField.fieldId]: 'count_filled',
+      [quantityField.fieldId]: 'sum'
+    })
+
+    await expect(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Invalid operator',
+        config: {
+          ...baseConfig,
+          columnSummaries: { [quantityField.fieldId]: 'median' as ColumnSummaryOp }
+        }
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    await expect(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Invalid shape',
+        config: {
+          ...baseConfig,
+          columnSummaries: [] as never
+        }
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    await expect(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Invalid key',
+        config: {
+          ...baseConfig,
+          columnSummaries: { ' ': 'sum' }
+        }
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+  })
+
+  it('caps named-view summaries at the query limit and rejects prototype keys', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const baseConfig = {
+      filter: { kind: 'matchAll' as const },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    const summaries: Record<string, ColumnSummaryOp> = {}
+    for (let index = 0; index <= QUERY_DSL_LIMITS.maxSummaries; index += 1) {
+      summaries[`fld_cap_${index}`] = 'count_all'
+    }
+
+    await expect(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Too many summaries',
+        config: { ...baseConfig, columnSummaries: summaries }
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+
+    // Exactly the executable limit is accepted, so the persisted view can always be applied.
+    delete summaries[`fld_cap_${QUERY_DSL_LIMITS.maxSummaries}`]
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'At the cap',
+      config: { ...baseConfig, columnSummaries: summaries }
+    })
+    expect(Object.keys(saved.config.columnSummaries ?? {})).toHaveLength(
+      QUERY_DSL_LIMITS.maxSummaries
+    )
+
+    const prototypeSummaries = JSON.parse('{"__proto__": "sum"}') as Record<
+      string,
+      ColumnSummaryOp
+    >
+    await expect(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Prototype summaries',
+        config: { ...baseConfig, columnSummaries: prototypeSummaries }
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+
+    const prototypeWidths = JSON.parse('{"__proto__": 120}') as Record<string, number>
+    await expect(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Prototype widths',
+        config: { ...baseConfig, columnWidths: prototypeWidths }
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
   })
 })

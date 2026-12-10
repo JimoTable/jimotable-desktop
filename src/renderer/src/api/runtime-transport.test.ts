@@ -141,6 +141,33 @@ describe('runtime transport', () => {
     expect(window.sessionStorage.getItem(LAN_ACCESS_KEY_STORAGE_KEY)).toBe('secret-key')
   })
 
+  it('routes MCP diagnostics through the loopback-only endpoint', async () => {
+    const report = {
+      generatedAt: '2026-01-01T00:00:00.000Z',
+      overall: 'ok',
+      httpProbe: { attempted: true, ok: true, url: 'http://127.0.0.1:18420/mcp', latencyMs: 4 },
+      stdioProbe: {
+        command: 'node',
+        commandResolved: true,
+        args: [],
+        ephemeralPath: false,
+        userDataDir: '/tmp/jimo',
+        userDataDirWritable: true
+      },
+      clients: [],
+      items: []
+    }
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(report))
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+
+    await expect(transport.diagnoseMcpSetup()).resolves.toEqual(report)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/v1/runtime/mcp-diagnostics')
+    expect(init.method).toBe('POST')
+  })
+
   it('routes tabular preview/import/export through the Phase 4 HTTP endpoints', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       jsonResponse({ headers: ['A'], sampleRows: [], totalRowsEstimate: 0 })

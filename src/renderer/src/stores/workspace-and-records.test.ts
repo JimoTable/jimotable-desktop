@@ -191,7 +191,8 @@ function resetFakeApi(): void {
     mcpClients: []
   })
   fakeApi.listBases.mockResolvedValue([base])
-  fakeApi.getBaseSchema.mockResolvedValue(schema)
+  // Store reordering mutates the mounted schema, so every test gets a fresh snapshot.
+  fakeApi.getBaseSchema.mockResolvedValue(JSON.parse(JSON.stringify(schema)))
   fakeApi.queryRecords.mockResolvedValue({
     records: [record],
     totalCount: 1,
@@ -740,6 +741,749 @@ describe('records store', () => {
   })
 })
 
+describe('workspace field reordering', () => {
+  it('optimistically reorders ordinals before reconciling the server schema', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const reordered: CatalogField[] = [
+      { ...statusField, ordinal: 0 },
+      { ...titleField, ordinal: 1 }
+    ]
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: reordered }
+    })
+    const pendingUpdate = deferred<CatalogField>()
+    fakeApi.updateField.mockReturnValue(pendingUpdate.promise)
+
+    const pending = workspace.reorderField(table.tableId, statusField.fieldId, 0)
+    // Optimistic state is visible before the backend answers.
+    expect(workspace.fields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+    expect(workspace.fields.map((field) => field.ordinal)).toEqual([0, 1])
+    pendingUpdate.resolve(statusField)
+    await pending
+
+    expect(fakeApi.updateField).toHaveBeenCalledWith({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      fieldId: statusField.fieldId,
+      ordinal: 0
+    })
+    expect(workspace.fields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+    expect(workspace.fields.map((field) => field.ordinal)).toEqual([0, 1])
+  })
+
+  it('rolls back the previous order and reports the failure', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    fakeApi.updateField.mockRejectedValue(new JimoError('INVALID_PAYLOAD', 'ordinal rejected'))
+
+    const ok = await workspace.reorderField(table.tableId, statusField.fieldId, 0)
+
+    expect(ok).toBe(false)
+    expect(workspace.fields.map((field) => field.fieldId)).toEqual([
+      titleField.fieldId,
+      statusField.fieldId
+    ])
+    expect(workspace.error).toBeTruthy()
+  })
+
+  it('keeps a newer live schema instead of resurrecting pre-drag fields', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const pendingUpdate = deferred<CatalogField>()
+    fakeApi.updateField.mockReturnValue(pendingUpdate.promise)
+
+    const pending = workspace.reorderField(table.tableId, titleField.fieldId, 1)
+    expect(workspace.fields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+
+    // A live schema refresh lands while the reorder request is still in flight.
+    const liveField: CatalogField = {
+      ...titleField,
+      fieldId: 'fld_live',
+      displayName: '实时字段',
+      ordinal: 1
+    }
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [{ ...statusField, ordinal: 0 }, liveField]
+      }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    expect(workspace.fields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      'fld_live'
+    ])
+
+    pendingUpdate.reject(new JimoError('INVALID_PAYLOAD', 'ordinal rejected'))
+    await pending
+
+    expect(workspace.fields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      'fld_live'
+    ])
+    expect(workspace.fields.map((field) => field.ordinal)).toEqual([0, 1])
+    expect(workspace.error).toBeTruthy()
+  })
+
+  it('clamps out-of-range ordinals and returns true for a no-op move', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+
+    expect(await workspace.reorderField(table.tableId, titleField.fieldId, -5)).toBe(true)
+    expect(await workspace.reorderField(table.tableId, statusField.fieldId, 999)).toBe(true)
+    expect(fakeApi.updateField).not.toHaveBeenCalled()
+    expect(workspace.fields.map((field) => field.ordinal)).toEqual([0, 1])
+  })
+})
+
+describe('records store named view lifecycle', () => {
+  const defaultView: NamedView = {
+    ...view,
+    viewId: 'view_default',
+    displayName: '默认看板',
+    isDefault: true,
+    config: {
+      ...view.config,
+      columnSummaries: { [titleField.fieldId]: 'count_filled' }
+    }
+  }
+
+  async function readyRecords() {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  it('auto-applies the default view when a table first loads', async () => {
+    fakeApi.listViews.mockResolvedValue([defaultView])
+    const { records } = await readyRecords()
+
+    expect(records.activeViewId).toBe(defaultView.viewId)
+    expect(records.filter).toEqual(defaultView.config.filter)
+    expect(records.sorts).toEqual(defaultView.config.sorts)
+    expect(records.columnSummaries).toEqual({
+      [titleField.fieldId]: 'count_filled'
+    })
+    expect(records.isActiveViewDirty).toBe(false)
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        filter: defaultView.config.filter,
+        summaries: [{ fieldId: titleField.fieldId, op: 'count_filled' }]
+      })
+    )
+  })
+
+  it('tracks dirty state and reverts unsaved changes without false positives', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { records } = await readyRecords()
+    await records.applyView(view.viewId)
+    expect(records.isActiveViewDirty).toBe(false)
+
+    records.setColumnWidth(titleField.fieldId, 260)
+    expect(records.isActiveViewDirty).toBe(true)
+    records.toggleFieldHidden(statusField.fieldId)
+    expect(records.isActiveViewDirty).toBe(true)
+
+    await records.revertActiveView()
+    expect(records.columnWidths).toEqual(view.config.columnWidths)
+    expect(records.hiddenFieldIds).toEqual(view.config.hiddenFieldIds)
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('overwrites the active view while preserving its identity and summaries', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { records } = await readyRecords()
+    await records.applyView(view.viewId)
+    records.setColumnWidth(titleField.fieldId, 260)
+    await records.setColumnSummary(statusField.fieldId, 'count_unique')
+    const saved: NamedView = {
+      ...view,
+      config: {
+        ...view.config,
+        columnWidths: { [titleField.fieldId]: 260 },
+        columnSummaries: { [statusField.fieldId]: 'count_unique' }
+      }
+    }
+    fakeApi.saveView.mockResolvedValue(saved)
+    fakeApi.listViews.mockResolvedValue([saved])
+
+    const updated = await records.updateActiveView()
+
+    expect(updated).toBe(saved)
+    expect(fakeApi.saveView).toHaveBeenCalledWith(
+      expect.objectContaining({
+        viewId: view.viewId,
+        displayName: view.displayName,
+        isDefault: view.isDefault,
+        config: expect.objectContaining({
+          columnWidths: { [titleField.fieldId]: 260 },
+          columnSummaries: { [statusField.fieldId]: 'count_unique' }
+        })
+      })
+    )
+    const savedConfig = fakeApi.saveView.mock.calls[0]?.[0]?.config
+    expect(savedConfig).not.toHaveProperty('density')
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('tolerates legacy density on read but never writes it back from the UI', async () => {
+    const legacyView: NamedView = {
+      ...view,
+      config: { ...view.config, density: 'comfortable' }
+    }
+    fakeApi.listViews.mockResolvedValue([legacyView])
+    const { records } = await readyRecords()
+    await records.applyView(legacyView.viewId)
+    fakeApi.saveView.mockResolvedValue(legacyView)
+    fakeApi.listViews.mockResolvedValue([legacyView])
+
+    await records.updateActiveView()
+
+    const savedConfig = fakeApi.saveView.mock.calls[0]?.[0]?.config
+    expect(savedConfig).not.toHaveProperty('density')
+    expect(savedConfig).toMatchObject({ filter: view.config.filter })
+
+    // Rename and default toggles are also UI config updates and must omit legacy density.
+    await records.renameView(legacyView.viewId, '新名字')
+    await records.setDefaultView(legacyView.viewId, true)
+    for (const call of fakeApi.saveView.mock.calls) {
+      expect(call?.[0]?.config).not.toHaveProperty('density')
+    }
+  })
+
+  it('renames a view preserving config and default flag', async () => {
+    const target: NamedView = { ...view, isDefault: true }
+    fakeApi.listViews.mockResolvedValue([target])
+    const { records } = await readyRecords()
+    const renamed: NamedView = { ...target, displayName: '新名字' }
+    fakeApi.saveView.mockResolvedValue(renamed)
+    fakeApi.listViews.mockResolvedValue([renamed])
+
+    const saved = await records.renameView(target.viewId, '  新名字 ')
+
+    expect(saved).toBe(renamed)
+    expect(fakeApi.saveView).toHaveBeenCalledWith(
+      expect.objectContaining({
+        viewId: target.viewId,
+        displayName: '新名字',
+        isDefault: true,
+        config: target.config
+      })
+    )
+    expect(await records.renameView(target.viewId, '   ')).toBeNull()
+    expect(fakeApi.saveView).toHaveBeenCalledTimes(1)
+  })
+
+  it('toggles the default view while preserving config and display name', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { records } = await readyRecords()
+    const promoted: NamedView = { ...view, isDefault: true }
+    fakeApi.saveView.mockResolvedValue(promoted)
+    fakeApi.listViews.mockResolvedValue([promoted])
+
+    const saved = await records.setDefaultView(view.viewId, true)
+
+    expect(saved).toBe(promoted)
+    expect(fakeApi.saveView).toHaveBeenCalledWith(
+      expect.objectContaining({
+        viewId: view.viewId,
+        displayName: view.displayName,
+        isDefault: true,
+        config: view.config
+      })
+    )
+  })
+
+  it('requests summaries for visible configured fields and clears them on null', async () => {
+    const { records } = await readyRecords()
+    const withSummary = {
+      records: [record],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: [],
+      summaries: {
+        [titleField.fieldId]: {
+          fieldId: titleField.fieldId,
+          op: 'count_filled' as const,
+          value: 3
+        }
+      }
+    }
+    fakeApi.queryRecords.mockResolvedValueOnce(withSummary)
+
+    await records.setColumnSummary(titleField.fieldId, 'count_filled')
+
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        summaries: [{ fieldId: titleField.fieldId, op: 'count_filled' }]
+      })
+    )
+    expect(records.summaryResults[titleField.fieldId]?.value).toBe(3)
+
+    records.toggleFieldHidden(titleField.fieldId)
+    fakeApi.queryRecords.mockClear()
+    await records.loadRecords()
+    expect(fakeApi.queryRecords.mock.calls.at(-1)?.[2]?.summaries).toBeUndefined()
+
+    records.toggleFieldHidden(titleField.fieldId)
+    await records.setColumnSummary(titleField.fieldId, null)
+    expect(records.columnSummaries).toEqual({})
+    expect(records.summaryResults).toEqual({})
+  })
+})
+
+describe('records store view-owned column order', () => {
+  const noteField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_note',
+    displayName: '备注',
+    ordinal: 2
+  }
+  const customView: NamedView = {
+    ...view,
+    viewId: 'view_status_first',
+    displayName: '状态在前',
+    config: {
+      ...view.config,
+      fieldOrder: [statusField.fieldId, titleField.fieldId]
+    }
+  }
+
+  async function readyRecords() {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  it('reorders inside a named view without touching table ordinals and persists fieldOrder', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { records } = await readyRecords()
+    await records.applyView(view.viewId)
+
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      titleField.fieldId,
+      statusField.fieldId
+    ])
+    expect(records.visibleFields.map((field) => field.fieldId)).toEqual([
+      titleField.fieldId,
+      statusField.fieldId
+    ])
+
+    expect(records.reorderViewField(statusField.fieldId, 0)).toBe(true)
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+    expect(records.visibleFields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+    expect(records.fieldOrder).toEqual([statusField.fieldId, titleField.fieldId])
+    expect(records.isActiveViewDirty).toBe(true)
+    expect(fakeApi.updateField).not.toHaveBeenCalled()
+
+    const saved: NamedView = {
+      ...view,
+      config: {
+        ...view.config,
+        fieldOrder: [statusField.fieldId, titleField.fieldId]
+      }
+    }
+    fakeApi.saveView.mockResolvedValue(saved)
+    fakeApi.listViews.mockResolvedValue([saved])
+
+    await records.updateActiveView()
+
+    expect(fakeApi.saveView).toHaveBeenCalledWith(
+      expect.objectContaining({
+        viewId: view.viewId,
+        config: expect.objectContaining({
+          fieldOrder: [statusField.fieldId, titleField.fieldId]
+        })
+      })
+    )
+    expect(fakeApi.updateField).not.toHaveBeenCalled()
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('discards an unsaved reorder on revert and returns to table order for an ordered view', async () => {
+    fakeApi.listViews.mockResolvedValue([customView])
+    const { records } = await readyRecords()
+    await records.applyView(customView.viewId)
+
+    expect(records.reorderViewField(titleField.fieldId, 0)).toBe(true)
+    expect(records.isActiveViewDirty).toBe(true)
+
+    await records.revertActiveView()
+
+    expect(records.fieldOrder).toEqual([statusField.fieldId, titleField.fieldId])
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+    expect(records.isActiveViewDirty).toBe(false)
+
+    await records.applyView(null)
+    expect(records.fieldOrder).toEqual([])
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      titleField.fieldId,
+      statusField.fieldId
+    ])
+  })
+
+  it('switches orderedFields independently between two views and the default table view', async () => {
+    const titleFirstView: NamedView = {
+      ...customView,
+      viewId: 'view_title_first',
+      displayName: '标题在前',
+      config: {
+        ...customView.config,
+        fieldOrder: [titleField.fieldId, statusField.fieldId]
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([customView, titleFirstView])
+    const { records } = await readyRecords()
+
+    await records.applyView(customView.viewId)
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+
+    await records.applyView(titleFirstView.viewId)
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      titleField.fieldId,
+      statusField.fieldId
+    ])
+
+    await records.applyView(null)
+    expect(records.fieldOrder).toEqual([])
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      titleField.fieldId,
+      statusField.fieldId
+    ])
+  })
+
+  it('keeps a custom view order clean across rename, new fields and view deletion', async () => {
+    fakeApi.listViews.mockResolvedValue([customView])
+    const { workspace, records } = await readyRecords()
+    await records.applyView(customView.viewId)
+
+    const renamed: NamedView = { ...customView, displayName: '新名字' }
+    fakeApi.saveView.mockResolvedValue(renamed)
+    fakeApi.listViews.mockResolvedValue([renamed])
+    await records.renameView(customView.viewId, '新名字')
+    expect(records.fieldOrder).toEqual([statusField.fieldId, titleField.fieldId])
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+    expect(records.isActiveViewDirty).toBe(false)
+
+    const schemaWithNote: BaseSchemaSnapshot = {
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, statusField, noteField]
+      }
+    }
+    fakeApi.getBaseSchema.mockResolvedValue(schemaWithNote)
+    await workspace.refreshActiveSchema()
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId,
+      noteField.fieldId
+    ])
+    expect(records.isActiveViewDirty).toBe(false)
+
+    fakeApi.listViews.mockResolvedValue([])
+    await records.deleteView(customView.viewId)
+    expect(records.fieldOrder).toEqual([])
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      titleField.fieldId,
+      statusField.fieldId,
+      noteField.fieldId
+    ])
+  })
+})
+
+describe('records store normalized view order', () => {
+  const naturalOrder = [titleField.fieldId, statusField.fieldId]
+  const customOrder = [statusField.fieldId, titleField.fieldId]
+  const customView: NamedView = {
+    ...view,
+    viewId: 'view_status_first',
+    displayName: '状态在前',
+    config: {
+      ...view.config,
+      columnWidths: { [titleField.fieldId]: 260 },
+      fieldOrder: customOrder
+    }
+  }
+  /** The catalog after an MCP/live-sync ordinal swap; the arrays themselves must stay in ordinal order. */
+  const swappedSchema: BaseSchemaSnapshot = {
+    ...schema,
+    fieldsByTableId: {
+      [table.tableId]: [
+        { ...statusField, ordinal: 0 },
+        { ...titleField, ordinal: 1 }
+      ]
+    }
+  }
+
+  function withoutFieldOrder(config: NamedView['config']): NamedView['config'] {
+    const next = { ...config }
+    delete next.fieldOrder
+    return next
+  }
+
+  async function readyRecords() {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  async function swapCatalogOrder(workspace: ReturnType<typeof useWorkspaceStore>) {
+    fakeApi.getBaseSchema.mockResolvedValue(JSON.parse(JSON.stringify(swappedSchema)))
+    await workspace.refreshActiveSchema({ silent: true })
+  }
+
+  it('follows a catalog ordinal change after updateActiveView normalizes a dragged-back order', async () => {
+    fakeApi.listViews.mockResolvedValue([customView])
+    const { workspace, records } = await readyRecords()
+    await records.applyView(customView.viewId)
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual(customOrder)
+
+    // Drag the custom-order view back to table order.
+    expect(records.reorderViewField(statusField.fieldId, 1)).toBe(true)
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual(naturalOrder)
+    expect(records.fieldOrder).toEqual([])
+    expect(records.isActiveViewDirty).toBe(true)
+
+    const savedView: NamedView = { ...customView, config: withoutFieldOrder(customView.config) }
+    fakeApi.saveView.mockResolvedValue(savedView)
+    fakeApi.listViews.mockResolvedValue([savedView])
+
+    await records.updateActiveView()
+
+    expect(fakeApi.saveView.mock.calls[0]?.[0]?.config).not.toHaveProperty('fieldOrder')
+    expect(records.fieldOrder).toEqual([])
+    expect(records.isActiveViewDirty).toBe(false)
+
+    await swapCatalogOrder(workspace)
+
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual(customOrder)
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('follows a catalog ordinal change after saveCurrentAsView normalizes a dragged-back order', async () => {
+    fakeApi.listViews.mockResolvedValue([customView])
+    const { workspace, records } = await readyRecords()
+    await records.applyView(customView.viewId)
+
+    expect(records.reorderViewField(statusField.fieldId, 1)).toBe(true)
+    expect(records.fieldOrder).toEqual([])
+
+    const savedCopy: NamedView = {
+      ...customView,
+      viewId: 'view_copy',
+      displayName: '副本',
+      config: withoutFieldOrder(customView.config)
+    }
+    fakeApi.saveView.mockResolvedValue(savedCopy)
+    fakeApi.listViews.mockResolvedValue([customView, savedCopy])
+
+    await records.saveCurrentAsView('副本')
+
+    expect(fakeApi.saveView.mock.calls[0]?.[0]?.config).not.toHaveProperty('fieldOrder')
+    expect(records.activeViewId).toBe(savedCopy.viewId)
+    expect(records.fieldOrder).toEqual([])
+    expect(records.isActiveViewDirty).toBe(false)
+
+    await swapCatalogOrder(workspace)
+
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual(customOrder)
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('keeps an unsaved drag-away drag-back on an omitted-order view following the catalog', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { workspace, records } = await readyRecords()
+    await records.applyView(view.viewId)
+    expect(records.fieldOrder).toEqual([])
+
+    expect(records.reorderViewField(statusField.fieldId, 0)).toBe(true)
+    expect(records.fieldOrder).toEqual(customOrder)
+    expect(records.isActiveViewDirty).toBe(true)
+
+    expect(records.reorderViewField(titleField.fieldId, 0)).toBe(true)
+    expect(records.fieldOrder).toEqual([])
+    expect(records.isActiveViewDirty).toBe(false)
+
+    await swapCatalogOrder(workspace)
+
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual(customOrder)
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('does not discard a reorder made while an update save is in flight', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { records } = await readyRecords()
+    await records.applyView(view.viewId)
+
+    expect(records.reorderViewField(statusField.fieldId, 0)).toBe(true)
+    expect(records.fieldOrder).toEqual(customOrder)
+
+    const saving = deferred<NamedView>()
+    fakeApi.saveView.mockReturnValue(saving.promise)
+    const savedView: NamedView = {
+      ...view,
+      config: { ...view.config, fieldOrder: customOrder }
+    }
+    const savePromise = records.updateActiveView()
+
+    // The user keeps editing while the write is in flight.
+    expect(records.reorderViewField(titleField.fieldId, 0)).toBe(true)
+    expect(records.fieldOrder).toEqual([])
+
+    fakeApi.listViews.mockResolvedValue([savedView])
+    saving.resolve(savedView)
+    await savePromise
+
+    expect(records.fieldOrder).toEqual([])
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual(naturalOrder)
+    expect(records.isActiveViewDirty).toBe(true)
+  })
+})
+
+describe('records store external active-view deletion', () => {
+  const customView: NamedView = {
+    ...view,
+    viewId: 'view_status_first',
+    displayName: '状态在前',
+    config: {
+      ...view.config,
+      hiddenFieldIds: [statusField.fieldId],
+      columnWidths: { [titleField.fieldId]: 260 },
+      columnSummaries: { [titleField.fieldId]: 'count_filled' },
+      fieldOrder: [statusField.fieldId, titleField.fieldId]
+    }
+  }
+
+  async function readyWithCustomView() {
+    fakeApi.listViews.mockResolvedValue([customView])
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    await records.applyView(customView.viewId)
+    return { workspace, records }
+  }
+
+  it('resets view state and silent-refreshes records when no default view remains', async () => {
+    const { workspace, records } = await readyWithCustomView()
+    expect(records.filter).toEqual(view.config.filter)
+    expect(records.columnWidths).toEqual({ [titleField.fieldId]: 260 })
+
+    fakeApi.listViews.mockResolvedValue([])
+    fakeApi.queryRecords.mockClear()
+
+    await records.loadViews()
+
+    expect(records.activeViewId).toBeNull()
+    expect(records.fieldOrder).toEqual([])
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      titleField.fieldId,
+      statusField.fieldId
+    ])
+    expect(records.filter).toEqual({ kind: 'matchAll' })
+    expect(records.sorts).toEqual([])
+    expect(records.hiddenFieldIds).toEqual([])
+    expect(records.columnWidths).toEqual({})
+    expect(records.columnSummaries).toEqual({})
+    expect(records.summaryResults).toEqual({})
+    expect(records.viewNotice).toBeNull()
+    expect(records.loading).toBe(false)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({ filter: { kind: 'matchAll' }, sorts: [] })
+    )
+    expect(fakeApi.queryRecords.mock.calls[0]?.[2]).not.toHaveProperty('summaries')
+
+    // The Default tab is back in catalog order, so a grid drop routes to the matching ordinal.
+    expect(await workspace.reorderField(table.tableId, statusField.fieldId, 0)).toBe(true)
+    expect(fakeApi.updateField).toHaveBeenCalledWith({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      fieldId: statusField.fieldId,
+      ordinal: 0
+    })
+  })
+
+  it('applies another default view when the deleted active view has a fallback', async () => {
+    const fallbackDefault: NamedView = {
+      ...customView,
+      viewId: 'view_default',
+      displayName: '默认视图',
+      isDefault: true,
+      config: {
+        filter: { kind: 'predicate', fieldId: titleField.fieldId, operator: 'IS_NOT_NULL' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: { [statusField.fieldId]: 180 },
+        fieldOrder: [statusField.fieldId, titleField.fieldId]
+      }
+    }
+    const { records } = await readyWithCustomView()
+
+    fakeApi.listViews.mockResolvedValue([fallbackDefault])
+    fakeApi.queryRecords.mockClear()
+
+    await records.loadViews()
+
+    expect(records.activeViewId).toBe(fallbackDefault.viewId)
+    expect(records.filter).toEqual(fallbackDefault.config.filter)
+    expect(records.fieldOrder).toEqual([statusField.fieldId, titleField.fieldId])
+    expect(records.orderedFields.map((field) => field.fieldId)).toEqual([
+      statusField.fieldId,
+      titleField.fieldId
+    ])
+    expect(records.columnWidths).toEqual({ [statusField.fieldId]: 180 })
+    expect(records.hiddenFieldIds).toEqual([])
+    expect(records.isActiveViewDirty).toBe(false)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({ filter: fallbackDefault.config.filter })
+    )
+  })
+})
+
 describe('trash store', () => {
   it('loads trash and restores a record with its deleted version', async () => {
     const workspace = useWorkspaceStore()
@@ -1231,5 +1975,793 @@ describe('legacy collapsed sidebar preference', () => {
       removeItem.mockRestore()
     }
     expect(localStorage.getItem(LEGACY_KEY)).toBe('true')
+  })
+})
+
+describe('records store cross-table load and view-mutation races', () => {
+  const tableB = 'tbl_2'
+  const tableBDefinition: CatalogTable = {
+    ...table,
+    tableId: tableB,
+    displayName: 'B 表'
+  }
+  const fieldB: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_b',
+    tableId: tableB,
+    displayName: 'B 字段'
+  }
+  const viewA: NamedView = {
+    ...view,
+    viewId: 'view_A',
+    tableId: table.tableId,
+    displayName: 'A 默认',
+    isDefault: true,
+    config: {
+      filter: {
+        kind: 'predicate',
+        fieldId: 'fld_A',
+        operator: 'IS_NULL'
+      },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+  }
+  const viewB: NamedView = {
+    ...view,
+    viewId: 'view_B',
+    tableId: tableB,
+    displayName: 'B 默认',
+    isDefault: true,
+    config: {
+      filter: {
+        kind: 'predicate',
+        fieldId: fieldB.fieldId,
+        operator: 'IS_NOT_NULL'
+      },
+      sorts: [{ fieldId: fieldB.fieldId, direction: 'DESC' }],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+  }
+
+  async function readyRecords() {
+    fakeApi.getBaseSchema.mockResolvedValue({
+      base,
+      tables: [table, tableBDefinition],
+      fieldsByTableId: {
+        [table.tableId]: [titleField, statusField],
+        [tableB]: [fieldB]
+      }
+    })
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  it('never applies table A default view to table B after a rapid switch', async () => {
+    const { workspace, records } = await readyRecords()
+    const viewsA = deferred<NamedView[]>()
+    const viewsB = deferred<NamedView[]>()
+    fakeApi.listViews.mockImplementation((_baseId: string, tableId: string) =>
+      tableId === table.tableId ? viewsA.promise : viewsB.promise
+    )
+
+    const loadA = records.loadForActiveTable(true)
+    await Promise.resolve()
+    workspace.selectTable(tableB)
+    const loadB = records.loadForActiveTable(true)
+    expect(records.views).toEqual([])
+
+    // A resolves first: its stale continuation must be dropped entirely.
+    viewsA.resolve([viewA])
+    await loadA
+    expect(records.activeViewId).toBeNull()
+    expect(records.filter).toEqual({ kind: 'matchAll' })
+
+    viewsB.resolve([viewB])
+    await loadB
+
+    expect(records.activeViewId).toBe(viewB.viewId)
+    expect(records.filter).toEqual(viewB.config.filter)
+    expect(records.views.map((candidate) => candidate.viewId)).toEqual([viewB.viewId])
+    const queriesForB = fakeApi.queryRecords.mock.calls.filter(
+      (call: unknown[]) => call[1] === tableB
+    )
+    expect(queriesForB.length).toBeGreaterThan(0)
+    for (const call of queriesForB) {
+      expect(JSON.stringify(call[2])).not.toContain('fld_A')
+    }
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      tableB,
+      expect.objectContaining({ filter: viewB.config.filter })
+    )
+  })
+
+  it('does not adopt a saved view id after switching tables mid-save', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { workspace, records } = await readyRecords()
+    const saving = deferred<NamedView>()
+    fakeApi.saveView.mockReturnValue(saving.promise)
+
+    const savePromise = records.saveCurrentAsView('A 视图')
+    expect(records.savingView).toBe(true)
+
+    workspace.selectTable(tableB)
+    fakeApi.listViews.mockResolvedValue([viewB])
+    await records.loadForActiveTable(true)
+    expect(records.activeViewId).toBe(viewB.viewId)
+
+    saving.resolve({ ...viewA, displayName: 'A 视图', isDefault: false })
+    await savePromise
+
+    expect(records.activeViewId).toBe(viewB.viewId)
+    expect(records.views.map((candidate) => candidate.viewId)).toEqual([viewB.viewId])
+    // The guarded loader never reloads table A after navigation; the last read targets B.
+    expect(fakeApi.listViews).toHaveBeenLastCalledWith(base.baseId, tableB)
+  })
+
+  it('rejects overlapping view mutations while one save is in flight', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { records } = await readyRecords()
+    const record: NamedView = { ...view }
+    fakeApi.listViews.mockResolvedValue([record])
+    await records.loadViews()
+
+    const saving = deferred<NamedView>()
+    fakeApi.saveView.mockReturnValue(saving.promise)
+    const savePromise = records.saveCurrentAsView('并发保存')
+    expect(records.savingView).toBe(true)
+
+    expect(await records.renameView(record.viewId, '另一个名字')).toBeNull()
+    expect(await records.setDefaultView(record.viewId, true)).toBeNull()
+    expect(await records.saveCurrentAsView('第二个新视图')).toBeNull()
+    expect(fakeApi.saveView).toHaveBeenCalledTimes(1)
+
+    saving.resolve(record)
+    await savePromise
+    expect(records.savingView).toBe(false)
+  })
+
+  it('never keeps activeViewId pointing at a deleted active view', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { records } = await readyRecords()
+    await records.applyView(view.viewId)
+    fakeApi.listViews.mockResolvedValue([])
+
+    await records.deleteView(view.viewId)
+
+    expect(records.activeViewId).toBeNull()
+    expect(records.filter).toEqual({ kind: 'matchAll' })
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({ filter: { kind: 'matchAll' } })
+    )
+  })
+
+  it('clears an active view removed by an external live-sync refresh', async () => {
+    fakeApi.listViews.mockResolvedValue([view])
+    const { records } = await readyRecords()
+    await records.applyView(view.viewId)
+    expect(records.activeViewId).toBe(view.viewId)
+
+    fakeApi.listViews.mockResolvedValue([])
+    await records.loadViews()
+
+    expect(records.activeViewId).toBeNull()
+  })
+})
+
+describe('records store saved-view reconciliation', () => {
+  async function readyRecords() {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  it('reconciles a default view after fields were deleted instead of breaking table entry', async () => {
+    const staleDefault: NamedView = {
+      ...view,
+      viewId: 'view_stale',
+      displayName: '旧默认视图',
+      isDefault: true,
+      config: {
+        filter: { kind: 'predicate', fieldId: 'fld_deleted', operator: 'IS_NULL' },
+        sorts: [
+          { fieldId: titleField.fieldId, direction: 'ASC' },
+          { fieldId: 'fld_deleted', direction: 'DESC' }
+        ],
+        groups: [{ fieldId: 'fld_deleted', direction: 'DESC' }],
+        hiddenFieldIds: ['fld_deleted', statusField.fieldId],
+        columnWidths: { fld_deleted: 200, [titleField.fieldId]: 240 },
+        columnSummaries: { fld_deleted: 'sum', [titleField.fieldId]: 'count_filled' }
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([staleDefault])
+
+    const { records } = await readyRecords()
+
+    expect(records.activeViewId).toBe(staleDefault.viewId)
+    expect(records.filter).toEqual({ kind: 'matchAll' })
+    expect(records.sorts).toEqual([{ fieldId: titleField.fieldId, direction: 'ASC' }])
+    expect(records.groups).toEqual([])
+    expect(records.hiddenFieldIds).toEqual([statusField.fieldId])
+    expect(records.columnWidths).toEqual({ [titleField.fieldId]: 240 })
+    expect(records.columnSummaries).toEqual({ [titleField.fieldId]: 'count_filled' })
+    expect(records.viewNotice).toContain('旧默认视图')
+    expect(records.viewNotice).toContain('fld_deleted')
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        filter: { kind: 'matchAll' },
+        sorts: [{ fieldId: titleField.fieldId, direction: 'ASC' }]
+      })
+    )
+
+    records.dismissViewNotice()
+    expect(records.viewNotice).toBeNull()
+  })
+
+  it('drops deleted sort/group/width/summary references for a manually applied view', async () => {
+    const { records } = await readyRecords()
+    const staleView: NamedView = {
+      ...view,
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [{ fieldId: 'fld_deleted', direction: 'ASC' }],
+        groups: [{ fieldId: 'fld_deleted', direction: 'ASC' }],
+        hiddenFieldIds: ['fld_deleted'],
+        columnWidths: { fld_deleted: 180 },
+        columnSummaries: { fld_deleted: 'count_all' }
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([staleView])
+    await records.loadViews()
+    await records.applyView(staleView.viewId)
+
+    expect(records.sorts).toEqual([])
+    expect(records.groups).toEqual([])
+    expect(records.hiddenFieldIds).toEqual([])
+    expect(records.columnWidths).toEqual({})
+    expect(records.columnSummaries).toEqual({})
+    expect(records.viewNotice).toBeNull()
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({ filter: { kind: 'matchAll' } })
+    )
+  })
+
+  it('reloads a configured summary when its hidden column becomes visible again', async () => {
+    fakeApi.listViews.mockResolvedValue([
+      {
+        ...view,
+        isDefault: true,
+        config: {
+          ...view.config,
+          columnSummaries: { [titleField.fieldId]: 'count_filled' }
+        }
+      }
+    ])
+    const { records } = await readyRecords()
+    expect(records.columnSummaries).toEqual({ [titleField.fieldId]: 'count_filled' })
+
+    // Hiding removes the summary from the next request, which clears the cached result.
+    await records.toggleFieldHidden(titleField.fieldId)
+    fakeApi.queryRecords.mockResolvedValue({
+      records: [record],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    await records.loadRecords()
+    expect(records.summaryResults).toEqual({})
+
+    fakeApi.queryRecords.mockResolvedValue({
+      records: [record],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: [],
+      summaries: {
+        [titleField.fieldId]: {
+          fieldId: titleField.fieldId,
+          op: 'count_filled',
+          value: 1
+        }
+      }
+    })
+    await records.toggleFieldHidden(titleField.fieldId)
+
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        summaries: [{ fieldId: titleField.fieldId, op: 'count_filled' }]
+      })
+    )
+    expect(records.summaryResults[titleField.fieldId]).toMatchObject({
+      op: 'count_filled',
+      value: 1
+    })
+  })
+
+  it('reloads summaries once when show-all-fields reveals configured columns', async () => {
+    fakeApi.listViews.mockResolvedValue([
+      {
+        ...view,
+        isDefault: true,
+        config: {
+          ...view.config,
+          hiddenFieldIds: [titleField.fieldId],
+          columnSummaries: { [titleField.fieldId]: 'count_filled' }
+        }
+      }
+    ])
+    const { records } = await readyRecords()
+    await records.loadRecords()
+    expect(records.summaryResults).toEqual({})
+    const callsBefore = fakeApi.queryRecords.mock.calls.length
+
+    await records.showAllFields()
+
+    expect(records.hiddenFieldIds).toEqual([])
+    expect(fakeApi.queryRecords.mock.calls.length).toBe(callsBefore + 1)
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        summaries: [{ fieldId: titleField.fieldId, op: 'count_filled' }]
+      })
+    )
+  })
+})
+
+describe('records store column summary limits', () => {
+  async function readyRecords() {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  it('rejects a 101st configured summary with a readable message', async () => {
+    const { records } = await readyRecords()
+    const existing: Record<string, 'count_all'> = {}
+    for (let index = 0; index < 100; index += 1) {
+      existing[`fld_${index}`] = 'count_all'
+    }
+    records.columnSummaries = existing
+
+    await records.setColumnSummary('fld_101', 'sum')
+
+    expect(Object.keys(records.columnSummaries)).toHaveLength(100)
+    expect(records.columnSummaries.fld_101).toBeUndefined()
+    expect(records.error).toContain('100')
+  })
+
+  it('defensively slices legacy oversized summary maps in the record request', async () => {
+    const { workspace, records } = await readyRecords()
+    const fields: CatalogField[] = Array.from({ length: 105 }, (_unused, index) => ({
+      ...titleField,
+      fieldId: `fld_cap_${index}`,
+      displayName: `字段 ${index}`,
+      ordinal: index
+    }))
+    workspace.schema = {
+      ...(workspace.schema as BaseSchemaSnapshot),
+      fieldsByTableId: { [table.tableId]: fields }
+    }
+    const summaries: Record<string, 'count_all'> = {}
+    for (const field of fields) {
+      summaries[field.fieldId] = 'count_all'
+    }
+    records.columnSummaries = summaries
+
+    await records.loadRecords()
+
+    const lastRequest = fakeApi.queryRecords.mock.calls.at(-1)?.[2] as RecordQueryRequest
+    expect(lastRequest.summaries).toHaveLength(100)
+  })
+})
+
+describe('records store overlapping table initialization', () => {
+  it('applies the default view when a same-table startup load overlaps an unfinished one', async () => {
+    const defaultView: NamedView = {
+      ...view,
+      viewId: 'view_default',
+      displayName: '默认视图',
+      isDefault: true,
+      config: {
+        filter: {
+          kind: 'predicate',
+          fieldId: statusField.fieldId,
+          operator: 'EQ',
+          value: { type: 'STRING', value: 'done' }
+        },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: { [titleField.fieldId]: 180 },
+        columnSummaries: { [titleField.fieldId]: 'count_filled' }
+      }
+    }
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    const firstViews = deferred<NamedView[]>()
+    // The first startup load resolves its view list last; the overlapping call uses the mock.
+    fakeApi.listViews.mockReturnValueOnce(firstViews.promise).mockResolvedValue([defaultView])
+
+    const firstLoad = records.loadForActiveTable()
+    const secondLoad = records.loadForActiveTable()
+    await secondLoad
+
+    expect(records.activeViewId).toBe(defaultView.viewId)
+    expect(records.columnWidths).toEqual({ [titleField.fieldId]: 180 })
+    expect(records.filter).toEqual(defaultView.config.filter)
+    expect(fakeApi.queryRecords).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        filter: defaultView.config.filter,
+        summaries: [{ fieldId: titleField.fieldId, op: 'count_filled' }]
+      })
+    )
+
+    firstViews.resolve([defaultView])
+    await firstLoad
+
+    // The cancelled first run must not undo the winning run's default view.
+    expect(records.activeViewId).toBe(defaultView.viewId)
+    expect(records.columnWidths).toEqual({ [titleField.fieldId]: 180 })
+  })
+})
+
+describe('records store same-table view selection races', () => {
+  const viewA: NamedView = {
+    ...view,
+    viewId: 'view_A',
+    displayName: '视图 A',
+    isDefault: false,
+    config: {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: { [titleField.fieldId]: 100 }
+    }
+  }
+  const viewB: NamedView = {
+    ...view,
+    viewId: 'view_B',
+    displayName: '视图 B',
+    isDefault: false,
+    config: {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: { [titleField.fieldId]: 200 }
+    }
+  }
+
+  async function readyWithViewA() {
+    fakeApi.listViews.mockResolvedValue([viewA, viewB])
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    await records.applyView(viewA.viewId)
+    return records
+  }
+
+  const savedViewA: NamedView = {
+    ...viewA,
+    config: { ...viewA.config, columnWidths: { [titleField.fieldId]: 150 } }
+  }
+
+  it('keeps view B selected when updateActiveView finishes after a same-table switch', async () => {
+    const records = await readyWithViewA()
+    const saving = deferred<NamedView>()
+    fakeApi.saveView.mockReturnValue(saving.promise)
+    records.setColumnWidth(titleField.fieldId, 150)
+
+    const savePromise = records.updateActiveView()
+    await records.applyView(viewB.viewId)
+    expect(records.activeViewId).toBe(viewB.viewId)
+
+    fakeApi.listViews.mockResolvedValue([savedViewA, viewB])
+    saving.resolve(savedViewA)
+    await savePromise
+
+    expect(records.activeViewId).toBe(viewB.viewId)
+    expect(records.columnWidths).toEqual({ [titleField.fieldId]: 200 })
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('keeps the default tab selected when updateActiveView finishes after switching to it', async () => {
+    const records = await readyWithViewA()
+    const saving = deferred<NamedView>()
+    fakeApi.saveView.mockReturnValue(saving.promise)
+    records.setColumnWidth(titleField.fieldId, 150)
+
+    const savePromise = records.updateActiveView()
+    await records.applyView(null)
+    expect(records.activeViewId).toBeNull()
+
+    fakeApi.listViews.mockResolvedValue([savedViewA, viewB])
+    saving.resolve(savedViewA)
+    await savePromise
+
+    expect(records.activeViewId).toBeNull()
+    expect(records.columnWidths).toEqual({})
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('keeps view B selected when saveCurrentAsView finishes after a same-table switch', async () => {
+    const records = await readyWithViewA()
+    const saving = deferred<NamedView>()
+    fakeApi.saveView.mockReturnValue(saving.promise)
+    records.setColumnWidth(titleField.fieldId, 150)
+    const savedCopy: NamedView = {
+      ...view,
+      viewId: 'view_copy',
+      displayName: 'A 副本',
+      isDefault: false,
+      config: savedViewA.config
+    }
+
+    const savePromise = records.saveCurrentAsView('A 副本')
+    await records.applyView(viewB.viewId)
+    expect(records.activeViewId).toBe(viewB.viewId)
+
+    fakeApi.listViews.mockResolvedValue([viewA, viewB, savedCopy])
+    saving.resolve(savedCopy)
+    await savePromise
+
+    expect(records.activeViewId).toBe(viewB.viewId)
+    expect(records.columnWidths).toEqual({ [titleField.fieldId]: 200 })
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('keeps the default tab selected when saveCurrentAsView finishes after switching to it', async () => {
+    const records = await readyWithViewA()
+    const saving = deferred<NamedView>()
+    fakeApi.saveView.mockReturnValue(saving.promise)
+    records.setColumnWidth(titleField.fieldId, 150)
+    const savedCopy: NamedView = {
+      ...view,
+      viewId: 'view_copy',
+      displayName: 'A 副本',
+      isDefault: false,
+      config: savedViewA.config
+    }
+
+    const savePromise = records.saveCurrentAsView('A 副本')
+    await records.applyView(null)
+    expect(records.activeViewId).toBeNull()
+
+    fakeApi.listViews.mockResolvedValue([viewA, viewB, savedCopy])
+    saving.resolve(savedCopy)
+    await savePromise
+
+    expect(records.activeViewId).toBeNull()
+    expect(records.columnWidths).toEqual({})
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+})
+
+describe('records store pending hidden-column summary refresh', () => {
+  const summaryResponse = (value: number, includeSummary = true): RecordQueryResponse => ({
+    records: [record],
+    totalCount: 1,
+    limit: 100,
+    offset: 0,
+    hasMore: false,
+    groupBuckets: [],
+    ...(includeSummary
+      ? {
+          summaries: {
+            [titleField.fieldId]: {
+              fieldId: titleField.fieldId,
+              op: 'count_filled' as const,
+              value
+            }
+          }
+        }
+      : {})
+  })
+
+  async function readyWithCachedSummary() {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    fakeApi.queryRecords.mockResolvedValueOnce(summaryResponse(3))
+    await records.setColumnSummary(titleField.fieldId, 'count_filled')
+    expect(records.summaryResults[titleField.fieldId]?.value).toBe(3)
+    await records.toggleFieldHidden(titleField.fieldId)
+    expect(records.hiddenFieldIds).toContain(titleField.fieldId)
+    return records
+  }
+
+  it('refreshes a per-column reveal even while a hidden-column query is pending', async () => {
+    const records = await readyWithCachedSummary()
+    const hiddenQuery = deferred<RecordQueryResponse>()
+    fakeApi.queryRecords.mockReturnValueOnce(hiddenQuery.promise)
+    const pendingHidden = records.loadRecords({ silent: true })
+
+    fakeApi.queryRecords.mockResolvedValueOnce(summaryResponse(7))
+    await records.toggleFieldHidden(titleField.fieldId)
+    expect(records.hiddenFieldIds).toEqual([])
+    expect(records.summaryResults[titleField.fieldId]?.value).toBe(7)
+
+    hiddenQuery.resolve(summaryResponse(0, false))
+    await pendingHidden
+
+    // The invalidated hidden-column response must not wipe the freshly revealed summary.
+    expect(records.summaryResults[titleField.fieldId]).toMatchObject({
+      op: 'count_filled',
+      value: 7
+    })
+  })
+
+  it('refreshes a bulk reveal even while a hidden-column query is pending', async () => {
+    const records = await readyWithCachedSummary()
+    const hiddenQuery = deferred<RecordQueryResponse>()
+    fakeApi.queryRecords.mockReturnValueOnce(hiddenQuery.promise)
+    const pendingHidden = records.loadRecords({ silent: true })
+    const queriesBeforeReveal = fakeApi.queryRecords.mock.calls.length
+
+    fakeApi.queryRecords.mockResolvedValueOnce(summaryResponse(9))
+    await records.showAllFields()
+    expect(records.hiddenFieldIds).toEqual([])
+    expect(fakeApi.queryRecords.mock.calls.length).toBe(queriesBeforeReveal + 1)
+    expect(records.summaryResults[titleField.fieldId]?.value).toBe(9)
+
+    hiddenQuery.resolve(summaryResponse(0, false))
+    await pendingHidden
+
+    expect(records.summaryResults[titleField.fieldId]).toMatchObject({
+      op: 'count_filled',
+      value: 9
+    })
+  })
+})
+
+describe('records store summary refresh after local edits', () => {
+  const amountField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_amount',
+    displayName: '金额',
+    fieldType: 'integer',
+    ordinal: 2,
+    definition: { type: 'integer', config: {}, nullable: true, defaultValue: null }
+  }
+  const doneField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_done',
+    displayName: '完成',
+    fieldType: 'boolean',
+    ordinal: 3,
+    definition: { type: 'boolean', config: {}, nullable: true, defaultValue: null }
+  }
+  const summarySchema: BaseSchemaSnapshot = {
+    ...schema,
+    fieldsByTableId: { [table.tableId]: [titleField, statusField, amountField, doneField] }
+  }
+  const summaryRecord: DataRecord = {
+    ...record,
+    fields: { fld_title: 'A', fld_status: 'todo', fld_amount: 1, fld_done: false }
+  }
+
+  async function readyWithSummaries() {
+    fakeApi.getBaseSchema.mockResolvedValue(JSON.parse(JSON.stringify(summarySchema)))
+    const current = { record: summaryRecord }
+    const summaryValue = { amount: 1, done: 0, filled: 1 }
+    const response = (): RecordQueryResponse => ({
+      records: [current.record],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: [],
+      summaries: {
+        [amountField.fieldId]: { fieldId: amountField.fieldId, op: 'sum', value: summaryValue.amount },
+        [doneField.fieldId]: {
+          fieldId: doneField.fieldId,
+          op: 'checked_count',
+          value: summaryValue.done
+        },
+        [titleField.fieldId]: {
+          fieldId: titleField.fieldId,
+          op: 'count_filled',
+          value: summaryValue.filled
+        }
+      }
+    })
+    fakeApi.queryRecords.mockImplementation(async () => response())
+    fakeApi.commitChangeSet.mockImplementation(
+      async (
+        _baseId: string,
+        _tableId: string,
+        request: { operations: Array<{ fields?: Record<string, unknown> }> }
+      ) => {
+        const fields = request.operations[0]?.fields ?? {}
+        current.record = {
+          ...current.record,
+          version: current.record.version + 1,
+          fields: { ...current.record.fields, ...fields }
+        }
+        return { records: [current.record], deletedRecordIds: [] }
+      }
+    )
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    records.columnSummaries = {
+      [amountField.fieldId]: 'sum',
+      [doneField.fieldId]: 'checked_count',
+      [titleField.fieldId]: 'count_filled'
+    }
+    await records.loadRecords()
+    fakeApi.queryRecords.mockClear()
+    return { records, summaryValue, response }
+  }
+
+  it('refreshes numeric, boolean and filled summaries after ordinary cell edits', async () => {
+    const { records, summaryValue, response } = await readyWithSummaries()
+    expect(records.summaryResults[amountField.fieldId]?.value).toBe(1)
+
+    // The numeric edit must issue one silent refresh; loading skeletons never appear.
+    summaryValue.amount = 2
+    const reload = deferred<RecordQueryResponse>()
+    fakeApi.queryRecords.mockReturnValueOnce(reload.promise)
+    const pendingAmountEdit = records.updateRecordCell(record.id, amountField.fieldId, 2)
+    for (let index = 0; index < 20 && fakeApi.queryRecords.mock.calls.length === 0; index += 1) {
+      await Promise.resolve()
+    }
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(records.loading).toBe(false)
+    reload.resolve(response())
+    expect(await pendingAmountEdit).toBe(true)
+    expect(records.summaryResults[amountField.fieldId]?.value).toBe(2)
+
+    // Boolean edit refreshes its checked count through the same silent path.
+    summaryValue.done = 1
+    fakeApi.queryRecords.mockClear()
+    expect(await records.updateRecordCell(record.id, doneField.fieldId, true)).toBe(true)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(records.summaryResults[doneField.fieldId]?.value).toBe(1)
+
+    // Text edit refreshes the filled count through updateRecordFields.
+    summaryValue.filled = 2
+    fakeApi.queryRecords.mockClear()
+    expect(
+      await records.updateRecordFields(record.id, { [titleField.fieldId]: 'B' })
+    ).toBe(true)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(records.summaryResults[titleField.fieldId]?.value).toBe(2)
+  })
+
+  it('does not reload when the edited column has no visible configured summary', async () => {
+    const { records } = await readyWithSummaries()
+    fakeApi.queryRecords.mockClear()
+
+    expect(await records.updateRecordCell(record.id, statusField.fieldId, 'done')).toBe(true)
+
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledTimes(1)
+    expect(fakeApi.queryRecords).not.toHaveBeenCalled()
   })
 })

@@ -53,6 +53,66 @@ export interface McpRuntimeEnvironmentHint {
   recommendedTransport: McpTransportMode
 }
 
+export type McpDiagnosticSeverity = 'ok' | 'warning' | 'error'
+
+export type McpDiagnosticFixAction = 'enable-http' | 'reinject-http' | 'reinject-stdio'
+
+export interface McpDiagnosticItem {
+  id: string
+  severity: McpDiagnosticSeverity
+  title: string
+  detail: string
+  fixAction?: McpDiagnosticFixAction
+  /** Set on client-scoped items so the UI can re-inject one client without parsing the id. */
+  agentId?: McpClientAgentId
+}
+
+export interface McpHttpProbeResult {
+  attempted: boolean
+  ok: boolean
+  url: string
+  statusCode?: number
+  latencyMs?: number
+  serverName?: string
+  error?: string
+  configuredPortDrift?: boolean
+}
+
+export interface McpStdioProbeResult {
+  command: string
+  commandResolved: boolean
+  commandPath?: string
+  args: string[]
+  scriptPath?: string
+  scriptExists?: boolean
+  ephemeralPath: boolean
+  userDataDir: string
+  userDataDirWritable: boolean
+}
+
+export interface McpClientConfigInspection {
+  agentId: McpClientAgentId
+  displayName: string
+  configPath: string
+  configFileExists: boolean
+  transport: McpTransportMode | null
+  httpUrl?: string
+  stdioCommand?: string
+  stdioArgs?: string[]
+  dataDir?: string
+  parseError?: string
+  companionDrift?: boolean
+}
+
+export interface McpDiagnosticsReport {
+  generatedAt: string
+  overall: McpDiagnosticSeverity
+  httpProbe: McpHttpProbeResult
+  stdioProbe: McpStdioProbeResult
+  clients: McpClientConfigInspection[]
+  items: McpDiagnosticItem[]
+}
+
 export interface RuntimeStatusSnapshot {
   version: string
   pid: number

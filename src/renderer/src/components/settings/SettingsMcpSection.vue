@@ -3,6 +3,12 @@ import { computed, ref } from 'vue'
 import type {
   DetectedMcpClientStatus,
   McpClientAgentId,
+  McpDiagnosticFixAction,
+  McpDiagnosticItem,
+  McpDiagnosticSeverity,
+  McpDiagnosticsReport,
+  McpHttpProbeResult,
+  McpStdioProbeResult,
   McpTransportMode,
   RuntimeStatusSnapshot,
 } from '@shared/runtime-config/access-config-types'
@@ -22,6 +28,8 @@ const emit = defineEmits<{ refreshed: [status: RuntimeStatusSnapshot] }>()
 
 const busyAgent = ref<string | null>(null)
 const configBusy = ref(false)
+const diagnosticsBusy = ref(false)
+const diagnosticsReport = ref<McpDiagnosticsReport | null>(null)
 const error = ref<string | null>(null)
 const notice = ref<string | null>(null)
 const codeTab = ref<'stdio' | 'http'>('stdio')
@@ -221,6 +229,140 @@ async function refreshStatus(): Promise<void> {
     emit('refreshed', await runtimeApi.getRuntimeStatus())
   } catch (cause) {
     error.value = readableJimoErrorMessage(cause)
+  }
+}
+
+const OVERALL_DIAGNOSTIC_LABELS: Record<McpDiagnosticSeverity, string> = {
+  ok: '正常',
+  warning: '有警告',
+  error: '发现异常'
+}
+
+const ITEM_DIAGNOSTIC_LABELS: Record<McpDiagnosticSeverity, string> = {
+  ok: '正常',
+  warning: '警告',
+  error: '异常'
+}
+
+function diagnosticOverallLabel(severity: McpDiagnosticSeverity): string {
+  return OVERALL_DIAGNOSTIC_LABELS[severity]
+}
+
+function diagnosticSeverityLabel(severity: McpDiagnosticSeverity): string {
+  return ITEM_DIAGNOSTIC_LABELS[severity]
+}
+
+function formatDiagnosticsTimestamp(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) {
+    return value
+  }
+  return new Intl.DateTimeFormat('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(date)
+}
+
+function httpProbeSummary(probe: McpHttpProbeResult): string {
+  if (!probe.attempted) {
+    return probe.error?.includes('disabled') ? '未启用' : '未探测'
+  }
+  return probe.ok
+    ? `可访问 · ${probe.latencyMs ?? 0}ms`
+    : `不可访问 · ${probe.error ?? '未知错误'}`
+}
+
+function stdioProbeSummary(probe: McpStdioProbeResult): string {
+  const issues: string[] = []
+  if (!probe.commandResolved) {
+    issues.push('命令未找到')
+  }
+  if (probe.scriptExists === false) {
+    issues.push('CLI 脚本缺失')
+  }
+  if (probe.ephemeralPath) {
+    issues.push('临时挂载路径')
+  }
+  if (!probe.userDataDirWritable) {
+    issues.push('数据目录不可写')
+  }
+  return issues.length > 0 ? issues.join(' · ') : '可执行 · 数据目录可写'
+}
+
+function diagnosticFixLabel(item: McpDiagnosticItem): string {
+  const action: McpDiagnosticFixAction | undefined = item.fixAction
+  if (action === 'enable-http') {
+    return '启用 HTTP 端点'
+  }
+  if (action === 'reinject-http') {
+    return item.agentId ? '重新注入 HTTP' : '切换至 HTTP 模式'
+  }
+  if (action === 'reinject-stdio') {
+    return item.agentId ? '重新注入 stdio' : '刷新状态'
+  }
+  return '修复'
+}
+
+async function collectDiagnostics(): Promise<void> {
+  diagnosticsReport.value = await runtimeApi.diagnoseMcpSetup()
+}
+
+async function runDiagnostics(): Promise<void> {
+  if (remoteView.value || diagnosticsBusy.value) {
+    return
+  }
+  diagnosticsBusy.value = true
+  error.value = null
+  try {
+    await collectDiagnostics()
+    if (diagnosticsReport.value) {
+      notice.value = `自检完成：${diagnosticOverallLabel(diagnosticsReport.value.overall)}`
+    }
+  } catch (cause) {
+    error.value = readableJimoErrorMessage(cause)
+  } finally {
+    diagnosticsBusy.value = false
+  }
+}
+
+async function applyDiagnosticFix(item: McpDiagnosticItem): Promise<void> {
+  if (remoteView.value || diagnosticsBusy.value || !item.fixAction) {
+    return
+  }
+  diagnosticsBusy.value = true
+  error.value = null
+  try {
+    if (item.fixAction === 'enable-http') {
+      emit('refreshed', await runtimeApi.updateAccessConfig({ mcpHttpEnabled: true }))
+      notice.value = 'Streamable HTTP MCP 端点已启用'
+    } else if (item.agentId) {
+      const transport: McpTransportMode =
+        item.fixAction === 'reinject-http' ? 'http' : 'stdio'
+      await runtimeApi.injectMcpClientConfig(item.agentId, transport)
+      emit('refreshed', await runtimeApi.getRuntimeStatus())
+      selectedTransport.value = transport
+      notice.value = `${item.agentId} 已重新注入 ${
+        transport === 'http' ? 'HTTP' : 'stdio'
+      } 配置`
+    } else if (item.fixAction === 'reinject-http') {
+      // Never bulk-rewrite every client on an unscoped global warning.
+      selectTransport('http')
+      codeTab.value = 'http'
+      notice.value = '已切换至 HTTP 模式，请选择需要重新注入的客户端'
+      return
+    } else {
+      await refreshStatus()
+      notice.value = '运行状态已刷新'
+    }
+    await collectDiagnostics()
+  } catch (cause) {
+    error.value = readableJimoErrorMessage(cause)
+  } finally {
+    diagnosticsBusy.value = false
   }
 }
 
@@ -424,6 +566,86 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
         label="未检测到本机客户端"
         description="安装任意支持 MCP 的 AI 客户端后重新打开设置即可"
       />
+    </div>
+  </SettingsGroup>
+
+  <SettingsGroup
+    group-id="settings-group-mcp-diagnostics"
+    title="连接与配置自检"
+    description="一键检测 HTTP /mcp 握手、stdio 运行时与本机客户端配置漂移"
+  >
+    <SettingsRow
+      row-id="setting-mcp-diagnostics-run"
+      label="一键自检"
+      :description="
+        remoteView
+          ? '本机回环专用诊断，局域网访问时无法探测本机 MCP 与客户端配置'
+          : '检测 HTTP 握手耗时、stdio 可执行路径及已安装客户端的配置漂移'
+      "
+    >
+      <template #control>
+        <button
+          type="button"
+          class="settings-action"
+          :disabled="remoteView || diagnosticsBusy"
+          aria-label="一键自检 MCP 连接与配置"
+          @click="runDiagnostics"
+        >
+          {{ diagnosticsBusy ? '自检中…' : '一键自检' }}
+        </button>
+      </template>
+    </SettingsRow>
+
+    <div v-if="diagnosticsReport" class="diagnostics-result" data-settings-row>
+      <div class="diagnostics-overview">
+        <span
+          class="status-pill diagnostics-overall"
+          :data-severity="diagnosticsReport.overall"
+        >
+          <span class="status-dot" aria-hidden="true" />
+          {{ diagnosticOverallLabel(diagnosticsReport.overall) }}
+        </span>
+        <span class="diagnostics-timestamp">
+          {{ formatDiagnosticsTimestamp(diagnosticsReport.generatedAt) }}
+        </span>
+      </div>
+      <dl class="diagnostics-probes">
+        <div class="diagnostics-probe">
+          <dt>HTTP 握手</dt>
+          <dd>{{ httpProbeSummary(diagnosticsReport.httpProbe) }}</dd>
+        </div>
+        <div class="diagnostics-probe">
+          <dt>stdio 运行时</dt>
+          <dd>{{ stdioProbeSummary(diagnosticsReport.stdioProbe) }}</dd>
+        </div>
+      </dl>
+      <ul class="diagnostics-items">
+        <li
+          v-for="item in diagnosticsReport.items"
+          :key="item.id"
+          class="diagnostics-item"
+          :data-severity="item.severity"
+        >
+          <span class="diagnostics-severity" :data-severity="item.severity">
+            <span class="diagnostics-dot" aria-hidden="true" />
+            {{ diagnosticSeverityLabel(item.severity) }}
+          </span>
+          <div class="diagnostics-item-body">
+            <strong class="diagnostics-item-title">{{ item.title }}</strong>
+            <span class="diagnostics-item-detail">{{ item.detail }}</span>
+          </div>
+          <button
+            v-if="item.fixAction"
+            type="button"
+            class="settings-action diagnostics-fix"
+            :disabled="remoteView || diagnosticsBusy"
+            :aria-label="`${diagnosticFixLabel(item)}：${item.title}`"
+            @click="applyDiagnosticFix(item)"
+          >
+            {{ diagnosticFixLabel(item) }}
+          </button>
+        </li>
+      </ul>
     </div>
   </SettingsGroup>
 
@@ -646,6 +868,152 @@ async function toggleHttp(value: boolean | string | number): Promise<void> {
   display: flex;
   align-items: center;
   padding-block: 10px;
+}
+
+.diagnostics-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 0;
+}
+
+.diagnostics-overview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.diagnostics-timestamp {
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-pill.diagnostics-overall[data-severity='ok'] {
+  border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
+  background: var(--jt-success-bg);
+  color: var(--jt-success-strong);
+}
+
+.status-pill.diagnostics-overall[data-severity='warning'] {
+  border-color: var(--jt-warning-border);
+  background: var(--jt-warning-bg);
+  color: var(--jt-warning-strong);
+}
+
+.status-pill.diagnostics-overall[data-severity='error'] {
+  border-color: var(--jt-danger-border);
+  background: var(--jt-danger-bg);
+  color: var(--jt-danger);
+}
+
+.diagnostics-probes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+}
+
+.diagnostics-probe {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.diagnostics-probe dt {
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+}
+
+.diagnostics-probe dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.diagnostics-items {
+  display: flex;
+  flex-direction: column;
+  margin: 4px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+  list-style: none;
+}
+
+.diagnostics-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.diagnostics-item-body {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.diagnostics-item-title {
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.diagnostics-item-detail {
+  overflow-wrap: anywhere;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.diagnostics-severity {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--jt-radius-round);
+  color: var(--muted-foreground);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.diagnostics-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.diagnostics-severity[data-severity='ok'] {
+  border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
+  background: var(--jt-success-bg);
+  color: var(--jt-success-strong);
+}
+
+.diagnostics-severity[data-severity='warning'] {
+  border-color: var(--jt-warning-border);
+  background: var(--jt-warning-bg);
+  color: var(--jt-warning-strong);
+}
+
+.diagnostics-severity[data-severity='error'] {
+  border-color: var(--jt-danger-border);
+  background: var(--jt-danger-bg);
+  color: var(--jt-danger);
+}
+
+.diagnostics-fix {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
 }
 
 .settings-action {

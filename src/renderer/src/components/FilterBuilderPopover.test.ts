@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import type { CatalogField, FieldDefinition, FieldType } from '@shared/catalog/catalog-types'
+import type { QueryFilterNode } from '@shared/query-dsl/query-dsl-types'
 import FilterBuilderPopover from './FilterBuilderPopover.vue'
 
 const now = '2026-01-01T00:00:00.000Z'
@@ -110,13 +111,13 @@ const InputStub = defineComponent({
   }
 })
 
-function mountFilter() {
+function mountFilter(filter: QueryFilterNode = { kind: 'matchAll' }) {
   const update = vi.fn()
   const wrapper = mount(FilterBuilderPopover, {
     attrs: { onUpdate: update },
     props: {
       fields: [nameField, createdField, qtyField, roleField],
-      filter: { kind: 'matchAll' as const }
+      filter
     },
     global: {
       components: {
@@ -206,6 +207,137 @@ describe('FilterBuilderPopover compact controls', () => {
     const { wrapper, update } = mountFilter()
     await buttonByText(wrapper, '+ 条件').trigger('click')
     await buttonByText(wrapper, '清空').trigger('click')
+    expect(update).toHaveBeenLastCalledWith({ kind: 'matchAll' })
+    wrapper.unmount()
+  })
+})
+
+const nestedOrGroup: QueryFilterNode = {
+  kind: 'or',
+  children: [
+    {
+      kind: 'predicate',
+      fieldId: roleField.fieldId,
+      operator: 'EQ',
+      value: { type: 'STRING', value: 'decision' }
+    },
+    {
+      kind: 'predicate',
+      fieldId: qtyField.fieldId,
+      operator: 'GT',
+      value: { type: 'INTEGER', value: 5 }
+    }
+  ]
+}
+
+const mixedNestedFilter: QueryFilterNode = {
+  kind: 'and',
+  children: [
+    {
+      kind: 'predicate',
+      fieldId: nameField.fieldId,
+      operator: 'CONTAINS',
+      value: { type: 'STRING', value: 'Alpha' }
+    },
+    nestedOrGroup
+  ]
+}
+
+describe('FilterBuilderPopover nested group preservation', () => {
+  it('shows a readable preserved-group block and never claims match-all', () => {
+    const { wrapper } = mountFilter(mixedNestedFilter)
+    const block = wrapper.find('.preserved-groups')
+    expect(block.exists()).toBe(true)
+    expect(block.text()).toContain('已保留的嵌套条件组')
+    expect(block.text()).toContain('修改上方条件不会覆盖这些组合')
+    expect(block.find('.preserved-group-summary').text()).toContain(
+      '决策角色 等于 决策者'
+    )
+    expect(block.find('.preserved-group-summary').text()).toContain('工龄 大于 5')
+    expect(wrapper.find('.jt-popover-empty').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps nested groups intact when a top-level condition is edited', async () => {
+    const { wrapper, update } = mountFilter(mixedNestedFilter)
+    await buttonByText(wrapper, '+ 条件').trigger('click')
+    const inputs = wrapper.findAll('input.filter-text-input')
+    await inputs.at(-1)?.setValue('Beta')
+    await buttonByText(wrapper, '应用筛选').trigger('click')
+
+    const payload = update.mock.calls.at(-1)?.[0] as QueryFilterNode
+    expect(payload.kind).toBe('and')
+    if (payload.kind !== 'and') {
+      throw new Error('expected an and group')
+    }
+    expect(payload.children).toHaveLength(3)
+    // Untouched children keep their original slots; the newly added condition appends last.
+    expect(payload.children[1]).toEqual(nestedOrGroup)
+    expect(payload.children[0]).toMatchObject({
+      fieldId: nameField.fieldId,
+      operator: 'CONTAINS'
+    })
+    expect(payload.children[2]).toMatchObject({
+      fieldId: nameField.fieldId,
+      operator: 'EQ',
+      value: { type: 'STRING', value: 'Beta' }
+    })
+    wrapper.unmount()
+  })
+
+  it('round-trips a single-child wrapper losslessly on unchanged Apply', async () => {
+    const onlyNested: QueryFilterNode = {
+      kind: 'and',
+      children: [nestedOrGroup]
+    }
+    const { wrapper, update } = mountFilter(onlyNested)
+    await buttonByText(wrapper, '应用筛选').trigger('click')
+
+    expect(update).toHaveBeenLastCalledWith(onlyNested)
+    wrapper.unmount()
+  })
+
+  it('never widens a saved empty OR (matches nothing) into match-all', async () => {
+    const emptyOr: QueryFilterNode = { kind: 'or', children: [] }
+    const { wrapper, update } = mountFilter(emptyOr)
+
+    expect(wrapper.find('.jt-popover-empty').text()).toContain('匹配不到记录')
+
+    await buttonByText(wrapper, '应用筛选').trigger('click')
+    expect(update).toHaveBeenLastCalledWith({ kind: 'or', children: [] })
+
+    // Removing nothing is still unchanged; only the explicit 清空 action may emit matchAll.
+    await buttonByText(wrapper, '清空').trigger('click')
+    expect(update).toHaveBeenLastCalledWith({ kind: 'matchAll' })
+    wrapper.unmount()
+  })
+
+  it('keeps matchAll children and empty nested groups on apply', async () => {
+    const emptyAnd: QueryFilterNode = { kind: 'and', children: [] }
+    const matchAllChild: QueryFilterNode = { kind: 'matchAll' }
+    const filter: QueryFilterNode = {
+      kind: 'or',
+      children: [matchAllChild, emptyAnd]
+    }
+    const { wrapper, update } = mountFilter(filter)
+    expect(wrapper.find('.preserved-groups').text()).toContain('匹配全部记录')
+
+    await buttonByText(wrapper, '应用筛选').trigger('click')
+    expect(update).toHaveBeenLastCalledWith(filter)
+    wrapper.unmount()
+  })
+
+  it('removes one preserved group explicitly and clears to matchAll', async () => {
+    const onlyNested: QueryFilterNode = {
+      kind: 'and',
+      children: [nestedOrGroup]
+    }
+    const { wrapper, update } = mountFilter(onlyNested)
+    await wrapper
+      .find('button[aria-label="移除嵌套条件组 1"]')
+      .trigger('click')
+    expect(wrapper.find('.preserved-groups').exists()).toBe(false)
+    await buttonByText(wrapper, '应用筛选').trigger('click')
     expect(update).toHaveBeenLastCalledWith({ kind: 'matchAll' })
     wrapper.unmount()
   })

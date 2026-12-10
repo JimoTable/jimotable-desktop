@@ -5,6 +5,7 @@ import { defineComponent, h, nextTick } from 'vue'
 import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance/appearance-settings-types'
 import type {
   DetectedMcpClientStatus,
+  McpDiagnosticsReport,
   RuntimeStatusSnapshot,
 } from '@shared/runtime-config/access-config-types'
 import { presetsForBase } from '../../appearance/theme-preset-catalog'
@@ -20,6 +21,7 @@ const { fakeApi } = vi.hoisted(() => ({
     updateAccessConfig: vi.fn(),
     injectMcpClientConfig: vi.fn(),
     removeMcpClientConfig: vi.fn(),
+    diagnoseMcpSetup: vi.fn(),
     exportWorkspaceBackup: vi.fn(),
     importWorkspaceBackup: vi.fn(),
   },
@@ -144,6 +146,40 @@ const components = {
   'a-switch': SwitchStub,
   'a-modal': ModalStub,
   'a-input': InputStub,
+}
+
+function diagnosticsReport(
+  overrides: Partial<McpDiagnosticsReport> = {}
+): McpDiagnosticsReport {
+  return {
+    generatedAt: '2026-01-01T00:00:00.000Z',
+    overall: 'ok',
+    httpProbe: {
+      attempted: true,
+      ok: true,
+      url: 'http://127.0.0.1:18420/mcp',
+      latencyMs: 42,
+      serverName: 'jimotable',
+    },
+    stdioProbe: {
+      command: 'jimotable',
+      commandResolved: true,
+      args: ['mcp'],
+      ephemeralPath: false,
+      userDataDir: '/tmp/jimo',
+      userDataDirWritable: true,
+    },
+    clients: [],
+    items: [
+      {
+        id: 'http-probe',
+        severity: 'ok',
+        title: 'HTTP MCP 握手正常',
+        detail: 'http://127.0.0.1:18420/mcp 返回 jimotable，耗时 42ms。',
+      },
+    ],
+    ...overrides,
+  }
 }
 
 function mcpClientsFixture(): DetectedMcpClientStatus[] {
@@ -281,6 +317,7 @@ beforeEach(() => {
   fakeApi.updateAccessConfig.mockResolvedValue(statusSnapshot())
   fakeApi.injectMcpClientConfig.mockResolvedValue({ ok: true })
   fakeApi.removeMcpClientConfig.mockResolvedValue({ ok: true })
+  fakeApi.diagnoseMcpSetup.mockResolvedValue(diagnosticsReport())
 })
 
 describe('SettingsView', () => {
@@ -1151,6 +1188,203 @@ describe('SettingsView', () => {
       .find((item) => item.text().includes('局域网'))
     expect(banner).toBeDefined()
     expect(banner?.text()).toContain('仅允许在本机客户端中调整')
+    wrapper.unmount()
+  })
+})
+
+describe('SettingsView MCP diagnostics', () => {
+  async function openMcp(wrapper: VueWrapper): Promise<void> {
+    await navItem(wrapper, SECTION_NAV_LABELS.mcp).trigger('click')
+    await nextTick()
+  }
+
+  it('runs one-click diagnostics and renders status, probes and items', async () => {
+    fakeApi.diagnoseMcpSetup.mockResolvedValue(
+      diagnosticsReport({
+        overall: 'warning',
+        items: [
+          {
+            id: 'http-probe',
+            severity: 'ok',
+            title: 'HTTP MCP 握手正常',
+            detail: '握手耗时 42ms。',
+          },
+          {
+            id: 'client:cursor:http-url',
+            severity: 'warning',
+            title: 'Cursor HTTP 地址漂移',
+            detail: '配置为 http://127.0.0.1:19999/mcp。',
+            fixAction: 'reinject-http',
+            agentId: 'cursor',
+          },
+          {
+            id: 'http-disabled',
+            severity: 'warning',
+            title: 'Streamable HTTP MCP 未启用',
+            detail: '当前仅提供 stdio 接入。',
+            fixAction: 'enable-http',
+          },
+        ],
+      })
+    )
+    const { wrapper } = mountView()
+    await openMcp(wrapper)
+
+    const run = wrapper.find(
+      'button[aria-label="一键自检 MCP 连接与配置"]'
+    )
+    expect(run.exists()).toBe(true)
+    await run.trigger('click')
+    await flushPromises()
+
+    expect(fakeApi.diagnoseMcpSetup).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.diagnostics-overall').text()).toBe('有警告')
+    expect(wrapper.find('.diagnostics-timestamp').text()).not.toBe('')
+    expect(wrapper.find('.diagnostics-probes').text()).toContain('可访问 · 42ms')
+    expect(wrapper.find('.diagnostics-probes').text()).toContain(
+      '可执行 · 数据目录可写'
+    )
+    expect(wrapper.findAll('.diagnostics-item')).toHaveLength(3)
+    expect(wrapper.find('.diagnostics-item[data-severity="ok"]').exists()).toBe(
+      true
+    )
+    expect(
+      wrapper.find('.diagnostics-item[data-severity="warning"]').exists()
+    ).toBe(true)
+    expect(
+      wrapper.find('button[aria-label="重新注入 HTTP：Cursor HTTP 地址漂移"]').exists()
+    ).toBe(true)
+    expect(
+      wrapper
+        .find('button[aria-label="启用 HTTP 端点：Streamable HTTP MCP 未启用"]')
+        .exists()
+    ).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('enables HTTP from an inline fix and re-runs diagnostics', async () => {
+    fakeApi.diagnoseMcpSetup
+      .mockResolvedValueOnce(
+        diagnosticsReport({
+          overall: 'warning',
+          items: [
+            {
+              id: 'http-disabled',
+              severity: 'warning',
+              title: 'Streamable HTTP MCP 未启用',
+              detail: '当前仅提供 stdio 接入。',
+              fixAction: 'enable-http',
+            },
+          ],
+        })
+      )
+      .mockResolvedValueOnce(diagnosticsReport())
+    const { wrapper } = mountView()
+    await openMcp(wrapper)
+    await wrapper
+      .find('button[aria-label="一键自检 MCP 连接与配置"]')
+      .trigger('click')
+    await flushPromises()
+
+    await wrapper
+      .find('button[aria-label="启用 HTTP 端点：Streamable HTTP MCP 未启用"]')
+      .trigger('click')
+    await flushPromises()
+
+    expect(fakeApi.updateAccessConfig).toHaveBeenCalledWith({
+      mcpHttpEnabled: true,
+    })
+    expect(fakeApi.diagnoseMcpSetup).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.diagnostics-overall').text()).toBe('正常')
+    wrapper.unmount()
+  })
+
+  it('re-injects a single scoped client and re-runs diagnostics', async () => {
+    fakeApi.diagnoseMcpSetup
+      .mockResolvedValueOnce(
+        diagnosticsReport({
+          overall: 'warning',
+          items: [
+            {
+              id: 'client:cursor:http-url',
+              severity: 'warning',
+              title: 'Cursor HTTP 地址漂移',
+              detail: '配置为 http://127.0.0.1:19999/mcp。',
+              fixAction: 'reinject-http',
+              agentId: 'cursor',
+            },
+          ],
+        })
+      )
+      .mockResolvedValueOnce(diagnosticsReport())
+    const { wrapper } = mountView()
+    await openMcp(wrapper)
+    await wrapper
+      .find('button[aria-label="一键自检 MCP 连接与配置"]')
+      .trigger('click')
+    await flushPromises()
+
+    await wrapper
+      .find('button[aria-label="重新注入 HTTP：Cursor HTTP 地址漂移"]')
+      .trigger('click')
+    await flushPromises()
+
+    expect(fakeApi.injectMcpClientConfig).toHaveBeenCalledWith('cursor', 'http')
+    expect(fakeApi.getRuntimeStatus).toHaveBeenCalled()
+    expect(fakeApi.diagnoseMcpSetup).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('guides to HTTP mode instead of bulk-mutating clients for unscoped fixes', async () => {
+    fakeApi.diagnoseMcpSetup.mockResolvedValue(
+      diagnosticsReport({
+        overall: 'warning',
+        items: [
+          {
+            id: 'http-port-drift',
+            severity: 'warning',
+            title: '配置端口与实际监听端口不一致',
+            detail: '配置端口 18420，实际监听 18421。',
+            fixAction: 'reinject-http',
+          },
+        ],
+      })
+    )
+    const { wrapper } = mountView()
+    await openMcp(wrapper)
+    await wrapper
+      .find('button[aria-label="一键自检 MCP 连接与配置"]')
+      .trigger('click')
+    await flushPromises()
+
+    const fix = wrapper.find(
+      'button[aria-label="切换至 HTTP 模式：配置端口与实际监听端口不一致"]'
+    )
+    expect(fix.exists()).toBe(true)
+    await fix.trigger('click')
+    await flushPromises()
+
+    expect(fakeApi.injectMcpClientConfig).not.toHaveBeenCalled()
+    expect(wrapper.find('.section-banner.success').text()).toContain(
+      '已切换至 HTTP 模式'
+    )
+    wrapper.unmount()
+  })
+
+  it('disables one-click diagnostics on the remote LAN view', async () => {
+    const { wrapper } = mountView({
+      runtimeStatus: statusSnapshot({ userDataDir: '' }),
+    })
+    await openMcp(wrapper)
+
+    const run = wrapper.find(
+      'button[aria-label="一键自检 MCP 连接与配置"]'
+    )
+    expect(run.attributes('disabled')).toBeDefined()
+    await run.trigger('click')
+    await flushPromises()
+    expect(fakeApi.diagnoseMcpSetup).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('本机回环专用诊断')
     wrapper.unmount()
   })
 })

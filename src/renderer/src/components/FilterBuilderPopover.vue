@@ -10,6 +10,15 @@ import {
   operatorNeedsValue,
   operatorsForField
 } from '../query/field-query-value'
+import {
+  composeFilterFromEditor,
+  decomposeFilterForEditor,
+  filterOperatorLabel,
+  summarizeFilterNode,
+  type FilterChildSlot,
+  type FilterPredicateNode,
+  type FilterRootKind
+} from '../query/filter-tree-model'
 
 interface DraftCondition {
   id: number
@@ -29,7 +38,12 @@ const emit = defineEmits<{ update: [filter: QueryFilterNode] }>()
 
 const visible = ref(false)
 const logic = ref<'AND' | 'OR'>('AND')
+// The stored root shape, so an untouched Apply never widens `or([])` into `matchAll`.
+const rootKind = ref<FilterRootKind>('matchAll')
 const conditions = ref<DraftCondition[]>([])
+// Nested groups (even empty ones) and matchAll children the flat editor cannot render.
+const preservedNodes = ref<QueryFilterNode[]>([])
+const childOrder = ref<FilterChildSlot[]>([])
 const error = ref<string | null>(null)
 
 const logicOptions = [
@@ -53,61 +67,31 @@ function newCondition(fieldId = props.fields[0]?.fieldId ?? ''): DraftCondition 
   }
 }
 
-function parseFilter(filter: QueryFilterNode): void {
-  if (filter.kind === 'matchAll') {
-    conditions.value = []
-    logic.value = 'AND'
-    return
+function draftFromPredicate(child: FilterPredicateNode): DraftCondition {
+  conditionSeed += 1
+  const raw = child.value?.value
+  return {
+    id: conditionSeed,
+    fieldId: child.fieldId,
+    operator: child.operator,
+    value:
+      raw === undefined || raw === null
+        ? ''
+        : Array.isArray(raw)
+          ? raw.join(', ')
+          : typeof raw === 'object'
+            ? JSON.stringify(raw)
+            : String(raw)
   }
-  if (filter.kind === 'predicate') {
-    constraintsFromPredicates([filter])
-    return
-  }
-  logic.value = filter.kind === 'or' ? 'OR' : 'AND'
-  conditions.value = filter.children
-    .filter(
-      (child): child is Extract<QueryFilterNode, { kind: 'predicate' }> =>
-        child.kind === 'predicate'
-    )
-    .map((child) => {
-      conditionSeed += 1
-      const raw = child.value?.value
-      return {
-        id: conditionSeed,
-        fieldId: child.fieldId,
-        operator: child.operator,
-        value:
-          raw === undefined || raw === null
-            ? ''
-            : Array.isArray(raw)
-              ? raw.join(', ')
-              : typeof raw === 'object'
-                ? JSON.stringify(raw)
-                : String(raw)
-      }
-    })
 }
 
-function constraintsFromPredicates(
-  predicates: Array<Extract<QueryFilterNode, { kind: 'predicate' }>>
-): void {
-  conditions.value = predicates.map((child) => {
-    conditionSeed += 1
-    const raw = child.value?.value
-    return {
-      id: conditionSeed,
-      fieldId: child.fieldId,
-      operator: child.operator,
-      value:
-        raw === undefined || raw === null
-          ? ''
-          : Array.isArray(raw)
-            ? raw.join(', ')
-            : typeof raw === 'object'
-              ? JSON.stringify(raw)
-              : String(raw)
-    }
-  })
+function parseFilter(filter: QueryFilterNode): void {
+  const model = decomposeFilterForEditor(filter)
+  logic.value = model.logic
+  rootKind.value = model.rootKind
+  preservedNodes.value = model.preservedNodes
+  childOrder.value = model.childOrder
+  conditions.value = model.predicates.map(draftFromPredicate)
 }
 
 watch(
@@ -154,27 +138,11 @@ function operatorOptions(condition: DraftCondition) {
     return []
   }
   return operatorsForField(field).map((operator) => ({
-    label: operatorLabel(operator),
+    label: filterOperatorLabel(operator),
     value: operator
   }))
 }
 
-function operatorLabel(operator: QueryOperator): string {
-  const labels: Record<QueryOperator, string> = {
-    EQ: '等于',
-    NE: '不等于',
-    LT: '小于',
-    LTE: '小于等于',
-    GT: '大于',
-    GTE: '大于等于',
-    IS_NULL: '为空',
-    IS_NOT_NULL: '不为空',
-    CONTAINS: '包含',
-    STARTS_WITH: '开头是',
-    ENDS_WITH: '结尾是'
-  }
-  return labels[operator]
-}
 
 function conditionField(condition: DraftCondition): CatalogField | undefined {
   return fieldById.value.get(condition.fieldId)
@@ -227,11 +195,6 @@ function selectOptions(condition: DraftCondition) {
 function apply(): void {
   try {
     error.value = null
-    if (conditions.value.length === 0) {
-      emit('update', { kind: 'matchAll' })
-      visible.value = false
-      return
-    }
     const predicates = conditions.value.map((condition) => {
       const field = fieldById.value.get(condition.fieldId)
       if (!field) {
@@ -247,13 +210,13 @@ function apply(): void {
         ...(typed ? { value: typed } : {})
       }
     })
-    const combined: QueryFilterNode =
-      predicates.length === 1
-        ? (predicates[0] as QueryFilterNode)
-        : {
-            kind: logic.value === 'AND' ? 'and' : 'or',
-            children: predicates
-          }
+    const combined = composeFilterFromEditor(
+      logic.value,
+      predicates,
+      preservedNodes.value,
+      rootKind.value,
+      childOrder.value
+    )
     emit('update', combined)
     visible.value = false
   } catch (cause) {
@@ -261,8 +224,35 @@ function apply(): void {
   }
 }
 
+function removePreservedNode(index: number): void {
+  preservedNodes.value = preservedNodes.value.filter(
+    (_node, nodeIndex) => nodeIndex !== index
+  )
+  // Removing the last node is an explicit user action, so an empty editor may fall back to
+  // match-all instead of keeping a now-unintended empty AND wrapper.
+  if (conditions.value.length === 0 && preservedNodes.value.length === 0) {
+    rootKind.value = 'matchAll'
+  }
+}
+
+function summarizeNode(node: QueryFilterNode): string {
+  return summarizeFilterNode(node, fieldById.value)
+}
+
+const emptyFilterHint = computed(() => {
+  if (rootKind.value === 'or') {
+    return '当前是空 OR 组（匹配不到记录）。添加条件后会按 OR 组合。'
+  }
+  if (rootKind.value === 'and') {
+    return '当前是空 AND 组（匹配全部记录）。'
+  }
+  return '还没有筛选条件。匹配全部记录。'
+})
+
 function clearAll(): void {
   conditions.value = []
+  preservedNodes.value = []
+  rootKind.value = 'matchAll'
   emit('update', { kind: 'matchAll' })
   visible.value = false
 }
@@ -302,10 +292,13 @@ function clearAll(): void {
           </div>
         </header>
 
-        <p v-if="conditions.length === 0" class="jt-popover-empty">
-          还没有筛选条件。匹配全部记录。
+        <p
+          v-if="conditions.length === 0 && preservedNodes.length === 0"
+          class="jt-popover-empty"
+        >
+          {{ emptyFilterHint }}
         </p>
-        <div v-else class="condition-list">
+        <div v-if="conditions.length > 0" class="condition-list">
           <div v-for="condition in conditions" :key="condition.id" class="condition-row">
             <a-select
               v-model="condition.fieldId"
@@ -371,6 +364,33 @@ function clearAll(): void {
           </div>
         </div>
 
+        <section v-if="preservedNodes.length > 0" class="preserved-groups">
+          <header class="preserved-groups-header">
+            <strong class="preserved-groups-title">已保留的嵌套条件组</strong>
+            <span class="preserved-groups-note">
+              由高级筛选或 MCP 创建（含空 AND/OR 组与“匹配全部”节点）；修改上方条件不会覆盖这些组合。
+            </span>
+          </header>
+          <ul class="preserved-group-list">
+            <li
+              v-for="(node, nodeIndex) in preservedNodes"
+              :key="nodeIndex"
+              class="preserved-group-row"
+            >
+              <span class="preserved-group-summary">{{ summarizeNode(node) }}</span>
+              <button
+                type="button"
+                class="jt-icon-button"
+                :aria-label="`移除嵌套条件组 ${nodeIndex + 1}`"
+                title="移除该嵌套条件组"
+                @click="removePreservedNode(nodeIndex)"
+              >
+                ×
+              </button>
+            </li>
+          </ul>
+        </section>
+
         <p v-if="error" class="filter-error">{{ error }}</p>
         <footer class="jt-popover-footer">
           <button type="button" class="jt-ghost-button" @click="addCondition">
@@ -409,6 +429,61 @@ function clearAll(): void {
 
 .filter-value-empty {
   display: block;
+}
+
+.preserved-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--jt-radius-sm);
+  background: color-mix(in srgb, var(--foreground) 3%, var(--background));
+}
+
+.preserved-groups-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.preserved-groups-title {
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+.preserved-groups-note {
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.preserved-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.preserved-group-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.preserved-group-summary {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-family: var(--jt-font-mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .filter-error {

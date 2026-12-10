@@ -18,6 +18,7 @@ import {
   MCP_CLIENT_AGENTS,
   type DetectedMcpClientStatus,
   type McpClientAgentId,
+  type McpClientConfigInspection,
   type McpTransportMode
 } from '@shared/runtime-config/access-config-types'
 import { getMcpClientCatalogEntry } from '@shared/runtime-config/mcp-client-catalog'
@@ -25,6 +26,7 @@ import { assertValidCodexToml, decodeTomlBasicString } from './codex-toml-config
 import {
   detectJimotableDshTransport,
   hasJimotableDshPatch,
+  readJimotableDshConfig,
   removeJimotableDshPatch,
   upsertJimotableDshPatch
 } from './dsh-yaml-patch-editor'
@@ -511,23 +513,18 @@ function detectJsonEntryTransport(entry: unknown): McpTransportMode | undefined 
 /** Walks only the `[mcp_servers.jimotable]` section so unrelated TOML keys never affect detection. */
 function detectJimotableTomlTransport(text: string): McpTransportMode | undefined {
   let insideSection = false
-  for (const { line, headerSegments } of scanTomlLines(text)) {
-    if (headerSegments) {
-      insideSection = isJimotableHeader(headerSegments)
+  for (const assignment of scanTomlAssignments(text)) {
+    if (assignment.headerSegments) {
+      insideSection = isJimotableHeader(assignment.headerSegments)
       continue
     }
     if (!insideSection) {
       continue
     }
-    const trimmed = line.trim()
-    if (trimmed.length === 0 || trimmed.startsWith('#')) {
-      continue
-    }
-    const key = parseTomlAssignmentKey(trimmed)
-    if (key === 'url') {
+    if (assignment.key === 'url') {
       return 'http'
     }
-    if (key === 'command') {
+    if (assignment.key === 'command') {
       return 'stdio'
     }
   }
@@ -553,6 +550,426 @@ function removeJimotableTomlSection(text: string): string {
 
 function hasJimotableTomlSection(text: string): boolean {
   return scanTomlLines(text).some(({ headerSegments }) => isJimotableHeader(headerSegments))
+}
+
+interface ClientConfigDescriptor {
+  transport: McpTransportMode
+  httpUrl?: string
+  stdioCommand?: string
+  stdioArgs?: string[]
+}
+
+/** Read-only view of one client entry; returns null when JimoTable is not configured. */
+function describeClientEntry(entry: unknown): ClientConfigDescriptor | null {
+  if (!isRecord(entry)) {
+    return null
+  }
+  if (typeof entry.url === 'string') {
+    return { transport: 'http', httpUrl: entry.url }
+  }
+  if (typeof entry.serverUrl === 'string') {
+    return { transport: 'http', httpUrl: entry.serverUrl }
+  }
+  if (typeof entry.command === 'string') {
+    const args =
+      Array.isArray(entry.args) && entry.args.every((part) => typeof part === 'string')
+        ? (entry.args as string[])
+        : []
+    return { transport: 'stdio', stdioCommand: entry.command, stdioArgs: args }
+  }
+  if (Array.isArray(entry.command) && entry.command.every((part) => typeof part === 'string')) {
+    const [command, ...args] = entry.command as string[]
+    if (!command) {
+      return null
+    }
+    return { transport: 'stdio', stdioCommand: command, stdioArgs: args }
+  }
+  return null
+}
+
+function readDataDirArgument(args: string[]): string | undefined {
+  const separator = args.indexOf('--data-dir')
+  if (separator >= 0 && args[separator + 1] !== undefined) {
+    return args[separator + 1]
+  }
+  const inline = args.find((arg) => arg.startsWith('--data-dir='))
+  return inline === undefined ? undefined : inline.slice('--data-dir='.length)
+}
+
+function applyDescriptor(
+  inspection: McpClientConfigInspection,
+  entry: ClientConfigDescriptor | null
+): void {
+  if (!entry) {
+    return
+  }
+  inspection.transport = entry.transport
+  if (entry.httpUrl !== undefined) {
+    inspection.httpUrl = entry.httpUrl
+  }
+  if (entry.stdioCommand !== undefined) {
+    inspection.stdioCommand = entry.stdioCommand
+    inspection.stdioArgs = [...(entry.stdioArgs ?? [])]
+    const dataDir = readDataDirArgument(inspection.stdioArgs)
+    if (dataDir !== undefined) {
+      inspection.dataDir = dataDir
+    }
+  }
+}
+
+function tomlSyntaxError(message: string): never {
+  throw new JimoError('STORAGE_ERROR', `Codex TOML parse error: ${message}`)
+}
+
+/**
+ * Advances past one TOML string literal (basic, literal or multiline) and returns the index just
+ * after its closing delimiter. Rejects unterminated strings instead of guessing an empty value.
+ */
+function scanTomlStringEnd(text: string, start: number): number {
+  if (text.startsWith('"""', start)) {
+    let cursor = start + 3
+    while (cursor < text.length) {
+      const index = text.indexOf('"""', cursor)
+      if (index < 0) {
+        tomlSyntaxError('unterminated multiline basic string')
+      }
+      let backslashes = 0
+      for (let probe = index - 1; probe >= start && text[probe] === '\\'; probe -= 1) {
+        backslashes += 1
+      }
+      if (backslashes % 2 === 0) {
+        return index + 3
+      }
+      cursor = index + 3
+    }
+    tomlSyntaxError('unterminated multiline basic string')
+  }
+  if (text.startsWith("'''", start)) {
+    const close = text.indexOf("'''", start + 3)
+    if (close < 0) {
+      tomlSyntaxError('unterminated multiline literal string')
+    }
+    return close + 3
+  }
+  const quote = text[start]
+  let cursor = start + 1
+  while (cursor < text.length) {
+    const character = text[cursor]
+    if (quote === '"' && character === '\\') {
+      cursor += 2
+      continue
+    }
+    if (character === quote) {
+      return cursor + 1
+    }
+    cursor += 1
+  }
+  tomlSyntaxError('unterminated string')
+}
+
+/**
+ * Finds the end of one assignment value: a scalar ends at its line end, while arrays/inline tables
+ * continue across lines until their brackets balance. `#` comments outside strings are skipped.
+ */
+function scanTomlValueEnd(text: string, start: number): number {
+  let index = start
+  let depth = 0
+  let sawValue = false
+  while (index < text.length) {
+    const character = text[index]
+    if (character === '\r') {
+      index += 1
+      continue
+    }
+    if (character === '\n') {
+      if (depth === 0 && sawValue) {
+        return index
+      }
+      index += 1
+      continue
+    }
+    if (character === '#') {
+      if (depth === 0 && sawValue) {
+        return index
+      }
+      const lineEnd = text.indexOf('\n', index)
+      if (lineEnd < 0) {
+        break
+      }
+      index = lineEnd
+      continue
+    }
+    if (character === '"' || character === "'") {
+      index = scanTomlStringEnd(text, index)
+      sawValue = true
+      continue
+    }
+    if (character === '[' || character === '{') {
+      depth += 1
+      sawValue = true
+      index += 1
+      continue
+    }
+    if (character === ']' || character === '}') {
+      depth -= 1
+      if (depth < 0) {
+        tomlSyntaxError('unexpected closing bracket')
+      }
+      index += 1
+      continue
+    }
+    if (!(depth === 0 && (character === ' ' || character === '\t'))) {
+      sawValue = true
+    }
+    index += 1
+  }
+  if (depth > 0) {
+    tomlSyntaxError('unterminated array or inline table')
+  }
+  return text.length
+}
+
+interface ScannedTomlAssignment {
+  headerSegments: string[] | null
+  key: string | undefined
+  rawValue: string
+}
+
+/**
+ * Logical-line scanner: an assignment value may span several physical lines (multiline arrays,
+ * inline tables, triple-quoted strings). Comments are ignored outside strings.
+ */
+function scanTomlAssignments(text: string): ScannedTomlAssignment[] {
+  const assignments: ScannedTomlAssignment[] = []
+  let cursor = 0
+  let lineStart = true
+  while (cursor < text.length) {
+    const character = text[cursor]
+    if (character === '\n') {
+      cursor += 1
+      lineStart = true
+      continue
+    }
+    if (character === '\r') {
+      cursor += 1
+      continue
+    }
+    if (character === '#') {
+      const lineEnd = text.indexOf('\n', cursor)
+      cursor = lineEnd < 0 ? text.length : lineEnd
+      continue
+    }
+    if (lineStart && (character === ' ' || character === '\t')) {
+      cursor += 1
+      continue
+    }
+    const lineEnd = text.indexOf('\n', cursor)
+    const lineEndIndex = lineEnd < 0 ? text.length : lineEnd
+    if (lineStart && character === '[') {
+      const line = text.slice(cursor, lineEndIndex).replace(/\r$/, '')
+      const headerSegments = parseTomlHeaderSegments(line)
+      if (headerSegments === null) {
+        tomlSyntaxError(`invalid table header: ${line.trim()}`)
+      }
+      assignments.push({ headerSegments, key: undefined, rawValue: '' })
+      cursor = lineEndIndex
+      lineStart = true
+      continue
+    }
+    const line = text.slice(cursor, lineEndIndex).replace(/\r$/, '')
+    const equalsIndex = findTomlAssignmentEquals(line)
+    if (equalsIndex < 0) {
+      tomlSyntaxError(`expected a "key = value" assignment: ${line.trim()}`)
+    }
+    const key = parseTomlAssignmentKey(line)
+    const valueStart = cursor + equalsIndex + 1
+    const valueEnd = scanTomlValueEnd(text, valueStart)
+    assignments.push({
+      headerSegments: null,
+      key,
+      rawValue: text.slice(valueStart, valueEnd).trim()
+    })
+    cursor = valueEnd
+    lineStart = false
+  }
+  return assignments
+}
+
+interface ParsedTomlString {
+  value: string
+  next: number
+}
+
+function decodeTomlMultilineString(body: string, delimiter: '"""' | "'''"): string {
+  let content = body
+  if (content.startsWith('\r\n')) {
+    content = content.slice(2)
+  } else if (content.startsWith('\n')) {
+    content = content.slice(1)
+  }
+  if (delimiter === "'''") {
+    return content
+  }
+  // TOML line-ending backslashes trim the newline plus following whitespace.
+  content = content.replace(/\\[ \t]*\r?\n[ \t\r\n]*/g, '')
+  return decodeTomlBasicString(content)
+}
+
+function parseTomlStringAt(raw: string, start: number): ParsedTomlString {
+  if (raw.startsWith('"""', start) || raw.startsWith("'''", start)) {
+    const delimiter = raw.startsWith('"""', start) ? '"""' : "'''"
+    const close = raw.indexOf(delimiter, start + 3)
+    if (close < 0) {
+      tomlSyntaxError('unterminated multiline string')
+    }
+    return {
+      value: decodeTomlMultilineString(raw.slice(start + 3, close), delimiter),
+      next: close + 3
+    }
+  }
+  const quote = raw[start]
+  if (quote === '"') {
+    let cursor = start + 1
+    let encoded = ''
+    while (cursor < raw.length) {
+      const character = raw[cursor]
+      if (character === '\\') {
+        encoded += character
+        const next = raw[cursor + 1]
+        if (next === undefined) {
+          tomlSyntaxError('unterminated string escape')
+        }
+        encoded += next
+        cursor += 2
+        continue
+      }
+      if (character === '"') {
+        return { value: decodeTomlBasicString(encoded), next: cursor + 1 }
+      }
+      encoded += character
+      cursor += 1
+    }
+    tomlSyntaxError('unterminated string')
+  }
+  if (quote === "'") {
+    const close = raw.indexOf("'", start + 1)
+    if (close < 0) {
+      tomlSyntaxError('unterminated literal string')
+    }
+    return { value: raw.slice(start + 1, close), next: close + 1 }
+  }
+  tomlSyntaxError('expected a string value')
+}
+
+/** Skips whitespace and comments inside an array literal (newlines allowed). */
+function skipTomlValueTrivia(raw: string, start: number): number {
+  let cursor = start
+  while (cursor < raw.length) {
+    const character = raw[cursor]
+    if (character === '#') {
+      const lineEnd = raw.indexOf('\n', cursor)
+      cursor = lineEnd < 0 ? raw.length : lineEnd
+      continue
+    }
+    if (
+      character === '\n' ||
+      character === '\r' ||
+      character === ' ' ||
+      character === '\t'
+    ) {
+      cursor += 1
+      continue
+    }
+    break
+  }
+  return cursor
+}
+
+/** Reads `args`/array values as a flat list of strings, or throws a parse error. */
+function readTomlStringArrayValue(raw: string): string[] {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('[')) {
+    tomlSyntaxError('args must be an array of strings')
+  }
+  const values: string[] = []
+  let cursor = 1
+  cursor = skipTomlValueTrivia(trimmed, cursor)
+  if (trimmed[cursor] === ']') {
+    const tail = skipTomlValueTrivia(trimmed, cursor + 1)
+    if (tail !== trimmed.length) {
+      tomlSyntaxError('unexpected content after args array')
+    }
+    return values
+  }
+  for (;;) {
+    cursor = skipTomlValueTrivia(trimmed, cursor)
+    const parsed = parseTomlStringAt(trimmed, cursor)
+    values.push(parsed.value)
+    cursor = skipTomlValueTrivia(trimmed, parsed.next)
+    if (trimmed[cursor] === ',') {
+      cursor = skipTomlValueTrivia(trimmed, cursor + 1)
+      if (trimmed[cursor] === ']') {
+        cursor += 1
+        break
+      }
+      continue
+    }
+    if (trimmed[cursor] === ']') {
+      cursor += 1
+      break
+    }
+    tomlSyntaxError('args must be an array of strings')
+  }
+  if (skipTomlValueTrivia(trimmed, cursor) !== trimmed.length) {
+    tomlSyntaxError('unexpected content after args array')
+  }
+  return values
+}
+
+function readTomlStringValue(raw: string): string {
+  const trimmed = raw.trim()
+  const parsed = parseTomlStringAt(trimmed, 0)
+  if (skipTomlValueTrivia(trimmed, parsed.next) !== trimmed.length) {
+    tomlSyntaxError(`unsupported trailing TOML value content: ${trimmed.slice(parsed.next)}`)
+  }
+  return parsed.value
+}
+
+function readJimotableTomlEntry(text: string): ClientConfigDescriptor | null {
+  if (!hasJimotableTomlSection(text)) {
+    return null
+  }
+  let insideSection = false
+  let httpUrl: string | undefined
+  let stdioCommand: string | undefined
+  let stdioArgs: string[] | undefined
+  for (const assignment of scanTomlAssignments(text)) {
+    if (assignment.headerSegments) {
+      insideSection = isJimotableHeader(assignment.headerSegments)
+      continue
+    }
+    if (!insideSection || assignment.key === undefined) {
+      continue
+    }
+    if (assignment.key === 'url') {
+      httpUrl = readTomlStringValue(assignment.rawValue)
+    } else if (assignment.key === 'command') {
+      stdioCommand = readTomlStringValue(assignment.rawValue)
+    } else if (assignment.key === 'args') {
+      stdioArgs = readTomlStringArrayValue(assignment.rawValue)
+    }
+  }
+  if (httpUrl !== undefined) {
+    return { transport: 'http', httpUrl }
+  }
+  if (stdioCommand !== undefined) {
+    return {
+      transport: 'stdio',
+      stdioCommand,
+      stdioArgs: stdioArgs ?? []
+    }
+  }
+  return null
 }
 
 function hasNestedJsonEntry(
@@ -720,6 +1137,87 @@ export class AgentMcpConfigInjector {
 
   listStatuses(): DetectedMcpClientStatus[] {
     return MCP_CLIENT_AGENTS.map((agentId) => this.detect(agentId))
+  }
+
+  /** Read-only inspection of one client config; never writes or normalizes the file. */
+  inspectClientConfig(agentId: McpClientAgentId): McpClientConfigInspection {
+    const spec = AGENT_CONFIG_SPECS[agentId]
+    const configPath = this.getConfigPath(agentId)
+    const configFileExists = isFile(configPath)
+    const inspection: McpClientConfigInspection = {
+      agentId,
+      displayName: getMcpClientCatalogEntry(agentId).displayName,
+      configPath,
+      configFileExists,
+      transport: null
+    }
+    if (!configFileExists) {
+      return inspection
+    }
+    try {
+      const entry = this.describeClientConfig(spec, configPath)
+      applyDescriptor(inspection, entry)
+      const drift = this.antigravityCompanionDrift(agentId, configPath, entry)
+      if (drift !== undefined) {
+        inspection.companionDrift = drift
+      }
+    } catch (error) {
+      inspection.parseError = error instanceof Error ? error.message : String(error)
+    }
+    return inspection
+  }
+
+  inspectAllClientConfigs(): McpClientConfigInspection[] {
+    return MCP_CLIENT_AGENTS.map((agentId) => this.inspectClientConfig(agentId))
+  }
+
+  private describeClientConfig(
+    spec: AgentConfigSpec,
+    configPath: string
+  ): ClientConfigDescriptor | null {
+    const text = readOptionalText(configPath) ?? ''
+    if (spec.format === 'toml') {
+      assertValidCodexToml(text, configPath)
+      return readJimotableTomlEntry(text)
+    }
+    if (spec.format === 'dsh-yaml') {
+      const config = readJimotableDshConfig(text)
+      return config
+        ? {
+            transport: config.transport,
+            ...(config.url === undefined ? {} : { httpUrl: config.url }),
+            ...(config.command === undefined ? {} : { stdioCommand: config.command }),
+            ...(config.args === undefined ? {} : { stdioArgs: config.args })
+          }
+        : null
+    }
+    if (spec.format === 'json5') {
+      const entry = readJson5Entry(text, spec.jsonPath ?? [], JIMOTABLE_KEY, configPath)
+      return entry === undefined ? null : describeClientEntry(entry)
+    }
+    const root = this.parseJsonRoot(text, configPath)
+    const entry = readNestedJsonEntry(root, spec.jsonPath ?? [], JIMOTABLE_KEY)
+    return entry === undefined ? null : describeClientEntry(entry)
+  }
+
+  private antigravityCompanionDrift(
+    agentId: McpClientAgentId,
+    configPath: string,
+    primary: ClientConfigDescriptor | null
+  ): boolean | undefined {
+    if (agentId !== 'antigravity' || this.configMap.antigravity) {
+      return undefined
+    }
+    const companionPath = this.getAntigravityCompanionPath(configPath)
+    if (!companionPath) {
+      return undefined
+    }
+    try {
+      const companion = this.describeClientConfig(AGENT_CONFIG_SPECS.antigravity, companionPath)
+      return JSON.stringify(primary) !== JSON.stringify(companion)
+    } catch {
+      return true
+    }
   }
 
   inject(

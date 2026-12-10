@@ -1,7 +1,10 @@
 import { z } from 'zod'
 import {
+  COLUMN_SUMMARY_OPS,
   FIELD_TYPES,
+  MAX_NAMED_VIEW_FIELD_ORDER,
   SELECT_COLORS,
+  type ColumnSummaryOp,
   type FieldDefinition,
   type NamedViewConfig
 } from '@shared/catalog/catalog-types'
@@ -110,6 +113,13 @@ export const queryExpandSpecSchema = z.object({
   includeDeleted: z.boolean().optional().describe('Include soft-deleted related records')
 })
 
+const columnSummaryOpSchema: z.ZodType<ColumnSummaryOp> = z.enum([...COLUMN_SUMMARY_OPS])
+
+export const querySummarySpecSchema = z.object({
+  fieldId: z.string().min(1).describe('Field identifier to summarize'),
+  op: columnSummaryOpSchema.describe('Summary operator compatible with the field type')
+})
+
 export const recordQuerySchema = z
   .object({
     filter: queryFilterNodeSchema
@@ -127,6 +137,13 @@ export const recordQuerySchema = z
       .optional()
       .describe(`At most ${QUERY_DSL_LIMITS.maxGroups} group specifications`),
     expands: z.array(queryExpandSpecSchema).optional().describe('Relation expansions'),
+    summaries: z
+      .array(querySummarySpecSchema)
+      .max(QUERY_DSL_LIMITS.maxSummaries)
+      .optional()
+      .describe(
+        `At most ${QUERY_DSL_LIMITS.maxSummaries} column summaries computed over the full filtered set`
+      ),
     limit: z
       .number()
       .int()
@@ -242,6 +259,64 @@ export const fieldDefinitionSchema = z
     `One of ${FIELD_TYPES.length} JimoTable field types with its definition metadata`
   )
 
+const FORBIDDEN_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype'
+])
+
+/**
+ * Zod's record parser drops an own `__proto__` key while assigning the parsed map, so a plain
+ * `.refine` would never see it. Rejecting at preprocess time preserves the guard.
+ */
+function rejectForbiddenConfigKeys(value: unknown): unknown {
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value as Record<string, unknown>).some((key) =>
+      FORBIDDEN_CONFIG_KEYS.has(key)
+    )
+  ) {
+    return null
+  }
+  return value
+}
+
+const columnWidthsSchema = z.preprocess(
+  rejectForbiddenConfigKeys,
+  z.record(z.string(), z.number()).describe('Field id to column width in pixels')
+)
+
+const columnSummariesSchema = z.preprocess(
+  rejectForbiddenConfigKeys,
+  z
+    .record(z.string().min(1), columnSummaryOpSchema)
+    .refine((summaries) => Object.keys(summaries).length <= QUERY_DSL_LIMITS.maxSummaries, {
+      message: `At most ${QUERY_DSL_LIMITS.maxSummaries} column summaries are allowed`
+    })
+    .describe('Field id to persisted summary operator')
+)
+
+const viewFieldOrderSchema = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .refine((fieldId) => fieldId.trim().length > 0, {
+        message: 'fieldOrder entries must be non-empty field ids'
+      })
+  )
+  .max(MAX_NAMED_VIEW_FIELD_ORDER)
+  .refine((fieldOrder) => new Set(fieldOrder).size === fieldOrder.length, {
+    message: 'fieldOrder must not contain duplicate field ids'
+  })
+  .refine(
+    (fieldOrder) => fieldOrder.every((fieldId) => !FORBIDDEN_CONFIG_KEYS.has(fieldId)),
+    { message: 'fieldOrder must not contain prototype-sensitive keys' }
+  )
+  .describe('View-owned column order; absent means the table ordinal order')
+
 export const namedViewConfigSchema = z.object({
   filter: queryFilterNodeSchema.describe('Saved filter tree'),
   sorts: z
@@ -254,8 +329,10 @@ export const namedViewConfigSchema = z.object({
     .optional()
     .describe('Saved grouping specifications'),
   hiddenFieldIds: z.array(z.string().min(1)).describe('Hidden field identifiers'),
-  columnWidths: z.record(z.string(), z.number()).describe('Field id to column width in pixels'),
-  density: z.enum(['compact', 'standard', 'comfortable']).optional()
+  columnWidths: columnWidthsSchema,
+  fieldOrder: viewFieldOrderSchema.optional(),
+  density: z.enum(['compact', 'standard', 'comfortable']).optional(),
+  columnSummaries: columnSummariesSchema.optional()
 })
 
 export type TypedQueryValueInput = z.infer<typeof typedQueryValueSchema>

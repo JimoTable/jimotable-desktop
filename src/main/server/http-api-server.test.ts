@@ -775,6 +775,47 @@ describe('HTTP API server', () => {
     expect(omitted.body.installedTransport).toBe('stdio')
   })
 
+  it('serves MCP diagnostics on loopback and rejects LAN callers with 403', async () => {
+    const directory = createTempDirectory()
+    let spoofedRemote: string | undefined
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      resolveRemoteAddress: () => spoofedRemote
+    })
+    const status = await core.start()
+    const diagnosticsUrl = `${status.loopbackApiUrl}/api/v1/runtime/mcp-diagnostics`
+
+    const local = await jsonRequest<{
+      overall: string
+      httpProbe: { ok: boolean; latencyMs?: number }
+      stdioProbe: { command: string }
+      clients: unknown[]
+      items: unknown[]
+    }>(diagnosticsUrl, { method: 'POST' })
+    expect(local.status).toBe(200)
+    expect(local.body.httpProbe.ok).toBe(true)
+    expect(local.body.httpProbe.latencyMs).toBeTypeOf('number')
+    expect(local.body.stdioProbe.command.length).toBeGreaterThan(0)
+    expect(local.body.clients).toHaveLength(14)
+    expect(Array.isArray(local.body.items)).toBe(true)
+
+    const lan = await core.updateAccessConfig({ lanEnabled: true })
+    const lanKey = lan.accessConfig.lanAccessKey
+    spoofedRemote = '203.0.113.10'
+    const rejected = await jsonRequest<{ error: { code: string } }>(diagnosticsUrl, {
+      method: 'POST',
+      headers: { 'x-jimo-access-key': lanKey, 'content-type': 'application/json' },
+      body: '{}'
+    })
+    expect(rejected.status).toBe(403)
+    expect(rejected.body.error.code).toBe('FORBIDDEN')
+
+    spoofedRemote = undefined
+    const stillLocal = await jsonRequest(diagnosticsUrl, { method: 'POST' })
+    expect(stillLocal.status).toBe(200)
+  })
+
   it('hot rebinds the listener when LAN mode toggles', async () => {
     const directory = createTempDirectory()
     const core = createCore({

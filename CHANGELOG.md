@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-10
+
+### Added
+- Complete named-view lifecycle: update/overwrite the active view, revert unsaved tweaks, rename views, toggle a per-table default view (auto-applied on fresh table load with stale-request and concurrency guards), show dirty indicators, and persist per-view column summaries (`columnSummaries`) and independent column order (`fieldOrder`).
+- Per-view independent column drag-to-reorder across both the `DataGrid` header (with hidden-column index mapping and accessible move-left/right menu fallbacks) and the toolbar Fields popover; reordering inside a named view stays local to that view while reordering inside the default table view persists table-level `jt_fields.ordinal`.
+- Full-filtered-set SQL column summary bar (`<tfoot>` sticky footer + Query DSL `summaries` & MCP `jimo_query_records` support) covering counts, fill/empty rates, distinct counts, numeric sum/avg/min/max (with bigint exact decoding and per-column int64 overflow isolation), date earliest/latest, and boolean checked counts/percentages, with automatic silent refresh after edits and column reveals.
+- One-click MCP connectivity and configuration diagnostics (`diagnoseMcpSetup` RPC + loopback-only `POST /api/v1/runtime/mcp-diagnostics` returning `403` to LAN callers): live no-redirect `/mcp` JSON-RPC `initialize` probe with latency measurement, stdio executable (`X_OK`) / CLI entry / AppImage ephemeral-path / data-dir checks, read-only drift inspection across all 14 MCP clients (including multiline Codex TOML `args` scanning and Antigravity dual-path parity), and inline one-click fix actions in Settings.
+- Lossless nested filter preservation in `FilterBuilderPopover`: preserves nested `and`/`or` groups, `matchAll` children, and empty `and([])`/`or([])` logical semantics with human-readable summaries and explicit per-group removal instead of silently stripping them on edit.
+- Electron window state persistence (`window-state.json` with atomic `0o600` writes): restores window size, position, and maximized state across restarts with multi-display `workArea` clamping (supporting negative secondary-monitor coordinates and disconnected-monitor fallback) while preserving `isMaximized` during `JIMO_BACKGROUND_LAUNCH=1`.
+
+### Changed
+- `ViewTabs` action menu (`⋯`) now reveals cleanly on hover, `:focus-within`, or while the dropdown is open, preventing visual clutter when multiple views are present.
+
+### Fixed
+- Guarded `ViewTabs` save and rename modals with `:on-before-ok` validation vetoes so empty, duplicate, or over-limit names keep the modal open consistently across button clicks and Enter submission.
+- Reconciled saved views against deleted fields before applying so removed sort/group/column/summary references are dropped cleanly and invalid filter references fall back safely with a dismissible notice.
+- Enforced `QUERY_DSL_LIMITS.maxSummaries` (100) and rejected prototype-sensitive keys across `NamedViewStore`, MCP Zod schemas, and the renderer store, while keeping legacy `density` read-compatible without ever writing it back from UI saves.
+
 ## [0.1.2] - 2026-12-09
 
 ### Added

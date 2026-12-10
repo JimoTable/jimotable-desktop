@@ -28,7 +28,9 @@ import { physicalTableExists } from './physical-table-ddl'
 import {
   attachExpandedRelations,
   compileRecordQuery,
-  decodeGroupBuckets
+  decodeColumnSummaries,
+  decodeGroupBuckets,
+  type CompiledSummaryPlan
 } from './query-sql-compiler'
 
 type Row = Record<string, SyncDatabaseValue>
@@ -105,7 +107,80 @@ export class RecordMutationGateway {
       const groupRows = this.db.all<Row>(compiled.groups.sql, ...compiled.groups.params)
       response.groupBuckets = decodeGroupBuckets(compiled.groups, groupRows)
     }
+    if (compiled.summaries) {
+      const summaryRow = this.readSummaryRow(compiled.summaries)
+      response.summaries = decodeColumnSummaries(compiled.summaries, summaryRow)
+    }
     return response
+  }
+
+  /**
+   * Integer aggregates can exceed Number.MAX_SAFE_INTEGER, where node:sqlite throws
+   * ERR_OUT_OF_RANGE unless bigint reads are enabled. Sums beyond int64 make SQLite raise
+   * `integer overflow`; recovery stays per aggregate so unrelated sums keep their exact bigint
+   * decoding and an all-null column keeps returning null instead of 0.
+   */
+  private readSummaryRow(plan: CompiledSummaryPlan): Row | undefined {
+    const statement = this.db.prepare(plan.sql)
+    statement.setReadBigInts(true)
+    try {
+      return statement.get(...plan.params) as Row | undefined
+    } catch (error) {
+      if (
+        plan.overflowRecovery === undefined ||
+        !/integer overflow/i.test(error instanceof Error ? error.message : String(error))
+      ) {
+        throw error
+      }
+    } finally {
+      statement.setReadBigInts(false)
+    }
+    return this.recoverSummaryRow(plan)
+  }
+
+  /** Re-evaluates non-integer aggregates together and each integer SUM on its own. */
+  private recoverSummaryRow(plan: CompiledSummaryPlan): Row {
+    const recovery = plan.overflowRecovery
+    if (recovery === undefined) {
+      throw new Error('Summary overflow recovery is unavailable')
+    }
+    const row: Row = {}
+    const statement = this.db.prepare(recovery.sql)
+    statement.setReadBigInts(true)
+    try {
+      Object.assign(row, statement.get(...plan.params) as Row | undefined)
+    } finally {
+      statement.setReadBigInts(false)
+    }
+    for (const integerSum of recovery.integerSums) {
+      row[`summary_${integerSum.index}`] = this.readIntegerSum(
+        integerSum.sumSql,
+        integerSum.fallbackSql,
+        plan.params
+      )
+    }
+    return row
+  }
+
+  /** Falls back to REAL only for the aggregate that itself overflows int64. */
+  private readIntegerSum(
+    sumSql: string,
+    fallbackSql: string,
+    params: SyncDatabaseValue[]
+  ): SyncDatabaseValue {
+    const statement = this.db.prepare(sumSql)
+    statement.setReadBigInts(true)
+    try {
+      return (statement.get(...params) as Row | undefined)?.val ?? null
+    } catch (error) {
+      if (!/integer overflow/i.test(error instanceof Error ? error.message : String(error))) {
+        throw error
+      }
+    } finally {
+      statement.setReadBigInts(false)
+    }
+    // TOTAL() never raises integer overflow; the CASE keeps an all-null column null, not 0.
+    return (this.db.get<Row>(fallbackSql, ...params)?.val ?? null) as SyncDatabaseValue
   }
 
   commitChangeSet(

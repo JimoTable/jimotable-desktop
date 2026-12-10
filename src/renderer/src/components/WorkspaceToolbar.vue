@@ -26,6 +26,8 @@ const emit = defineEmits<{
   'update:sorts': [sorts: QuerySortSpec[]]
   'update:groups': [groups: QueryGroupSpec[]]
   'toggle-field': [fieldId: string]
+  'show-all-fields': []
+  'reorder-field': [payload: { fieldId: string; targetOrdinal: number }]
   refresh: []
 }>()
 
@@ -33,6 +35,9 @@ const groupVisible = ref(false)
 const fieldsVisible = ref(false)
 const localSearch = ref(props.searchKeyword)
 const fieldSearch = ref('')
+const draggedFieldId = ref<string | null>(null)
+const fieldDropTarget = ref<{ fieldId: string; side: 'above' | 'below' } | null>(null)
+const suppressFieldDrag = ref(false)
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 
 function submitSearch(): void {
@@ -162,10 +167,109 @@ function toggleField(field: CatalogField): void {
   emit('toggle-field', field.fieldId)
 }
 
-function showAllFields(): void {
-  for (const fieldId of props.hiddenFieldIds) {
-    emit('toggle-field', fieldId)
+const isFieldSearchActive = computed(() => fieldSearch.value.trim().length > 0)
+
+function fieldIndex(field: CatalogField): number {
+  return props.fields.findIndex((candidate) => candidate.fieldId === field.fieldId)
+}
+
+function onFieldRowMouseDown(event: MouseEvent): void {
+  const target = event.target as HTMLElement | null
+  // Checkbox and order buttons keep their pointer gestures instead of starting a drag.
+  suppressFieldDrag.value = Boolean(target?.closest('input, button'))
+}
+
+function startFieldDrag(event: DragEvent, field: CatalogField): void {
+  if (isFieldSearchActive.value || suppressFieldDrag.value) {
+    event.preventDefault()
+    return
   }
+  draggedFieldId.value = field.fieldId
+  fieldDropTarget.value = null
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', field.fieldId)
+  }
+}
+
+function fieldDropSide(row: HTMLElement | null, clientY: number): 'above' | 'below' {
+  const rect = row?.getBoundingClientRect()
+  if (!rect || rect.height <= 0) {
+    // Detached rows have no layout; the trailing edge still yields the intuitive move.
+    return 'below'
+  }
+  return clientY < rect.top + rect.height / 2 ? 'above' : 'below'
+}
+
+function onFieldDragOver(event: DragEvent, field: CatalogField): void {
+  if (!draggedFieldId.value || draggedFieldId.value === field.fieldId) {
+    return
+  }
+  event.preventDefault()
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+  fieldDropTarget.value = {
+    fieldId: field.fieldId,
+    side: fieldDropSide(event.currentTarget as HTMLElement | null, event.clientY)
+  }
+}
+
+function onFieldDragLeave(event: DragEvent, field: CatalogField): void {
+  const related = event.relatedTarget as Node | null
+  if (related && (event.currentTarget as HTMLElement | null)?.contains(related)) {
+    return
+  }
+  if (fieldDropTarget.value?.fieldId === field.fieldId) {
+    fieldDropTarget.value = null
+  }
+}
+
+function onFieldDrop(event: DragEvent, field: CatalogField): void {
+  event.preventDefault()
+  const draggedId = draggedFieldId.value ?? event.dataTransfer?.getData('text/plain') ?? null
+  const side = fieldDropTarget.value?.fieldId === field.fieldId
+    ? fieldDropTarget.value.side
+    : fieldDropSide(event.currentTarget as HTMLElement | null, event.clientY)
+  endFieldDrag()
+  if (!draggedId || draggedId === field.fieldId || isFieldSearchActive.value) {
+    return
+  }
+  const fromIndex = props.fields.findIndex(
+    (candidate) => candidate.fieldId === draggedId
+  )
+  const targetIndex = fieldIndex(field)
+  if (fromIndex < 0 || targetIndex < 0) {
+    return
+  }
+  let insertIndex = side === 'below' ? targetIndex + 1 : targetIndex
+  if (fromIndex < insertIndex) {
+    insertIndex -= 1
+  }
+  const targetOrdinal = Math.min(Math.max(insertIndex, 0), props.fields.length - 1)
+  if (targetOrdinal !== fromIndex) {
+    emit('reorder-field', { fieldId: draggedId, targetOrdinal })
+  }
+}
+
+function endFieldDrag(): void {
+  draggedFieldId.value = null
+  fieldDropTarget.value = null
+  suppressFieldDrag.value = false
+}
+
+function moveField(field: CatalogField, step: number): void {
+  const index = fieldIndex(field)
+  const targetOrdinal = index + step
+  if (index < 0 || targetOrdinal < 0 || targetOrdinal >= props.fields.length) {
+    return
+  }
+  emit('reorder-field', { fieldId: field.fieldId, targetOrdinal })
+}
+
+function showAllFields(): void {
+  // One event so the store can refresh configured summaries exactly once.
+  emit('show-all-fields')
   fieldSearch.value = ''
 }
 
@@ -373,21 +477,75 @@ watch(fieldsVisible, (open) => {
             aria-label="搜索字段"
           />
           <div class="fields-list">
-            <label
-              v-for="field in filteredFields"
+            <div
+              v-for="(field, rowIndex) in filteredFields"
               :key="field.fieldId"
               class="field-toggle-row"
-              :aria-label="`${fieldVisible(field) ? '隐藏' : '显示'} ${field.displayName}`"
+              :class="{
+                dragging: draggedFieldId === field.fieldId,
+                'drop-target-above':
+                  fieldDropTarget?.fieldId === field.fieldId &&
+                  fieldDropTarget.side === 'above',
+                'drop-target-below':
+                  fieldDropTarget?.fieldId === field.fieldId &&
+                  fieldDropTarget.side === 'below'
+              }"
+              :data-field-id="field.fieldId"
+              :draggable="!isFieldSearchActive"
+              @mousedown="onFieldRowMouseDown"
+              @dragstart="startFieldDrag($event, field)"
+              @dragover="onFieldDragOver($event, field)"
+              @dragleave="onFieldDragLeave($event, field)"
+              @drop="onFieldDrop($event, field)"
+              @dragend="endFieldDrag"
             >
-              <input
-                type="checkbox"
-                :checked="fieldVisible(field)"
-                :disabled="fieldVisible(field) && visibleFieldCount <= 1"
-                @change="toggleField(field)"
-              />
-              <span class="field-toggle-name">{{ field.displayName }}</span>
-              <span class="field-toggle-type">{{ field.fieldType }}</span>
-            </label>
+              <span
+                v-if="!isFieldSearchActive"
+                class="field-drag-grip"
+                title="拖拽调序"
+                aria-hidden="true"
+              >
+                ⋮⋮
+              </span>
+              <label
+                class="field-toggle-label"
+                :aria-label="`${fieldVisible(field) ? '隐藏' : '显示'} ${field.displayName}`"
+              >
+                <input
+                  type="checkbox"
+                  :checked="fieldVisible(field)"
+                  :disabled="fieldVisible(field) && visibleFieldCount <= 1"
+                  @change="toggleField(field)"
+                />
+                <span class="field-toggle-name">{{ field.displayName }}</span>
+                <span class="field-toggle-type">{{ field.fieldType }}</span>
+              </label>
+              <span v-if="!isFieldSearchActive" class="field-order-actions">
+                <button
+                  type="button"
+                  class="field-order-button"
+                  :disabled="rowIndex === 0"
+                  :aria-label="`上移 ${field.displayName}`"
+                  title="上移一列"
+                  @click.stop="moveField(field, -1)"
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  class="field-order-button"
+                  :disabled="rowIndex === filteredFields.length - 1"
+                  :aria-label="`下移 ${field.displayName}`"
+                  title="下移一列"
+                  @click.stop="moveField(field, 1)"
+                >
+                  ↓
+                </button>
+              </span>
+            </div>
+            <p v-if="isFieldSearchActive" class="fields-reorder-hint">
+              清空搜索后可拖拽调序
+            </p>
             <p v-if="filteredFields.length === 0" class="jt-popover-empty">
               没有匹配的字段。
             </p>
@@ -555,25 +713,116 @@ watch(fieldsVisible, (open) => {
 }
 
 .field-toggle-row {
+  position: relative;
   display: flex;
   height: 28px;
   align-items: center;
-  gap: 8px;
-  padding: 0 8px;
+  gap: 6px;
+  padding: 0 6px 0 4px;
   border-radius: var(--jt-radius-sm);
-  cursor: pointer;
+  cursor: grab;
 }
 
 .field-toggle-row:hover {
   background: var(--accent);
 }
 
-.field-toggle-row input {
+.field-toggle-row.dragging {
+  opacity: 0.55;
+}
+
+.field-toggle-row.drop-target-above::before,
+.field-toggle-row.drop-target-below::before {
+  position: absolute;
+  right: 0;
+  left: 0;
+  z-index: 1;
+  height: 2px;
+  background: var(--ring);
+  content: '';
+  pointer-events: none;
+}
+
+.field-toggle-row.drop-target-above::before {
+  top: -1px;
+}
+
+.field-toggle-row.drop-target-below::before {
+  bottom: -1px;
+}
+
+.field-drag-grip {
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+  font-size: 10px;
+  letter-spacing: -1px;
+  line-height: 1;
+  cursor: grab;
+}
+
+.field-toggle-label {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.field-toggle-label input {
   width: 13px;
   height: 13px;
   flex-shrink: 0;
   accent-color: var(--primary);
   cursor: pointer;
+}
+
+.field-order-actions {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 1px;
+  opacity: 0;
+}
+
+.field-toggle-row:hover .field-order-actions,
+.field-toggle-row:focus-within .field-order-actions {
+  opacity: 1;
+}
+
+.field-order-button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.field-order-button:hover:not(:disabled),
+.field-order-button:focus-visible:not(:disabled) {
+  background: var(--jt-surface-hover);
+  color: var(--foreground);
+}
+
+.field-order-button:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
+.field-order-button:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+.fields-reorder-hint {
+  margin: 4px 2px 0;
+  color: var(--muted-foreground);
+  font-size: 10.5px;
 }
 
 .field-toggle-name {

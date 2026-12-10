@@ -26,6 +26,7 @@ import type { JimoErrorPayload } from '../errors/jimo-error'
 import type {
   DetectedMcpClientStatus,
   McpClientAgentId,
+  McpDiagnosticsReport,
   McpTransportMode,
   RuntimeStatusSnapshot,
   UpdateLocalAccessConfigInput
@@ -128,6 +129,7 @@ export interface JimoBackendApi {
     transport?: McpTransportMode
   ): Promise<DetectedMcpClientStatus>
   removeMcpClientConfig(agentId: McpClientAgentId): Promise<DetectedMcpClientStatus>
+  diagnoseMcpSetup(): Promise<McpDiagnosticsReport>
   exportWorkspaceBackup(destinationFilePath: string): Promise<{ exportedPath: string }>
   importWorkspaceBackup(sourceFilePath: string): Promise<{ restoredBasesCount: number }>
 
