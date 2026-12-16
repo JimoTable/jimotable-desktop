@@ -84,10 +84,17 @@ export interface UploadAttachmentInput {
   bytesBase64: string
 }
 
+export type TabularExportValueMode = 'raw' | 'display'
+
 export interface ExportTabularInput {
   baseId: string
   tableId: string
   format: TabularFormat
+  /**
+   * Cell value mode: omitted/'raw' keeps stored values (API/MCP default, backward compatible);
+   * 'display' exports human-readable labels for select, relation, attachment and boolean fields.
+   */
+  valueMode?: TabularExportValueMode
   query?: RecordQueryRequest
   /**
    * Requested export columns, in order. Omit entirely to export every table
@@ -95,6 +102,12 @@ export interface ExportTabularInput {
    * unique, because an empty selection would produce a headerless file.
    */
   fieldIds?: string[]
+  /**
+   * Optional record-id filter: exports only these non-deleted records, non-empty, unique and
+   * capped at `QUERY_DSL_LIMITS.maxChangeSetOps`. Combined with `query`, rows still follow the
+   * query's filter/search/sort semantics (including `query.viewId`).
+   */
+  recordIds?: string[]
 }
 
 export interface ExportTabularOutput {

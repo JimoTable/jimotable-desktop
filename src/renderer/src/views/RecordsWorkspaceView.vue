@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { CatalogField, ColumnSummaryOp } from '@shared/catalog/catalog-types'
 import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
+import BatchEditModal from '../components/BatchEditModal.vue'
 import DataGrid from '../components/DataGrid.vue'
 import SelectionBar from '../components/SelectionBar.vue'
 import StatusBar from '../components/StatusBar.vue'
@@ -9,7 +10,7 @@ import TableTransferDrawer from '../components/TableTransferDrawer.vue'
 import WorkspaceHeader from '../components/WorkspaceHeader.vue'
 import WorkspaceToolbar from '../components/WorkspaceToolbar.vue'
 import { useInspectorStore } from '../stores/inspector-store'
-import { useRecordsStore } from '../stores/records-store'
+import { useRecordsStore, type BatchFieldPatch } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
 
 const workspace = useWorkspaceStore()
@@ -20,11 +21,23 @@ const renameDraft = ref('')
 const deleteFieldVisible = ref(false)
 const deletingField = ref<CatalogField | null>(null)
 const transferVisible = ref(false)
+const batchEditVisible = ref(false)
+const batchEditError = ref<string | null>(null)
+const transferInitialTab = ref<'export' | 'import' | undefined>(undefined)
+const transferInitialScope = ref<'selected' | 'filtered' | 'all' | undefined>(undefined)
+const transientNotice = ref<string | null>(null)
+const TRANSIENT_NOTICE_DURATION_MS = 2000
+let transientNoticeTimer: ReturnType<typeof setTimeout> | null = null
+const ERROR_NOTICE_DURATION_MS = 4500
+let errorNoticeTimer: ReturnType<typeof setTimeout> | null = null
+let errorNoticeHovered = false
+let errorNoticeFocused = false
 
 const activeTable = computed(() => workspace.activeTable)
 const tableFields = computed(() => recordsStore.orderedFields)
 const recordCount = computed(() => recordsStore.totalCount)
 const selectedCount = computed(() => recordsStore.selectedRecordIds.length)
+const duplicateDisabledReason = computed(() => recordsStore.duplicateBlockingReason)
 
 watch(
   () => workspace.activeTableId,
@@ -46,6 +59,14 @@ function openRecord(record: DataRecord): void {
 }
 
 function openTransfer(): void {
+  transferInitialTab.value = undefined
+  transferInitialScope.value = undefined
+  transferVisible.value = true
+}
+
+function openExportSelected(): void {
+  transferInitialTab.value = 'export'
+  transferInitialScope.value = 'selected'
   transferVisible.value = true
 }
 
@@ -100,12 +121,224 @@ async function updateCell(payload: {
   recordId: string
   fieldId: string
   value: unknown
+  done?: () => void
 }): Promise<void> {
-  await recordsStore.updateRecordCell(payload.recordId, payload.fieldId, payload.value)
+  try {
+    await recordsStore.updateRecordCell(payload.recordId, payload.fieldId, payload.value)
+  } finally {
+    payload.done?.()
+  }
 }
 
 async function deleteSelected(): Promise<void> {
   await recordsStore.deleteSelectedRecords()
+}
+
+function openBatchEdit(): void {
+  batchEditError.value = null
+  batchEditVisible.value = true
+}
+
+async function submitBatchEdit(payload: {
+  fieldId: string
+  patch: BatchFieldPatch
+}): Promise<void> {
+  const ok = await recordsStore.batchUpdateSelectedField(payload.fieldId, payload.patch)
+  if (ok) {
+    batchEditVisible.value = false
+    batchEditError.value = null
+  } else {
+    batchEditError.value = recordsStore.error ?? '批量编辑失败'
+  }
+}
+
+async function duplicateSelected(): Promise<void> {
+  await recordsStore.duplicateRecords()
+}
+
+function selectRecordRange(payload: {
+  recordId: string
+  visibleRecordIds: string[]
+}): void {
+  recordsStore.selectRecordRange(payload.recordId, payload.visibleRecordIds)
+}
+
+function clearTransientNoticeTimer(): void {
+  if (transientNoticeTimer !== null) {
+    clearTimeout(transientNoticeTimer)
+    transientNoticeTimer = null
+  }
+}
+
+function showTransientNotice(message: string): void {
+  clearTransientNoticeTimer()
+  transientNotice.value = message
+  transientNoticeTimer = setTimeout(() => {
+    transientNotice.value = null
+    transientNoticeTimer = null
+  }, TRANSIENT_NOTICE_DURATION_MS)
+}
+
+function clearErrorNoticeTimer(): void {
+  if (errorNoticeTimer !== null) {
+    clearTimeout(errorNoticeTimer)
+    errorNoticeTimer = null
+  }
+}
+
+function isErrorNoticePaused(): boolean {
+  return errorNoticeHovered || errorNoticeFocused
+}
+
+function scheduleErrorNoticeDismiss(): void {
+  clearErrorNoticeTimer()
+  if (!recordsStore.error || isErrorNoticePaused()) {
+    return
+  }
+  errorNoticeTimer = setTimeout(() => {
+    errorNoticeTimer = null
+    recordsStore.clearError()
+  }, ERROR_NOTICE_DURATION_MS)
+}
+
+function pauseErrorNoticeTimer(): void {
+  errorNoticeHovered = true
+  clearErrorNoticeTimer()
+}
+
+function resumeErrorNoticeTimer(): void {
+  errorNoticeHovered = false
+  if (recordsStore.error && !isErrorNoticePaused()) {
+    scheduleErrorNoticeDismiss()
+  }
+}
+
+function onErrorNoticeFocusIn(): void {
+  errorNoticeFocused = true
+  clearErrorNoticeTimer()
+}
+
+function onErrorNoticeFocusOut(event: FocusEvent): void {
+  const currentTarget = event.currentTarget
+  if (
+    currentTarget instanceof HTMLElement &&
+    event.relatedTarget instanceof Node &&
+    currentTarget.contains(event.relatedTarget)
+  ) {
+    return
+  }
+  errorNoticeFocused = false
+  if (recordsStore.error && !isErrorNoticePaused()) {
+    scheduleErrorNoticeDismiss()
+  }
+}
+
+function dismissWorkspaceError(): void {
+  clearErrorNoticeTimer()
+  errorNoticeHovered = false
+  errorNoticeFocused = false
+  recordsStore.clearError()
+}
+
+watch(
+  () => [recordsStore.error, recordsStore.errorRevision] as const,
+  ([error]) => {
+    if (error) {
+      if (!isErrorNoticePaused()) {
+        scheduleErrorNoticeDismiss()
+      }
+      return
+    }
+    clearErrorNoticeTimer()
+    errorNoticeHovered = false
+    errorNoticeFocused = false
+  },
+  { immediate: true }
+)
+
+async function undoLastEdit(): Promise<void> {
+  const undone = await recordsStore.undoLastEdit()
+  if (undone) {
+    showTransientNotice('已撤销上一步编辑')
+  }
+}
+
+function isEditableWorkspaceTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
+    return false
+  }
+  if (target.closest('[contenteditable]') !== null) {
+    return true
+  }
+  const tag = target.tagName.toLowerCase()
+  return tag === 'input' || tag === 'textarea' || tag === 'select'
+}
+
+function hasVisibleWorkspaceOverlay(): boolean {
+  if (
+    batchEditVisible.value ||
+    transferVisible.value ||
+    renameVisible.value ||
+    deleteFieldVisible.value
+  ) {
+    return true
+  }
+  return ['.arco-modal-wrapper', '.arco-drawer-wrapper'].some((selector) =>
+    Array.from(document.querySelectorAll<HTMLElement>(selector)).some((element) => {
+      if (element.hidden || element.getAttribute('aria-hidden') === 'true') {
+        return false
+      }
+      const style = window.getComputedStyle(element)
+      return style.display !== 'none' && style.visibility !== 'hidden'
+    })
+  )
+}
+
+function onWorkspaceUndoKeydown(event: KeyboardEvent): void {
+  if (
+    !(event.ctrlKey || event.metaKey) ||
+    event.altKey ||
+    event.shiftKey ||
+    event.key.toLowerCase() !== 'z'
+  ) {
+    return
+  }
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+    return
+  }
+  if (isEditableWorkspaceTarget(event.target)) {
+    return
+  }
+  if (hasVisibleWorkspaceOverlay()) {
+    return
+  }
+  if (!recordsStore.canUndo) {
+    return
+  }
+  event.preventDefault()
+  void undoLastEdit()
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onWorkspaceUndoKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWorkspaceUndoKeydown)
+  clearTransientNoticeTimer()
+  clearErrorNoticeTimer()
+})
+
+async function quickAddRecord(payload: {
+  fields: Record<string, unknown>
+  done?: (ok: boolean) => void
+}): Promise<void> {
+  const created = await recordsStore.createRecord(payload.fields)
+  payload.done?.(created !== null)
+}
+
+function reportGridError(message: string): void {
+  recordsStore.setError(message)
 }
 
 function setLimit(value: number): void {
@@ -186,8 +419,13 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       v-if="selectedCount > 0"
       :count="selectedCount"
       :deleting="recordsStore.saving"
+      :busy="recordsStore.saving"
+      :duplicate-disabled-reason="duplicateDisabledReason"
       @clear="recordsStore.clearSelection"
       @delete="deleteSelected"
+      @batch-edit="openBatchEdit"
+      @duplicate="duplicateSelected"
+      @export-selected="openExportSelected"
     />
     <WorkspaceToolbar
       v-else
@@ -208,10 +446,6 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       @refresh="recordsStore.loadForActiveTable"
     />
 
-    <div v-if="recordsStore.error" class="workspace-error" role="alert">
-      <span>{{ recordsStore.error }}</span>
-      <a-button size="mini" type="text" @click="recordsStore.clearError">关闭</a-button>
-    </div>
     <div v-if="recordsStore.viewNotice" class="workspace-notice" role="status">
       <span>{{ recordsStore.viewNotice }}</span>
       <a-button size="mini" type="text" @click="recordsStore.dismissViewNotice">关闭</a-button>
@@ -230,7 +464,9 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       :loading="recordsStore.loading"
       :column-summaries="recordsStore.columnSummaries"
       :summary-results="recordsStore.summaryResults"
+      :frozen-columns="recordsStore.frozenColumns"
       @toggle-select="recordsStore.toggleRecordSelection"
+      @range-select="selectRecordRange"
       @toggle-all="recordsStore.toggleSelectAll"
       @update-cell="updateCell"
       @open-record="openRecord"
@@ -243,9 +479,27 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       @resize-column="resizeColumn"
       @reorder-field="reorderField"
       @update-column-summary="updateColumnSummary"
+      @undo="undoLastEdit"
+      @toggle-freeze-first-column="recordsStore.toggleFreezeFirstColumn"
+      @quick-add-record="quickAddRecord"
+      @grid-error="reportGridError"
+      @grid-notice="showTransientNotice"
     />
 
-    <TableTransferDrawer v-model:visible="transferVisible" />
+    <BatchEditModal
+      v-model:visible="batchEditVisible"
+      :fields="tableFields"
+      :selected-count="selectedCount"
+      :saving="recordsStore.saving"
+      :error="batchEditError"
+      @submit="submitBatchEdit"
+    />
+
+    <TableTransferDrawer
+      v-model:visible="transferVisible"
+      :initial-tab="transferInitialTab"
+      :initial-export-scope="transferInitialScope"
+    />
 
     <StatusBar
       :total-count="recordsStore.totalCount"
@@ -275,11 +529,51 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
     >
       将删除「{{ deletingField?.displayName }}」列及全部记录中的该字段数据，操作不可恢复。
     </a-modal>
+
+    <div class="workspace-toast-stack">
+      <Transition name="jt-toast">
+        <div
+          v-if="recordsStore.error"
+          class="workspace-error"
+          role="alert"
+          aria-live="assertive"
+          @mouseenter="pauseErrorNoticeTimer"
+          @mouseleave="resumeErrorNoticeTimer"
+          @focusin="onErrorNoticeFocusIn"
+          @focusout="onErrorNoticeFocusOut"
+        >
+          <span class="workspace-error-dot" aria-hidden="true" />
+          <span class="workspace-error-text" :title="recordsStore.error">
+            {{ recordsStore.error }}
+          </span>
+          <button
+            type="button"
+            class="workspace-error-close"
+            aria-label="关闭错误提示"
+            @click="dismissWorkspaceError"
+          >
+            ×
+          </button>
+        </div>
+      </Transition>
+      <Transition name="jt-toast">
+        <div
+          v-if="transientNotice"
+          class="workspace-transient-notice"
+          role="status"
+          aria-live="polite"
+        >
+          <span class="workspace-transient-dot" aria-hidden="true" />
+          <span>{{ transientNotice }}</span>
+        </div>
+      </Transition>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .records-workspace {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -287,17 +581,77 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
   background: var(--jt-surface);
 }
 
-.workspace-error {
+.workspace-toast-stack {
+  position: absolute;
+  left: 50%;
+  bottom: 44px;
+  z-index: var(--jt-sticky-overlay);
+  transform: translateX(-50%);
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--jt-space-2);
-  padding: 6px var(--jt-space-3);
-  border-bottom: 1px solid var(--jt-danger-border, var(--jt-border));
-  background: var(--jt-danger-bg);
-  color: var(--jt-danger);
-  font-size: 11px;
+  gap: 8px;
+  max-width: min(520px, calc(100% - 32px));
+  pointer-events: none;
 }
+
+.workspace-error {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--jt-danger-border);
+  border-radius: var(--jt-radius-round);
+  background: color-mix(in srgb, var(--destructive) 6%, var(--floating-surface));
+  backdrop-filter: blur(10px);
+  box-shadow: var(--jt-shadow-medium);
+  color: color-mix(in srgb, var(--jt-danger) 78%, var(--foreground));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.workspace-error-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--destructive);
+}
+
+.workspace-error-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-error-close {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--jt-radius-round);
+  background: transparent;
+  color: color-mix(in srgb, var(--jt-danger) 78%, var(--foreground));
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.workspace-error-close:hover {
+  background: color-mix(in srgb, var(--destructive) 12%, transparent);
+}
+
+.workspace-error-close:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
 .workspace-notice {
   display: flex;
   align-items: center;
@@ -308,5 +662,47 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
   background: var(--jt-warning-bg);
   color: var(--jt-warning);
   font-size: 11px;
+}
+
+.workspace-transient-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 12px;
+  border: 1px solid var(--floating-border);
+  border-radius: var(--jt-radius-round);
+  background: var(--floating-surface);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--jt-shadow-medium);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.workspace-transient-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--status-success);
+}
+
+.jt-toast-enter-active,
+.jt-toast-leave-active {
+  transition:
+    opacity 140ms ease,
+    transform 140ms ease;
+}
+
+.jt-toast-enter-from,
+.jt-toast-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
 }
 </style>

@@ -11,11 +11,12 @@ import type {
   TrashRecordItem,
   TrashTableItem
 } from '@shared/catalog/catalog-types'
-import type {
-  DataRecord,
-  QueryFilterNode,
-  RecordQueryRequest,
-  RecordQueryResponse
+import {
+  QUERY_DSL_LIMITS,
+  type DataRecord,
+  type QueryFilterNode,
+  type RecordQueryRequest,
+  type RecordQueryResponse
 } from '@shared/query-dsl/query-dsl-types'
 
 const now = '2026-01-01T00:00:00.000Z'
@@ -2764,4 +2765,1213 @@ describe('records store summary refresh after local edits', () => {
     expect(fakeApi.commitChangeSet).toHaveBeenCalledTimes(1)
     expect(fakeApi.queryRecords).not.toHaveBeenCalled()
   })
+})
+
+describe('records store batch operations and selection UX', () => {
+  const multiField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_tags',
+    displayName: '标签',
+    fieldType: 'multi_select',
+    ordinal: 2,
+    definition: {
+      type: 'multi_select',
+      config: {
+        options: [
+          { key: 'a', label: 'A', color: 'blue' },
+          { key: 'b', label: 'B', color: 'green' }
+        ]
+      },
+      nullable: true,
+      defaultValue: null
+    }
+  }
+  const uniqueNullableField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_code',
+    displayName: '编码',
+    ordinal: 3,
+    unique: true,
+    definition: { type: 'short_text', config: {}, nullable: true, defaultValue: null }
+  }
+  const uniqueRequiredField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_required_code',
+    displayName: '必填编码',
+    ordinal: 3,
+    unique: true,
+    definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+  }
+  const uniqueNullableDefaultField: CatalogField = {
+    ...uniqueNullableField,
+    fieldId: 'fld_default_code',
+    displayName: '默认编码',
+    definition: { type: 'short_text', config: {}, nullable: true, defaultValue: 'AUTO' }
+  }
+
+  function dataRecord(
+    id: string,
+    fields: Record<string, unknown>,
+    version = 1
+  ): DataRecord {
+    return {
+      id,
+      version,
+      fields,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null
+    }
+  }
+
+  async function readyWith(
+    fields: CatalogField[],
+    seededRecords: DataRecord[]
+  ): Promise<{
+    workspace: ReturnType<typeof useWorkspaceStore>
+    records: ReturnType<typeof useRecordsStore>
+  }> {
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: fields }
+    })
+    fakeApi.queryRecords.mockResolvedValue({
+      records: seededRecords,
+      totalCount: seededRecords.length,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  function mockCommitEcho(...sources: DataRecord[][]): void {
+    let versionOffset = 0
+    fakeApi.commitChangeSet.mockImplementation(
+      async (
+        _baseId: string,
+        _tableId: string,
+        request: {
+          operations: Array<{
+            kind: string
+            recordId?: string
+            fields?: Record<string, unknown>
+          }>
+        }
+      ) => {
+        versionOffset += 1
+        const allSources = sources.flat()
+        const byId = new Map(allSources.map((record) => [record.id, record]))
+        const recordsOut: DataRecord[] = []
+        for (const [index, operation] of request.operations.entries()) {
+          if (operation.kind === 'CREATE') {
+            recordsOut.push(
+              dataRecord(`rec_created_${versionOffset}_${index}`, { ...operation.fields }, 1)
+            )
+            continue
+          }
+          const source = byId.get(operation.recordId ?? '') ?? allSources[0]
+          if (!source) {
+            continue
+          }
+          const updated = {
+            ...source,
+            version: source.version + offsetForRecord(source.id, versionOffset),
+            fields: { ...source.fields, ...operation.fields },
+            updatedAt: '2026-01-02T00:00:00.000Z'
+          }
+          byId.set(updated.id, updated)
+          recordsOut.push(updated)
+        }
+        return { records: recordsOut, deletedRecordIds: [] }
+      }
+    )
+  }
+
+  const recordVersionIncrements = new Map<string, number>()
+  function offsetForRecord(recordId: string, callIndex: number): number {
+    if (callIndex <= 1) {
+      recordVersionIncrements.set(recordId, 1)
+      return 1
+    }
+    const previous = recordVersionIncrements.get(recordId) ?? 0
+    recordVersionIncrements.set(recordId, previous + 1)
+    return previous + 1
+  }
+
+  function mockVersionedCommit(initialRecords: DataRecord[]): Map<string, DataRecord> {
+    const server = new Map(
+      initialRecords.map((item) => [item.id, { ...item, fields: { ...item.fields } }])
+    )
+    fakeApi.commitChangeSet.mockImplementation(
+      async (
+        _baseId: string,
+        _tableId: string,
+        request: {
+          operations: Array<{
+            kind: string
+            recordId?: string
+            expectedVersion?: number
+            fields?: Record<string, unknown>
+          }>
+        }
+      ) => {
+        const recordsOut: DataRecord[] = []
+        for (const operation of request.operations) {
+          if (operation.kind === 'CREATE') {
+            const created = dataRecord(
+              `rec_created_${server.size + 1}`,
+              { ...operation.fields },
+              1
+            )
+            server.set(created.id, created)
+            recordsOut.push(created)
+            continue
+          }
+          const current = server.get(operation.recordId ?? '')
+          if (!current) {
+            throw new JimoError('NOT_FOUND', `Record not found: ${operation.recordId}`)
+          }
+          if (
+            operation.expectedVersion !== undefined &&
+            operation.expectedVersion !== current.version
+          ) {
+            throw new JimoError(
+              'VERSION_CONFLICT',
+              `Record ${current.id} has been modified`
+            )
+          }
+          const updated: DataRecord = {
+            ...current,
+            version: current.version + 1,
+            fields: { ...current.fields, ...operation.fields },
+            updatedAt: '2026-01-02T00:00:00.000Z'
+          }
+          server.set(updated.id, updated)
+          recordsOut.push(updated)
+        }
+        return { records: recordsOut, deletedRecordIds: [] }
+      }
+    )
+    return server
+  }
+
+  it('supports anchor-based range selection across visible rows and clears the anchor', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A' }),
+      dataRecord('rec_2', { fld_title: 'B' }),
+      dataRecord('rec_3', { fld_title: 'C' })
+    ]
+    const { records } = await readyWith([titleField], seeded)
+    const visibleIds = ['rec_1', 'rec_2', 'rec_3']
+
+    records.toggleRecordSelection('rec_1')
+    expect(records.lastSelectedRecordId).toBe('rec_1')
+    records.selectRecordRange('rec_3', visibleIds)
+    expect(records.selectedRecordIds).toEqual(['rec_1', 'rec_2', 'rec_3'])
+    expect(records.lastSelectedRecordId).toBe('rec_3')
+
+    // Clicking a selected target deselects the range between anchor and target.
+    records.selectRecordRange('rec_2', visibleIds)
+    expect(records.selectedRecordIds).toEqual(['rec_1'])
+    expect(records.lastSelectedRecordId).toBe('rec_2')
+
+    // Clicking an unselected target selects the range again.
+    records.selectRecordRange('rec_3', visibleIds)
+    expect([...records.selectedRecordIds].sort()).toEqual(['rec_1', 'rec_2', 'rec_3'])
+
+    records.clearSelection()
+    expect(records.lastSelectedRecordId).toBeNull()
+    records.selectRecordRange('rec_2', visibleIds)
+    expect(records.selectedRecordIds).toEqual(['rec_2'])
+    // Without a valid anchor the call falls back to toggling the target.
+    records.selectRecordRange('rec_1', ['rec_1', 'rec_3'])
+    expect([...records.selectedRecordIds].sort()).toEqual(['rec_1', 'rec_2'])
+  })
+
+  it('commits one atomic batch update, updates local rows and pushes one undo entry', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A', fld_tags: ['a'] }),
+      dataRecord('rec_2', { fld_title: 'B', fld_tags: ['b'] })
+    ]
+    const { records } = await readyWith([titleField, multiField], seeded)
+    const updatedRecords = [
+      { ...seeded[0], version: 2, fields: { fld_title: 'A', fld_tags: ['a', 'b'] } },
+      { ...seeded[1], version: 2, fields: { fld_title: 'B', fld_tags: ['b'] } }
+    ] as DataRecord[]
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: updatedRecords,
+      deletedRecordIds: []
+    })
+    records.toggleRecordSelection('rec_1')
+    records.toggleRecordSelection('rec_2')
+
+    const ok = await records.batchUpdateSelectedField(multiField.fieldId, {
+      mode: 'append',
+      values: ['b']
+    })
+    expect(ok).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      {
+        provenance: 'ui',
+        operations: [
+          {
+            kind: 'UPDATE',
+            recordId: 'rec_1',
+            expectedVersion: 1,
+            fields: { fld_tags: ['a', 'b'] }
+          },
+          {
+            kind: 'UPDATE',
+            recordId: 'rec_2',
+            expectedVersion: 1,
+            fields: { fld_tags: ['b'] }
+          }
+        ]
+      }
+    )
+    expect(records.records.map((record) => record.version)).toEqual([2, 2])
+    expect(records.records[0]?.fields.fld_tags).toEqual(['a', 'b'])
+    expect(records.canUndo).toBe(true)
+
+    const undoResponse = [
+      { ...seeded[0], version: 3, fields: { fld_title: 'A', fld_tags: ['a'] } },
+      { ...seeded[1], version: 3, fields: { fld_title: 'B', fld_tags: ['b'] } }
+    ] as DataRecord[]
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: undoResponse,
+      deletedRecordIds: []
+    })
+    const undone = await records.undoLastEdit()
+    expect(undone).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      {
+        provenance: 'ui',
+        operations: [
+          {
+            kind: 'UPDATE',
+            recordId: 'rec_1',
+            expectedVersion: 2,
+            fields: { fld_tags: ['a'] }
+          },
+          {
+            kind: 'UPDATE',
+            recordId: 'rec_2',
+            expectedVersion: 2,
+            fields: { fld_tags: ['b'] }
+          }
+        ]
+      }
+    )
+    expect(records.records[0]?.fields.fld_tags).toEqual(['a'])
+    expect(records.canUndo).toBe(false)
+  })
+
+  it('supports multi_select replace and remove batch modes', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A', fld_tags: ['a', 'b'] }),
+      dataRecord('rec_2', { fld_title: 'B', fld_tags: ['a'] })
+    ]
+    const { records } = await readyWith([titleField, multiField], seeded)
+    mockCommitEcho(seeded)
+    records.toggleRecordSelection('rec_1')
+    records.toggleRecordSelection('rec_2')
+    recordVersionIncrements.clear()
+
+    await records.batchUpdateSelectedField(multiField.fieldId, {
+      mode: 'replace',
+      values: ['b']
+    })
+    expect(records.records.map((record) => record.fields.fld_tags)).toEqual([
+      ['b'],
+      ['b']
+    ])
+
+    await records.batchUpdateSelectedField(multiField.fieldId, {
+      mode: 'remove',
+      values: ['b']
+    })
+    expect(records.records.map((record) => record.fields.fld_tags)).toEqual([[], []])
+  })
+
+  it('reports batch failures without corrupting local rows', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A', fld_tags: ['a'] })]
+    const { records } = await readyWith([titleField, multiField], seeded)
+    records.toggleRecordSelection('rec_1')
+    fakeApi.commitChangeSet.mockRejectedValueOnce(
+      new JimoError('VERSION_CONFLICT', 'stale')
+    )
+    const ok = await records.batchUpdateSelectedField(multiField.fieldId, {
+      mode: 'replace',
+      values: ['b']
+    })
+    expect(ok).toBe(false)
+    expect(records.error).toContain('刷新')
+    expect(records.records[0]).toEqual(seeded[0])
+  })
+
+  it('pushes undo entries for cell edits and clears a conflicting entry on undo', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [{ ...seeded[0], version: 2, fields: { fld_title: 'B' } }],
+      deletedRecordIds: []
+    })
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'B')).toBe(true)
+    expect(records.records[0]?.fields.fld_title).toBe('B')
+    expect(records.canUndo).toBe(true)
+
+    fakeApi.commitChangeSet.mockRejectedValueOnce(
+      new JimoError('VERSION_CONFLICT', 'stale')
+    )
+    expect(await records.undoLastEdit()).toBe(false)
+    expect(records.error).toContain('刷新')
+    expect(records.records[0]?.version).toBe(2)
+    expect(records.records[0]?.fields.fld_title).toBe('B')
+    expect(records.canUndo).toBe(false)
+  })
+
+  it('clears the undo stack and frozen state on reset', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [{ ...seeded[0], version: 2, fields: { fld_title: 'B' } }],
+      deletedRecordIds: []
+    })
+    await records.updateRecordCell('rec_1', titleField.fieldId, 'B')
+    records.setFrozenColumns(1)
+    records.toggleRecordSelection('rec_1')
+    expect(records.canUndo).toBe(true)
+
+    records.resetViewState()
+    expect(records.canUndo).toBe(false)
+    expect(records.frozenColumns).toBe(0)
+    expect(records.selectedRecordIds).toEqual([])
+    expect(records.lastSelectedRecordId).toBeNull()
+  })
+
+  it('duplicates selected records with nullable unique fields cleared to null', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A', fld_code: 'CODE-1' }),
+      dataRecord('rec_2', { fld_title: 'B', fld_code: 'CODE-2' })
+    ]
+    const { records } = await readyWith([titleField, uniqueNullableField], seeded)
+    mockCommitEcho(seeded)
+    records.toggleRecordSelection('rec_1')
+    records.toggleRecordSelection('rec_2')
+    recordVersionIncrements.clear()
+
+    const ok = await records.duplicateRecords()
+    expect(ok).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      {
+        provenance: 'ui',
+        operations: [
+          { kind: 'CREATE', fields: { fld_title: 'A', fld_code: null } },
+          { kind: 'CREATE', fields: { fld_title: 'B', fld_code: null } }
+        ]
+      }
+    )
+    expect(records.selectedRecordIds).toEqual([])
+  })
+
+  it('duplicates required unique short_text values with a copy suffix', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A', fld_required_code: 'KA-001' })]
+    const { records } = await readyWith([titleField, uniqueRequiredField], seeded)
+    mockCommitEcho(seeded)
+    records.toggleRecordSelection('rec_1')
+    expect(records.nonNullableUniqueFields.map((field) => field.fieldId)).toEqual([
+      uniqueRequiredField.fieldId
+    ])
+    expect(records.duplicateBlockingReason).toBeNull()
+    expect(await records.duplicateRecords()).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(base.baseId, table.tableId, {
+      provenance: 'ui',
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: { fld_title: 'A', fld_required_code: 'KA-001-copy' }
+        }
+      ]
+    })
+  })
+
+  it('scans off-page prefixes and allocates the next free copy suffix', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A', fld_required_code: 'KA-001' })]
+    const { records } = await readyWith([titleField, uniqueRequiredField], seeded)
+    mockCommitEcho(seeded)
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [
+        dataRecord('rec_offpage', {
+          fld_title: 'B',
+          fld_required_code: 'KA-001-copy'
+        })
+      ],
+      totalCount: 1,
+      limit: QUERY_DSL_LIMITS.maxPageSize,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    records.toggleRecordSelection('rec_1')
+    expect(await records.duplicateRecords()).toBe(true)
+
+    const prefixCall = fakeApi.queryRecords.mock.calls.find((call) => {
+      const query = call[2] as RecordQueryRequest
+      return query.filter?.kind === 'or'
+    })
+    expect(prefixCall?.[0]).toBe(base.baseId)
+    expect(prefixCall?.[1]).toBe(table.tableId)
+    expect(prefixCall?.[2]).toMatchObject({
+      filter: {
+        kind: 'or',
+        children: [
+          {
+            kind: 'predicate',
+            fieldId: uniqueRequiredField.fieldId,
+            operator: 'STARTS_WITH',
+            value: { type: 'STRING', value: 'KA-001' }
+          }
+        ]
+      },
+      limit: QUERY_DSL_LIMITS.maxPageSize
+    })
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(base.baseId, table.tableId, {
+      provenance: 'ui',
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: { fld_title: 'A', fld_required_code: 'KA-001-copy-2' }
+        }
+      ]
+    })
+  })
+
+  it('duplicating an existing copy strips the suffix instead of appending copy-copy', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A', fld_required_code: 'KA-001-copy' })
+    ]
+    const { records } = await readyWith([titleField, uniqueRequiredField], seeded)
+    mockCommitEcho(seeded)
+    records.toggleRecordSelection('rec_1')
+    expect(await records.duplicateRecords()).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(base.baseId, table.tableId, {
+      provenance: 'ui',
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: { fld_title: 'A', fld_required_code: 'KA-001-copy-2' }
+        }
+      ]
+    })
+  })
+
+  it('allocates collision-free values across a batch of duplicates', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A', fld_required_code: 'KA-001' }),
+      dataRecord('rec_2', { fld_title: 'B', fld_required_code: 'KA-001' })
+    ]
+    const { records } = await readyWith([titleField, uniqueRequiredField], seeded)
+    mockCommitEcho(seeded)
+    records.toggleRecordSelection('rec_1')
+    records.toggleRecordSelection('rec_2')
+    expect(await records.duplicateRecords()).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(base.baseId, table.tableId, {
+      provenance: 'ui',
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: { fld_title: 'A', fld_required_code: 'KA-001-copy' }
+        },
+        {
+          kind: 'CREATE',
+          fields: { fld_title: 'B', fld_required_code: 'KA-001-copy-2' }
+        }
+      ]
+    })
+  })
+
+  it('queries multiple distinct prefixes together when batch-duplicating different values', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A', fld_required_code: 'KA-001' }),
+      dataRecord('rec_2', { fld_title: 'B', fld_required_code: 'KB-002' })
+    ]
+    const { records } = await readyWith([titleField, uniqueRequiredField], seeded)
+    mockCommitEcho(seeded)
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [
+        dataRecord('rec_offpage', {
+          fld_title: 'C',
+          fld_required_code: 'KB-002-copy'
+        })
+      ],
+      totalCount: 1,
+      limit: QUERY_DSL_LIMITS.maxPageSize,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    records.toggleRecordSelection('rec_1')
+    records.toggleRecordSelection('rec_2')
+    expect(await records.duplicateRecords()).toBe(true)
+    const prefixCall = fakeApi.queryRecords.mock.calls.find((call) => {
+      const query = call[2] as RecordQueryRequest
+      return query.filter?.kind === 'or'
+    })
+    expect(prefixCall?.[2]).toMatchObject({
+      filter: {
+        kind: 'or',
+        children: expect.arrayContaining([
+          expect.objectContaining({
+            fieldId: uniqueRequiredField.fieldId,
+            operator: 'STARTS_WITH',
+            value: { type: 'STRING', value: 'KA-001' }
+          }),
+          expect.objectContaining({
+            fieldId: uniqueRequiredField.fieldId,
+            operator: 'STARTS_WITH',
+            value: { type: 'STRING', value: 'KB-002' }
+          })
+        ])
+      }
+    })
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(base.baseId, table.tableId, {
+      provenance: 'ui',
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: { fld_title: 'A', fld_required_code: 'KA-001-copy' }
+        },
+        {
+          kind: 'CREATE',
+          fields: { fld_title: 'B', fld_required_code: 'KB-002-copy-2' }
+        }
+      ]
+    })
+  })
+
+  it('blocks required and defaulted unique non-text fields with a clear reason', async () => {
+    const uniqueRequiredInteger: CatalogField = {
+      ...titleField,
+      fieldId: 'fld_required_number',
+      displayName: '必填编号',
+      fieldType: 'integer',
+      ordinal: 4,
+      unique: true,
+      definition: { type: 'integer', config: {}, nullable: false, defaultValue: null }
+    }
+    const uniqueDefaultEmail: CatalogField = {
+      ...titleField,
+      fieldId: 'fld_default_email',
+      displayName: '默认邮箱',
+      fieldType: 'email',
+      ordinal: 5,
+      unique: true,
+      definition: {
+        type: 'email',
+        config: {},
+        nullable: true,
+        defaultValue: 'default@example.com'
+      }
+    }
+    const seeded = [
+      dataRecord('rec_1', {
+        fld_title: 'A',
+        fld_required_number: 7,
+        fld_default_email: 'owner@example.com'
+      })
+    ]
+    const { records } = await readyWith(
+      [titleField, uniqueRequiredInteger, uniqueDefaultEmail],
+      seeded
+    )
+    records.toggleRecordSelection('rec_1')
+    expect(records.duplicateBlockingUniqueFields.map((field) => field.fieldId)).toEqual([
+      uniqueRequiredInteger.fieldId,
+      uniqueDefaultEmail.fieldId
+    ])
+    expect(records.duplicateBlockingReason).toContain('必填编号')
+    expect(records.duplicateBlockingReason).toContain('默认邮箱')
+    expect(records.duplicateBlockingReason).toContain('默认值')
+    expect(await records.duplicateRecords()).toBe(false)
+    expect(fakeApi.commitChangeSet).not.toHaveBeenCalled()
+    expect(records.error).toContain('无法复制记录')
+    expect(records.error).toContain('必填编号')
+  })
+
+  it('aborts duplication when the table switches during the prefix lookup', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A', fld_required_code: 'KA-001' })]
+    const { workspace, records } = await readyWith(
+      [titleField, uniqueRequiredField],
+      seeded
+    )
+    const pending = deferred<RecordQueryResponse>()
+    fakeApi.queryRecords.mockImplementationOnce(() => pending.promise)
+    records.toggleRecordSelection('rec_1')
+    const duplication = records.duplicateRecords()
+    workspace.activeTableId = 'tbl_switched'
+    pending.resolve({
+      records: [
+        dataRecord('rec_offpage', {
+          fld_title: 'B',
+          fld_required_code: 'KA-001-copy'
+        })
+      ],
+      totalCount: 1,
+      limit: QUERY_DSL_LIMITS.maxPageSize,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    expect(await duplication).toBe(false)
+    expect(fakeApi.commitChangeSet).not.toHaveBeenCalled()
+    expect(records.saving).toBe(false)
+  })
+
+  it('persists frozenColumns into saved views and restores it on apply', async () => {
+    const { records } = await readyWith([titleField], [record])
+    records.setFrozenColumns(1)
+    expect(records.frozenColumns).toBe(1)
+    const savedView: NamedView = {
+      ...view,
+      viewId: 'view_frozen',
+      displayName: '冻结首列',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        frozenColumns: 1
+      }
+    }
+    fakeApi.saveView.mockResolvedValue(savedView)
+    fakeApi.listViews.mockResolvedValue([savedView])
+    expect(await records.saveCurrentAsView('冻结首列')).not.toBeNull()
+    expect(fakeApi.saveView).toHaveBeenCalledWith(
+      expect.objectContaining({
+        config: expect.objectContaining({ frozenColumns: 1 })
+      })
+    )
+    records.setFrozenColumns(0)
+    expect(records.isActiveViewDirty).toBe(true)
+    await records.applyView(savedView.viewId)
+    expect(records.frozenColumns).toBe(1)
+    expect(records.isActiveViewDirty).toBe(false)
+
+    records.toggleFreezeFirstColumn()
+    expect(records.frozenColumns).toBe(0)
+    expect(records.isActiveViewDirty).toBe(true)
+  })
+  it('undoes two consecutive edits on the same record with rebased versions', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    mockVersionedCommit(seeded)
+
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'B')).toBe(true)
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'C')).toBe(true)
+    expect(records.records[0]).toMatchObject({ version: 3, fields: { fld_title: 'C' } })
+
+    expect(await records.undoLastEdit()).toBe(true)
+    expect(records.records[0]).toMatchObject({ version: 4, fields: { fld_title: 'B' } })
+    expect(fakeApi.commitChangeSet).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      {
+        provenance: 'ui',
+        operations: [
+          {
+            kind: 'UPDATE',
+            recordId: 'rec_1',
+            expectedVersion: 3,
+            fields: { fld_title: 'B' }
+          }
+        ]
+      }
+    )
+
+    expect(await records.undoLastEdit()).toBe(true)
+    expect(records.records[0]).toMatchObject({ version: 5, fields: { fld_title: 'A' } })
+    expect(fakeApi.commitChangeSet).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      {
+        provenance: 'ui',
+        operations: [
+          {
+            kind: 'UPDATE',
+            recordId: 'rec_1',
+            expectedVersion: 4,
+            fields: { fld_title: 'A' }
+          }
+        ]
+      }
+    )
+    expect(records.canUndo).toBe(false)
+  })
+
+  it('rebases older single-cell history after undoing an overlapping batch edit', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A' }),
+      dataRecord('rec_2', { fld_title: 'B' })
+    ]
+    const { records } = await readyWith([titleField], seeded)
+    mockVersionedCommit(seeded)
+
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'A1')).toBe(true)
+    records.toggleRecordSelection('rec_1')
+    records.toggleRecordSelection('rec_2')
+    expect(
+      await records.batchUpdateSelectedField(titleField.fieldId, {
+        mode: 'set',
+        value: '批量'
+      })
+    ).toBe(true)
+    expect(records.records.map((item) => item.fields.fld_title)).toEqual(['批量', '批量'])
+    expect(records.records.map((item) => item.version)).toEqual([3, 2])
+
+    expect(await records.undoLastEdit()).toBe(true)
+    expect(records.records.map((item) => item.fields.fld_title)).toEqual(['A1', 'B'])
+    expect(records.records.map((item) => item.version)).toEqual([4, 3])
+
+    expect(await records.undoLastEdit()).toBe(true)
+    expect(records.records[0]).toMatchObject({ version: 5, fields: { fld_title: 'A' } })
+    expect(records.records[1]).toMatchObject({ version: 3, fields: { fld_title: 'B' } })
+    expect(fakeApi.commitChangeSet).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      {
+        provenance: 'ui',
+        operations: [
+          {
+            kind: 'UPDATE',
+            recordId: 'rec_1',
+            expectedVersion: 4,
+            fields: { fld_title: 'A' }
+          }
+        ]
+      }
+    )
+  })
+
+  it('keeps conflict detection after an intervening external edit and fails undo on deleted records', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    const server = mockVersionedCommit(seeded)
+
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'B')).toBe(true)
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'C')).toBe(true)
+
+    server.set('rec_1', {
+      ...server.get('rec_1')!,
+      version: 4,
+      fields: { fld_title: 'External' }
+    })
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [server.get('rec_1')!],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    await records.loadRecords({ silent: true })
+    expect(records.records[0]).toMatchObject({
+      version: 4,
+      fields: { fld_title: 'External' }
+    })
+
+    expect(await records.undoLastEdit()).toBe(false)
+    expect(records.error).toContain('刷新')
+    expect(records.records[0]).toMatchObject({
+      version: 4,
+      fields: { fld_title: 'External' }
+    })
+
+    server.delete('rec_1')
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [],
+      totalCount: 0,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    await records.loadRecords({ silent: true })
+    expect(await records.undoLastEdit()).toBe(false)
+    expect(records.error).toContain('撤销失败')
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledTimes(4)
+  })
+
+  it('serializes concurrent undo calls so only one entry is submitted', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    mockVersionedCommit(seeded)
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'B')).toBe(true)
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'C')).toBe(true)
+
+    let releaseUndo!: () => void
+    const undoGate = new Promise<void>((resolve) => {
+      releaseUndo = resolve
+    })
+    const versionedImpl = fakeApi.commitChangeSet.getMockImplementation()!
+    fakeApi.commitChangeSet.mockImplementationOnce(
+      async (baseId: string, tableId: string, request: unknown) => {
+        await undoGate
+        return versionedImpl(baseId, tableId, request)
+      }
+    )
+    const firstUndo = records.undoLastEdit()
+    const secondUndo = records.undoLastEdit()
+    expect(await secondUndo).toBe(false)
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledTimes(3)
+
+    releaseUndo()
+    expect(await firstUndo).toBe(true)
+    expect(records.records[0]).toMatchObject({ version: 4, fields: { fld_title: 'B' } })
+
+    expect(await records.undoLastEdit()).toBe(true)
+    expect(records.records[0]).toMatchObject({ version: 5, fields: { fld_title: 'A' } })
+  })
+
+  it('keeps newer external snapshots when a delayed batch response applies', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    records.toggleRecordSelection('rec_1')
+    const pendingCommit = deferred<{ records: DataRecord[]; deletedRecordIds: string[] }>()
+    fakeApi.commitChangeSet.mockReturnValueOnce(pendingCommit.promise)
+    const pendingBatch = records.batchUpdateSelectedField(titleField.fieldId, {
+      mode: 'set',
+      value: 'B'
+    })
+
+    const external = dataRecord('rec_1', { fld_title: 'External' }, 3)
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [external],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    await records.loadRecords({ silent: true })
+    expect(records.records[0]).toMatchObject({
+      version: 3,
+      fields: { fld_title: 'External' }
+    })
+
+    pendingCommit.resolve({
+      records: [dataRecord('rec_1', { fld_title: 'B' }, 2)],
+      deletedRecordIds: []
+    })
+    expect(await pendingBatch).toBe(true)
+    expect(records.records[0]).toMatchObject({
+      version: 3,
+      fields: { fld_title: 'External' }
+    })
+    expect(records.staleResponseDetected).toBe(true)
+  })
+
+  it('keeps newer external snapshots when a delayed undo response applies', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [dataRecord('rec_1', { fld_title: 'B' }, 2)],
+      deletedRecordIds: []
+    })
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'B')).toBe(true)
+
+    const pendingUndoResponse = deferred<{ records: DataRecord[]; deletedRecordIds: string[] }>()
+    fakeApi.commitChangeSet.mockReturnValueOnce(pendingUndoResponse.promise)
+    const pendingUndo = records.undoLastEdit()
+    const external = dataRecord('rec_1', { fld_title: 'External' }, 4)
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [external],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    await records.loadRecords({ silent: true })
+
+    pendingUndoResponse.resolve({
+      records: [dataRecord('rec_1', { fld_title: 'A' }, 3)],
+      deletedRecordIds: []
+    })
+    expect(await pendingUndo).toBe(true)
+    expect(records.records[0]).toMatchObject({
+      version: 4,
+      fields: { fld_title: 'External' }
+    })
+    expect(records.staleResponseDetected).toBe(true)
+  })
+
+  it('discards an older in-flight query that resolves after a local commit', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    const staleQuery = deferred<RecordQueryResponse>()
+    fakeApi.queryRecords.mockReturnValueOnce(staleQuery.promise)
+    const pendingLoad = records.loadRecords({ silent: true })
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [dataRecord('rec_1', { fld_title: 'B' }, 2)],
+      deletedRecordIds: []
+    })
+    expect(await records.updateRecordCell('rec_1', titleField.fieldId, 'B')).toBe(true)
+    expect(records.records[0]).toMatchObject({ version: 2, fields: { fld_title: 'B' } })
+
+    staleQuery.resolve({
+      records: [dataRecord('rec_1', { fld_title: 'A' }, 1)],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    await pendingLoad
+    expect(records.records[0]).toMatchObject({ version: 2, fields: { fld_title: 'B' } })
+    expect(records.staleResponseDetected).toBe(false)
+  })
+
+  it('keeps rows mounted while an edit-triggered active-query refresh is pending', async () => {
+    const seeded = [dataRecord('rec_1', { fld_title: 'A' })]
+    const { records } = await readyWith([titleField], seeded)
+    records.setSorts([{ fieldId: titleField.fieldId, direction: 'ASC' }])
+    const reload = deferred<RecordQueryResponse>()
+    fakeApi.queryRecords.mockReturnValueOnce(reload.promise)
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [dataRecord('rec_1', { fld_title: 'B' }, 2)],
+      deletedRecordIds: []
+    })
+    const pending = records.updateRecordCell('rec_1', titleField.fieldId, 'B')
+    for (let index = 0; index < 20 && fakeApi.queryRecords.mock.calls.length < 2; index += 1) {
+      await Promise.resolve()
+    }
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(2)
+    expect(records.loading).toBe(false)
+    expect(records.records[0]).toMatchObject({ version: 2, fields: { fld_title: 'B' } })
+
+    reload.resolve({
+      records: [dataRecord('rec_1', { fld_title: 'B' }, 2)],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    expect(await pending).toBe(true)
+    expect(records.loading).toBe(false)
+  })
+
+  it('refreshes relation labels after undo instead of keeping newer expansions', async () => {
+    const relationField: CatalogField = {
+      ...titleField,
+      fieldId: 'fld_relation',
+      displayName: '关联客户',
+      fieldType: 'relation',
+      ordinal: 2,
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: 'tbl_client',
+          labelFieldId: 'fld_name',
+          onDelete: 'SET_NULL'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    }
+    const seeded: DataRecord = {
+      ...dataRecord('rec_1', { fld_title: 'A', fld_relation: 'rec_old' }),
+      expandedRelations: {
+        fld_relation: [{ recordId: 'rec_old', label: '旧客户', deleted: false }]
+      }
+    }
+    const { records } = await readyWith([titleField, relationField], [seeded])
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [dataRecord('rec_1', { fld_title: 'A', fld_relation: 'rec_new' }, 2)],
+      deletedRecordIds: []
+    })
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [
+        {
+          ...dataRecord('rec_1', { fld_title: 'A', fld_relation: 'rec_new' }, 2),
+          expandedRelations: {
+            fld_relation: [{ recordId: 'rec_new', label: '新客户', deleted: false }]
+          }
+        }
+      ],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    expect(await records.updateRecordFields('rec_1', { fld_relation: 'rec_new' })).toBe(true)
+    expect(records.records[0]?.expandedRelations?.fld_relation?.[0]?.label).toBe('新客户')
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [dataRecord('rec_1', { fld_title: 'A', fld_relation: 'rec_old' }, 3)],
+      deletedRecordIds: []
+    })
+    const reload = deferred<RecordQueryResponse>()
+    fakeApi.queryRecords.mockReturnValueOnce(reload.promise)
+    const pendingUndo = records.undoLastEdit()
+    for (let index = 0; index < 20 && fakeApi.queryRecords.mock.calls.length < 3; index += 1) {
+      await Promise.resolve()
+    }
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(3)
+    expect(records.records[0]?.fields.fld_relation).toBe('rec_old')
+    expect(records.records[0]?.expandedRelations?.fld_relation).toBeUndefined()
+
+    reload.resolve({
+      records: [
+        {
+          ...dataRecord('rec_1', { fld_title: 'A', fld_relation: 'rec_old' }, 3),
+          expandedRelations: {
+            fld_relation: [{ recordId: 'rec_old', label: '旧客户', deleted: false }]
+          }
+        }
+      ],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    expect(await pendingUndo).toBe(true)
+    expect(records.records[0]?.expandedRelations?.fld_relation?.[0]?.label).toBe('旧客户')
+  })
+
+  it('refreshes self-relation labels when undo restores the label field', async () => {
+    const selfRelation: CatalogField = {
+      ...titleField,
+      fieldId: 'fld_self_relation',
+      displayName: '上级记录',
+      fieldType: 'relation',
+      ordinal: 2,
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: table.tableId,
+          labelFieldId: titleField.fieldId,
+          onDelete: 'SET_NULL'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    }
+    const selfRow: DataRecord = {
+      ...dataRecord('rec_1', { fld_title: 'Before', fld_self_relation: 'rec_1' }),
+      expandedRelations: {
+        fld_self_relation: [{ recordId: 'rec_1', label: 'Before', deleted: false }]
+      }
+    }
+    const siblingRow: DataRecord = {
+      ...dataRecord('rec_2', { fld_title: 'Sibling', fld_self_relation: 'rec_1' }),
+      expandedRelations: {
+        fld_self_relation: [{ recordId: 'rec_1', label: 'Before', deleted: false }]
+      }
+    }
+    const { records } = await readyWith([titleField, selfRelation], [selfRow, siblingRow])
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [dataRecord('rec_1', { fld_title: 'After', fld_self_relation: 'rec_1' }, 2)],
+      deletedRecordIds: []
+    })
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [
+        {
+          ...selfRow,
+          version: 2,
+          fields: { fld_title: 'After', fld_self_relation: 'rec_1' },
+          expandedRelations: {
+            fld_self_relation: [{ recordId: 'rec_1', label: 'After', deleted: false }]
+          }
+        },
+        {
+          ...siblingRow,
+          expandedRelations: {
+            fld_self_relation: [{ recordId: 'rec_1', label: 'After', deleted: false }]
+          }
+        }
+      ],
+      totalCount: 2,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    expect(await records.updateRecordFields('rec_1', { fld_title: 'After' })).toBe(true)
+    expect(records.records[0]?.expandedRelations?.fld_self_relation?.[0]?.label).toBe('After')
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [dataRecord('rec_1', { fld_title: 'Before', fld_self_relation: 'rec_1' }, 3)],
+      deletedRecordIds: []
+    })
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [
+        {
+          ...selfRow,
+          version: 3,
+          fields: { fld_title: 'Before', fld_self_relation: 'rec_1' },
+          expandedRelations: {
+            fld_self_relation: [{ recordId: 'rec_1', label: 'Before', deleted: false }]
+          }
+        },
+        {
+          ...siblingRow,
+          expandedRelations: {
+            fld_self_relation: [{ recordId: 'rec_1', label: 'Before', deleted: false }]
+          }
+        }
+      ],
+      totalCount: 2,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    expect(await records.undoLastEdit()).toBe(true)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(3)
+    expect(records.records[0]?.fields.fld_title).toBe('Before')
+    expect(records.records[0]?.expandedRelations?.fld_self_relation?.[0]?.label).toBe('Before')
+    expect(records.records[1]?.expandedRelations?.fld_self_relation?.[0]?.label).toBe('Before')
+  })
+
+  it('duplicates nullable unique short_text fields with a non-null default using a copy suffix', async () => {
+    const seeded = [
+      dataRecord('rec_1', { fld_title: 'A', fld_default_code: null })
+    ]
+    const { records } = await readyWith([titleField, uniqueNullableDefaultField], seeded)
+    mockCommitEcho(seeded)
+    records.toggleRecordSelection('rec_1')
+    expect(records.duplicateBlockingUniqueFields).toEqual([])
+    expect(records.duplicateBlockingReason).toBeNull()
+    expect(await records.duplicateRecords()).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(base.baseId, table.tableId, {
+      provenance: 'ui',
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: { fld_title: 'A', fld_default_code: 'AUTO-copy' }
+        }
+      ]
+    })
+  })
+
 })

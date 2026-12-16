@@ -18,6 +18,10 @@ import {
   watchBackendDevRebuilds
 } from './backend/backend-dev-rebuild-watcher'
 import { resolveDesktopWebRoot } from './backend/backend-web-root'
+import {
+  isClipboardPermissionName,
+  isTrustedRendererLocation
+} from './desktop-clipboard-permission'
 import { loadDesktopAppIcon, loadDesktopTrayIcon } from './desktop-app-icon'
 import {
   JIMO_BACKEND_RPC_METHODS,
@@ -133,6 +137,51 @@ if (!gotSingleInstanceLock) {
       }
       return { action: 'deny' }
     })
+
+    // Clipboard access is granted only to this app's trusted renderer main frame; every other
+    // permission request is denied by default.
+    const trustedRendererFilePath = join(__dirname, '../renderer/index.html')
+    const devRendererUrl = process.env.ELECTRON_RENDERER_URL
+    const rendererSession = win.webContents.session
+    rendererSession.setPermissionRequestHandler(
+      (webContents, permission, callback, details) => {
+        const allowed =
+          webContents === win.webContents &&
+          details.isMainFrame === true &&
+          isClipboardPermissionName(permission) &&
+          isTrustedRendererLocation({
+            trustedRendererFilePath,
+            requestingUrl: details.requestingUrl,
+            devRendererUrl,
+            isMainFrame: details.isMainFrame
+          })
+        callback(allowed)
+      }
+    )
+    rendererSession.setPermissionCheckHandler(
+      (webContents, permission, requestingOrigin, details) => {
+        if (
+          !webContents ||
+          webContents !== win.webContents ||
+          details.isMainFrame !== true ||
+          !isClipboardPermissionName(permission)
+        ) {
+          return false
+        }
+        const currentUrl = webContents.getURL()
+        return isTrustedRendererLocation({
+          trustedRendererFilePath,
+          // Electron reports only 'file://' in requestingOrigin for packaged pages, so compare
+          // the document identity against the WebContents's actual main-frame URL.
+          requestingUrl: currentUrl.startsWith('file:')
+            ? currentUrl
+            : details.requestingUrl ?? currentUrl,
+          requestingOrigin,
+          devRendererUrl,
+          isMainFrame: details.isMainFrame
+        })
+      }
+    )
 
     win.on('maximize', () => {
       win.webContents.send('jimo:window:maximized-changed', true)

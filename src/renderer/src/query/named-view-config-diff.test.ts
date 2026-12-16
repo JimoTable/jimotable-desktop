@@ -556,3 +556,60 @@ describe('findInvalidFilterFieldIds / reconcileNamedViewConfig', () => {
     expect(reconciled.invalidFilterFieldIds).toEqual(['fld_deleted'])
   })
 })
+
+describe('frozenColumns view config', () => {
+  it('omits frozenColumns for 0 and persists 1', () => {
+    expect(
+      buildNamedViewConfigFromWorkingState(workingState({ frozenColumns: 0 }), orderedTableFields)
+    ).not.toHaveProperty('frozenColumns')
+    expect(
+      buildNamedViewConfigFromWorkingState(workingState(), orderedTableFields)
+    ).not.toHaveProperty('frozenColumns')
+    expect(
+      buildNamedViewConfigFromWorkingState(workingState({ frozenColumns: 1 }), orderedTableFields)
+    ).toHaveProperty('frozenColumns', 1)
+  })
+
+  it('preserves frozenColumns 1 through reconciliation and normalizes 0/omitted', () => {
+    const preserved = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        frozenColumns: 1
+      },
+      orderedTableFields
+    )
+    expect(preserved.config.frozenColumns).toBe(1)
+
+    const explicitZero = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        frozenColumns: 0
+      },
+      orderedTableFields
+    )
+    expect(explicitZero.config).not.toHaveProperty('frozenColumns')
+  })
+
+  it('treats omitted and explicit 0 as clean and 1 as dirty', () => {
+    const savedWithout: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    const savedZero: NamedViewConfig = { ...savedWithout, frozenColumns: 0 }
+    const savedOne: NamedViewConfig = { ...savedWithout, frozenColumns: 1 }
+
+    expect(isNamedViewConfigDirty(savedWithout, workingState({ frozenColumns: 0 }), orderedTableFields)).toBe(false)
+    expect(isNamedViewConfigDirty(savedZero, workingState(), orderedTableFields)).toBe(false)
+    expect(isNamedViewConfigDirty(savedWithout, workingState({ frozenColumns: 1 }), orderedTableFields)).toBe(true)
+    expect(isNamedViewConfigDirty(savedOne, workingState({ frozenColumns: 1 }), orderedTableFields)).toBe(false)
+    expect(isNamedViewConfigDirty(savedOne, workingState({ frozenColumns: 0 }), orderedTableFields)).toBe(true)
+  })
+})

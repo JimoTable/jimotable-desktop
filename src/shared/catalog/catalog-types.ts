@@ -143,6 +143,37 @@ export const COLUMN_SUMMARY_OPS = [
 
 export type ColumnSummaryOp = (typeof COLUMN_SUMMARY_OPS)[number]
 
+const UNIVERSAL_COLUMN_SUMMARY_OPS: ReadonlySet<ColumnSummaryOp> = new Set([
+  'count_all',
+  'count_filled',
+  'count_empty',
+  'percent_filled',
+  'percent_empty',
+  'count_unique'
+])
+
+/** Single source of truth for which summary operators are valid per field type. */
+export function isColumnSummaryOpSupported(
+  fieldType: FieldType,
+  op: ColumnSummaryOp
+): boolean {
+  if (UNIVERSAL_COLUMN_SUMMARY_OPS.has(op)) {
+    return true
+  }
+  switch (fieldType) {
+    case 'integer':
+    case 'decimal':
+      return op === 'sum' || op === 'avg' || op === 'min' || op === 'max'
+    case 'date':
+    case 'datetime':
+      return op === 'earliest' || op === 'latest'
+    case 'boolean':
+      return op === 'checked_count' || op === 'checked_percent'
+    default:
+      return false
+  }
+}
+
 /** Payload cap shared by the table engine and the MCP schema for `NamedViewConfig.fieldOrder`. */
 export const MAX_NAMED_VIEW_FIELD_ORDER = 500
 
@@ -160,6 +191,8 @@ export interface NamedViewConfig {
   /** Legacy compatibility field: density toggles are intentionally not exposed in the UI. */
   density?: WorkspaceDensity
   columnSummaries?: Record<string, ColumnSummaryOp>
+  /** Number of leading columns pinned in this view; omitted/0 means no frozen columns. */
+  frozenColumns?: 0 | 1
 }
 
 export interface NamedView {

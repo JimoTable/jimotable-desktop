@@ -1,4 +1,9 @@
-import type { CatalogField, ColumnSummaryOp, FieldType } from '@shared/catalog/catalog-types'
+import {
+  isColumnSummaryOpSupported,
+  type CatalogField,
+  type ColumnSummaryOp,
+  type FieldType
+} from '@shared/catalog/catalog-types'
 import { COLUMN_SUMMARY_OPS } from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
 import {
@@ -115,35 +120,12 @@ function columnExpr(field: CatalogField): string {
   return quoteSqliteIdentifier(toPhysicalColumnName(field.fieldId))
 }
 
-const UNIVERSAL_SUMMARY_OPS: ReadonlySet<ColumnSummaryOp> = new Set([
-  'count_all',
-  'count_filled',
-  'count_empty',
-  'percent_filled',
-  'percent_empty',
-  'count_unique'
-])
-
 /** Summary operators are constrained per field type so SQLite never coerces text into numbers. */
 export function isSummaryOpSupportedForField(
   fieldType: FieldType,
   op: ColumnSummaryOp
 ): boolean {
-  if (UNIVERSAL_SUMMARY_OPS.has(op)) {
-    return true
-  }
-  switch (fieldType) {
-    case 'integer':
-    case 'decimal':
-      return op === 'sum' || op === 'avg' || op === 'min' || op === 'max'
-    case 'date':
-    case 'datetime':
-      return op === 'earliest' || op === 'latest'
-    case 'boolean':
-      return op === 'checked_count' || op === 'checked_percent'
-    default:
-      return false
-  }
+  return isColumnSummaryOpSupported(fieldType, op)
 }
 
 function readTypedQueryValue(
@@ -978,10 +960,16 @@ function decodeSummaryValue(
  * Compiles a Query DSL request into 100% parameterized SQL plus expand metadata.
  * Every identifier comes from the guard; every user value is bound.
  */
+export interface CompileRecordQueryOptions {
+  /** Internal row selection filter; every id is bound as a `?` parameter. */
+  recordIds?: readonly string[]
+}
+
 export function compileRecordQuery(
   tableId: string,
   request: RecordQueryRequest,
-  fields: CatalogField[]
+  fields: CatalogField[],
+  options: CompileRecordQueryOptions = {}
 ): CompiledRecordQuery {
   if (request === null || typeof request !== 'object' || Array.isArray(request)) {
     invalidQuery('Query request must be an object')
@@ -1008,8 +996,13 @@ export function compileRecordQuery(
   const expands = compileExpands(request.expands, fieldById)
   const filterClause = compileFilter(request.filter, fieldById)
   const searchClause = compileSearchKeyword(request.searchKeyword, fields)
-  const whereSql = `"_deleted_at" IS NULL AND (${filterClause.sql}) AND (${searchClause.sql})`
-  const whereParams = [...filterClause.params, ...searchClause.params]
+  const recordIds = options.recordIds ?? []
+  const recordIdClause =
+    recordIds.length > 0
+      ? ` AND "_id" IN (${recordIds.map(() => '?').join(', ')})`
+      : ''
+  const whereSql = `"_deleted_at" IS NULL AND (${filterClause.sql}) AND (${searchClause.sql})${recordIdClause}`
+  const whereParams = [...filterClause.params, ...searchClause.params, ...recordIds]
   const table = quoteSqliteIdentifier(toPhysicalTableName(tableId))
   const column = (fieldId: string): string => columnExpr(fieldById.get(fieldId) as CatalogField)
   // Grouping requires the page to stay contiguous per group tuple; group keys

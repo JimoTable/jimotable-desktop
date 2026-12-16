@@ -102,6 +102,8 @@ export interface RecordQueryRequest {
   summaries?: QuerySummarySpec[]
   limit?: number
   offset?: number
+  /** Named view whose saved filter/sorts/groups/summaries seed the request; caller fields override. */
+  viewId?: string
 }
 
 export interface ExpandedRelationItem {

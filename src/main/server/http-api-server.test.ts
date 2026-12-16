@@ -1262,3 +1262,362 @@ describe('workspace event stream backpressure and limits', () => {
     vi.useRealTimers()
   })
 })
+
+describe('HTTP API view queries and recordIds exports', () => {
+  it('forwards viewId on records/query and recordIds on export and documents them in OpenAPI', async () => {
+    const directory = createTempDirectory()
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    const status = await core.start()
+    const baseUrl = status.loopbackApiUrl
+
+    const createdBase = await jsonRequest<CatalogBase>(
+      `${baseUrl}/api/v1/bases`,
+      { method: 'POST', ...jsonBody({ displayName: 'View HTTP Base' }) }
+    )
+    const createdTable = await jsonRequest<CatalogTable>(
+      `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/tables`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          displayName: 'View HTTP Table',
+          initialFields: [
+            { displayName: 'Name', fieldType: 'short_text' },
+            { displayName: 'Qty', fieldType: 'integer' }
+          ]
+        })
+      }
+    )
+    const schema = await jsonRequest<{
+      fieldsByTableId: Record<string, Array<{ fieldId: string; displayName: string }>>
+    }>(`${baseUrl}/api/v1/bases/${createdBase.body.baseId}/schema`)
+    const fields = schema.body.fieldsByTableId[createdTable.body.tableId] ?? []
+    const nameField = fields.find((field) => field.displayName === 'Name')
+    const qtyField = fields.find((field) => field.displayName === 'Qty')
+    if (!nameField || !qtyField) {
+      throw new Error('Expected Name and Qty fields')
+    }
+
+    const committed = await jsonRequest<{
+      records: Array<{ id: string; fields: Record<string, unknown> }>
+    }>(
+      `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/tables/${createdTable.body.tableId}/records/change-sets:commit`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          operations: [
+            { kind: 'CREATE', fields: { [nameField.fieldId]: 'Low', [qtyField.fieldId]: 1 } },
+            { kind: 'CREATE', fields: { [nameField.fieldId]: 'Mid', [qtyField.fieldId]: 2 } },
+            { kind: 'CREATE', fields: { [nameField.fieldId]: 'High', [qtyField.fieldId]: 3 } }
+          ]
+        })
+      }
+    )
+    const idByName = new Map(
+      committed.body.records.map((record) => [
+        String(record.fields[nameField.fieldId]),
+        record.id
+      ])
+    )
+
+    const savedView = await jsonRequest<{
+      viewId: string
+      config: { frozenColumns?: number }
+    }>(
+      `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/tables/${createdTable.body.tableId}/views`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          displayName: 'Qty >= 2',
+          config: {
+            filter: {
+              kind: 'predicate',
+              fieldId: qtyField.fieldId,
+              operator: 'GTE',
+              value: { type: 'INTEGER', value: 2 }
+            },
+            sorts: [{ fieldId: qtyField.fieldId, direction: 'DESC' }],
+            hiddenFieldIds: [],
+            columnWidths: {},
+            frozenColumns: 1
+          }
+        })
+      }
+    )
+    expect(savedView.status).toBe(200)
+    expect(savedView.body.config.frozenColumns).toBe(1)
+
+    const viewQuery = await jsonRequest<{
+      totalCount: number
+      records: Array<{ fields: Record<string, unknown> }>
+    }>(
+      `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/tables/${createdTable.body.tableId}/records/query`,
+      {
+        method: 'POST',
+        ...jsonBody({ viewId: savedView.body.viewId })
+      }
+    )
+    expect(viewQuery.status).toBe(200)
+    expect(viewQuery.body.totalCount).toBe(2)
+    expect(
+      viewQuery.body.records.map((record) => record.fields[nameField.fieldId])
+    ).toEqual(['High', 'Mid'])
+
+    const selectedExport = await jsonRequest<{
+      rowCount: number
+      bytesBase64: string
+    }>(
+      `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/tables/${createdTable.body.tableId}/tabular/export`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          format: 'csv',
+          fieldIds: [nameField.fieldId, qtyField.fieldId],
+          recordIds: [idByName.get('Low'), idByName.get('High')],
+          query: { sorts: [{ fieldId: qtyField.fieldId, direction: 'DESC' }] }
+        })
+      }
+    )
+    expect(selectedExport.status).toBe(200)
+    expect(selectedExport.body.rowCount).toBe(2)
+    const csvText = Buffer.from(selectedExport.body.bytesBase64, 'base64')
+      .toString('utf8')
+      .replace(/^\uFEFF/, '')
+    expect(csvText.split('\r\n').filter(Boolean)).toEqual([
+      'Name,Qty',
+      'High,3',
+      'Low,1'
+    ])
+
+    const viewSelectedExport = await jsonRequest<{
+      rowCount: number
+      bytesBase64: string
+    }>(
+      `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/tables/${createdTable.body.tableId}/tabular/export`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          format: 'csv',
+          fieldIds: [nameField.fieldId],
+          recordIds: [idByName.get('Low'), idByName.get('Mid'), idByName.get('High')],
+          query: { viewId: savedView.body.viewId }
+        })
+      }
+    )
+    expect(viewSelectedExport.status).toBe(200)
+    expect(viewSelectedExport.body.rowCount).toBe(2)
+    expect(
+      Buffer.from(viewSelectedExport.body.bytesBase64, 'base64')
+        .toString('utf8')
+        .replace(/^\uFEFF/, '')
+        .split('\r\n')
+        .filter(Boolean)
+    ).toEqual(['Name', 'High', 'Mid'])
+
+    const openApi = await jsonRequest<Record<string, unknown>>(
+      `${baseUrl}/api/v1/openapi.json`
+    )
+    expect(openApi.status).toBe(200)
+    expect(openApi.text).toContain('"viewId"')
+    expect(openApi.text).toContain('"recordIds"')
+    expect(openApi.text).toContain('"frozenColumns"')
+    expect(openApi.text).toContain('"valueMode"')
+  })
+
+  it('forwards valueMode display/raw on tabular export and rejects invalid values', async () => {
+    const directory = createTempDirectory()
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    const status = await core.start()
+    const baseUrl = status.loopbackApiUrl
+    const base = await core.engine.createBase({ displayName: 'HTTP Display Base' })
+    const table = await core.engine.createTable({
+      baseId: base.baseId,
+      displayName: 'HTTP Display Table'
+    })
+    const titleField = await core.engine.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Title',
+      fieldType: 'short_text'
+    })
+    const levelField = await core.engine.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Level',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: {
+          options: [{ key: 'ka', label: 'KA大客户', color: 'blue' }]
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const activeField = await core.engine.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Active',
+      fieldType: 'boolean'
+    })
+    await core.engine.commitChangeSet(base.baseId, table.tableId, {
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: {
+            [titleField.fieldId]: '甲',
+            [levelField.fieldId]: 'ka',
+            [activeField.fieldId]: true
+          }
+        }
+      ]
+    })
+    const exportUrl = `${baseUrl}/api/v1/bases/${base.baseId}/tables/${table.tableId}/tabular/export`
+    const display = await jsonRequest<{ rowCount: number; bytesBase64: string }>(exportUrl, {
+      method: 'POST',
+      ...jsonBody({
+        format: 'csv',
+        valueMode: 'display',
+        fieldIds: [titleField.fieldId, levelField.fieldId, activeField.fieldId]
+      })
+    })
+    expect(display.status).toBe(200)
+    expect(display.body.rowCount).toBe(1)
+    expect(
+      Buffer.from(display.body.bytesBase64, 'base64')
+        .toString('utf8')
+        .replace(/^\uFEFF/, '')
+        .split('\r\n')
+        .filter(Boolean)
+    ).toEqual(['Title,Level,Active', '甲,KA大客户,是'])
+
+    const raw = await jsonRequest<{ bytesBase64: string }>(exportUrl, {
+      method: 'POST',
+      ...jsonBody({
+        format: 'csv',
+        fieldIds: [levelField.fieldId, activeField.fieldId]
+      })
+    })
+    expect(raw.status).toBe(200)
+    expect(
+      Buffer.from(raw.body.bytesBase64, 'base64')
+        .toString('utf8')
+        .replace(/^\uFEFF/, '')
+        .split('\r\n')
+        .filter(Boolean)
+    ).toEqual(['Level,Active', 'ka,true'])
+
+    const explicitRaw = await jsonRequest<{ bytesBase64: string }>(exportUrl, {
+      method: 'POST',
+      ...jsonBody({
+        format: 'csv',
+        valueMode: 'raw',
+        fieldIds: [levelField.fieldId, activeField.fieldId]
+      })
+    })
+    expect(explicitRaw.status).toBe(200)
+    expect(explicitRaw.body.bytesBase64).toBe(raw.body.bytesBase64)
+
+    const invalid = await jsonRequest<{ error: { code: string; message?: string } }>(exportUrl, {
+      method: 'POST',
+      ...jsonBody({ format: 'csv', valueMode: 'bogus' })
+    })
+    expect(invalid.status).toBe(400)
+    expect(invalid.body.error.code).toBe('INVALID_PAYLOAD')
+    expect(invalid.text).toContain('valueMode')
+  })
+})
+
+describe('HTTP MCP resources under LAN auth', () => {
+  it('requires the LAN key for MCP resources and serves them to authorized LAN clients', async () => {
+    const directory = createTempDirectory()
+    let spoofedRemote: string | undefined
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      resolveRemoteAddress: () => spoofedRemote
+    })
+    const started = await core.start()
+    const base = await core.engine.createBase({ displayName: 'Resource Base' })
+    const table = await core.engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Resource Table'
+    })
+    await core.engine.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text'
+    })
+    const schemaUri = `jimotable://bases/${encodeURIComponent(base.baseId)}/schema`
+
+    const loopbackClient = new Client({ name: 'loopback-resource', version: '1.0.0' })
+    await loopbackClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${started.loopbackApiUrl}/mcp`))
+    )
+    const loopbackRead = await loopbackClient.readResource({ uri: schemaUri })
+    const loopbackText = (loopbackRead.contents[0] as { text?: string }).text ?? ''
+    expect(JSON.parse(loopbackText).base.baseId).toBe(base.baseId)
+    await loopbackClient.close()
+
+    const lanStatus = await core.updateAccessConfig({ lanEnabled: true })
+    expect(lanStatus.accessConfig.lanAccessKeyEnabled).toBe(true)
+    spoofedRemote = '203.0.113.30'
+
+    const denied = await fetch(`${lanStatus.loopbackApiUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'resources/read',
+        params: { uri: 'jimotable://workspace/bases' }
+      })
+    })
+    expect(denied.status).toBe(401)
+    await denied.arrayBuffer()
+
+    const missingKeyClient = new Client({ name: 'missing-key-mcp', version: '1.0.0' })
+    await expect(
+      missingKeyClient.connect(
+        new StreamableHTTPClientTransport(new URL(`${lanStatus.loopbackApiUrl}/mcp`))
+      )
+    ).rejects.toThrow()
+    await missingKeyClient.close().catch(() => {})
+
+    const lanClient = new Client({ name: 'lan-resource-mcp', version: '1.0.0' })
+    await lanClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${lanStatus.loopbackApiUrl}/mcp`), {
+        requestInit: {
+          headers: { 'x-jimo-access-key': lanStatus.accessConfig.lanAccessKey }
+        }
+      })
+    )
+    try {
+      const workspaceRead = await lanClient.readResource({
+        uri: 'jimotable://workspace/bases'
+      })
+      const workspaceText = (workspaceRead.contents[0] as { text?: string }).text ?? ''
+      expect(JSON.parse(workspaceText)).toEqual(await core.listBases())
+      expect(workspaceText).not.toContain(lanStatus.accessConfig.lanAccessKey)
+      const schemaRead = await lanClient.readResource({ uri: schemaUri })
+      const schemaText = (schemaRead.contents[0] as { text?: string }).text ?? ''
+      const schemaPayload = JSON.parse(schemaText) as {
+        base: CatalogBase
+        fieldsByTableId: Record<string, unknown[]>
+      }
+      expect(schemaPayload.base.baseId).toBe(base.baseId)
+      expect(schemaPayload.fieldsByTableId[table.tableId]).toHaveLength(1)
+    } finally {
+      await lanClient.close()
+    }
+  })
+})

@@ -56,6 +56,7 @@ import {
 import { RecordMutationGateway } from './record-mutation-gateway'
 import { TabularFileTransferService } from './tabular-file-transfer'
 import { TrashPurgeService } from './trash-purge-service'
+import { buildViewBackedQuery } from './view-query-resolver'
 
 interface BackupTableRow {
   table_id: string
@@ -474,12 +475,39 @@ export class TableEngine {
   }
 
   // Records & Query DSL
+  /**
+   * Resolves query.viewId against the saved view and live fields before the DSL compiler runs.
+   * Without a viewId the original request is returned untouched.
+   */
+  resolveQueryRequest(
+    baseId: string,
+    tableId: string,
+    query: RecordQueryRequest
+  ): RecordQueryRequest {
+    if (!query || typeof query !== 'object' || Array.isArray(query)) {
+      return query
+    }
+    if (query.viewId === undefined) {
+      return query
+    }
+    if (typeof query.viewId !== 'string' || query.viewId.trim().length === 0) {
+      throw new JimoError('INVALID_PAYLOAD', 'viewId must be a non-empty string')
+    }
+    const view = this.namedViews.getView(baseId, tableId, query.viewId)
+    const fields = this.catalog.listFields(tableId)
+    return buildViewBackedQuery(view, fields, query)
+  }
+
   async queryRecords(
     baseId: string,
     tableId: string,
     query: RecordQueryRequest
   ): Promise<RecordQueryResponse> {
-    return this.records.queryRecords(baseId, tableId, query)
+    if (!query || typeof query !== 'object' || Array.isArray(query) || query.viewId === undefined) {
+      return this.records.queryRecords(baseId, tableId, query)
+    }
+    const effectiveQuery = this.resolveQueryRequest(baseId, tableId, query)
+    return this.records.queryRecords(baseId, tableId, effectiveQuery)
   }
 
   async getRecord(baseId: string, tableId: string, recordId: string): Promise<DataRecord> {

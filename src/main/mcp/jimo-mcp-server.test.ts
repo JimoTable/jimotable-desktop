@@ -706,6 +706,267 @@ describe('JimoTable MCP strict schemas and named views', () => {
       }).success
     ).toBe(false)
   })
+
+  it('queries named views through top-level and nested viewId and rejects conflicts', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+    const qty = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Qty',
+      fieldType: 'integer'
+    })) as unknown as CatalogField
+    await callTool(client, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      request: {
+        operations: [
+          { kind: 'CREATE', fields: { [field.fieldId]: 'Alpha', [qty.fieldId]: 5 } },
+          { kind: 'CREATE', fields: { [field.fieldId]: 'Beta', [qty.fieldId]: 10 } },
+          { kind: 'CREATE', fields: { [field.fieldId]: 'Gamma', [qty.fieldId]: 20 } }
+        ]
+      }
+    })
+    const saved = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'High quantity',
+      config: {
+        filter: {
+          kind: 'predicate',
+          fieldId: qty.fieldId,
+          operator: 'GTE',
+          value: { type: 'INTEGER', value: 10 }
+        },
+        sorts: [{ fieldId: qty.fieldId, direction: 'DESC' }],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        frozenColumns: 1
+      }
+    })) as unknown as NamedView
+    expect(saved.config.frozenColumns).toBe(1)
+
+    const namesOf = (payload: ToolPayload): unknown[] =>
+      (payload.records as Array<{ fields: Record<string, unknown> }>).map(
+        (record) => record.fields[field.fieldId]
+      )
+    const viaTopLevel = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      viewId: saved.viewId
+    })
+    expect(viaTopLevel.totalCount).toBe(2)
+    expect(namesOf(viaTopLevel)).toEqual(['Gamma', 'Beta'])
+
+    const viaQuery = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      query: { viewId: saved.viewId }
+    })
+    expect(viaQuery.totalCount).toBe(2)
+    expect(namesOf(viaQuery)).toEqual(['Gamma', 'Beta'])
+
+    const sameViewTwice = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      viewId: saved.viewId,
+      query: { viewId: saved.viewId }
+    })
+    expect(namesOf(sameViewTwice)).toEqual(['Gamma', 'Beta'])
+
+    const conflict = await client.callTool({
+      name: 'jimo_query_records',
+      arguments: {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        viewId: saved.viewId,
+        query: { viewId: 'view_other' }
+      }
+    })
+    expect(conflict.isError).toBe(true)
+    const conflictText =
+      Array.isArray(conflict.content) && conflict.content[0]?.type === 'text'
+        ? conflict.content[0].text
+        : ''
+    expect(conflictText).toContain('INVALID_PAYLOAD')
+    expect(conflictText).toContain('conflicts')
+
+    const invalidFrozen = await client.callTool({
+      name: 'jimo_save_view',
+      arguments: {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        displayName: 'Invalid frozen',
+        config: {
+          filter: { kind: 'matchAll' },
+          sorts: [],
+          hiddenFieldIds: [],
+          columnWidths: {},
+          frozenColumns: 2
+        }
+      }
+    })
+    expect(invalidFrozen.isError).toBe(true)
+  })
+
+  it('exposes update/delete base, restore table and purge record parity tools', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+
+    const renamed = await callTool(client, 'jimo_update_base', {
+      baseId: base.baseId,
+      displayName: 'Renamed Schema Base'
+    })
+    expect(renamed.displayName).toBe('Renamed Schema Base')
+
+    const committed = (await callTool(client, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      request: {
+        operations: [{ kind: 'CREATE', fields: { [field.fieldId]: 'to purge' } }]
+      }
+    })) as unknown as { records: Array<{ id: string }> }
+    const recordId = committed.records[0]?.id
+    if (!recordId) {
+      throw new Error('Expected a created record')
+    }
+    await callTool(client, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      request: { operations: [{ kind: 'DELETE', recordId }] }
+    })
+    expect(
+      (await callTool(client, 'jimo_list_trash', { baseId: base.baseId })).records
+    ).toHaveLength(1)
+
+    const purged = await callTool(client, 'jimo_purge_record', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      recordId
+    })
+    expect(purged).toEqual({ ok: true })
+    expect(
+      (await callTool(client, 'jimo_list_trash', { baseId: base.baseId })).records
+    ).toEqual([])
+    await expect(
+      callTool(client, 'jimo_get_record', {
+        baseId: base.baseId,
+        tableId: table.tableId,
+        recordId
+      })
+    ).rejects.toThrow(/NOT_FOUND/)
+
+    await callTool(client, 'jimo_delete_table', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })
+    const deletedSchema = (await callTool(client, 'jimo_get_base_schema', {
+      baseId: base.baseId
+    })) as unknown as { tables: Array<{ tableId: string }> }
+    expect(deletedSchema.tables).toEqual([])
+    const restored = await callTool(client, 'jimo_restore_table', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })
+    expect(restored.tableId).toBe(table.tableId)
+    const restoredSchema = (await callTool(client, 'jimo_get_base_schema', {
+      baseId: base.baseId
+    })) as unknown as { tables: Array<{ tableId: string }> }
+    expect(restoredSchema.tables.map((entry) => entry.tableId)).toContain(table.tableId)
+
+    const refused = await client.callTool({
+      name: 'jimo_delete_base',
+      arguments: { baseId: base.baseId, confirm: false }
+    })
+    expect(refused.isError).toBe(true)
+    const beforeDelete = (await callTool(client, 'jimo_list_bases')) as unknown as CatalogBase[]
+    expect(beforeDelete.some((entry) => entry.baseId === base.baseId)).toBe(true)
+
+    const deleted = await callTool(client, 'jimo_delete_base', {
+      baseId: base.baseId,
+      confirm: true
+    })
+    expect(deleted).toEqual({ ok: true })
+    const afterDelete = (await callTool(client, 'jimo_list_bases')) as unknown as CatalogBase[]
+    expect(afterDelete.some((entry) => entry.baseId === base.baseId)).toBe(false)
+  })
+
+  it('serves read-only workspace and base schema resources without leaking paths or keys', async () => {
+    const { core, client } = await connectCore()
+    const { base, table } = await createFixture(core)
+    const status = await core.getRuntimeStatus()
+    const bases = (await callTool(client, 'jimo_list_bases')) as unknown as CatalogBase[]
+
+    const listedResources = await client.listResources()
+    const workspaceResource = listedResources.resources.find(
+      (resource) => resource.uri === 'jimotable://workspace/bases'
+    )
+    expect(workspaceResource?.mimeType).toBe('application/json')
+
+    const schemaUri = `jimotable://bases/${encodeURIComponent(base.baseId)}/schema`
+    const schemaResource = listedResources.resources.find(
+      (resource) => resource.uri === schemaUri
+    )
+    expect(schemaResource).toMatchObject({
+      uri: schemaUri,
+      name: 'Schema Base schema',
+      mimeType: 'application/json'
+    })
+
+    const templates = await client.listResourceTemplates()
+    expect(
+      templates.resourceTemplates.some(
+        (template) => template.uriTemplate === 'jimotable://bases/{baseId}/schema'
+      )
+    ).toBe(true)
+
+    const assertNoLeak = (text: string): void => {
+      expect(text).not.toContain(status.userDataDir)
+      expect(text).not.toContain(status.sqlitePath)
+      expect(text).not.toContain(status.attachmentsDir)
+      if (status.accessConfig.lanAccessKey.length > 0) {
+        expect(text).not.toContain(status.accessConfig.lanAccessKey)
+      }
+      expect(text).not.toContain('lanAccessKey')
+      expect(text).not.toMatch(/\n\s+at\s/)
+    }
+
+    const workspaceRead = await client.readResource({ uri: 'jimotable://workspace/bases' })
+    const workspaceContents = workspaceRead.contents[0] as {
+      mimeType?: string
+      text?: string
+    }
+    expect(workspaceContents.mimeType).toBe('application/json')
+    const workspaceText = workspaceContents.text ?? ''
+    expect(JSON.parse(workspaceText)).toEqual(bases)
+    assertNoLeak(workspaceText)
+
+    const schemaRead = await client.readResource({ uri: schemaUri })
+    const schemaContents = schemaRead.contents[0] as {
+      mimeType?: string
+      text?: string
+    }
+    expect(schemaContents.mimeType).toBe('application/json')
+    const schemaText = schemaContents.text ?? ''
+    const schemaPayload = JSON.parse(schemaText) as {
+      base: CatalogBase
+      fieldsByTableId: Record<string, CatalogField[]>
+    }
+    expect(schemaPayload.base.baseId).toBe(base.baseId)
+    expect(schemaPayload.fieldsByTableId[table.tableId]?.[0]?.displayName).toBe('Name')
+    assertNoLeak(schemaText)
+
+    let missingError: unknown
+    try {
+      await client.readResource({ uri: 'jimotable://bases/base_missing/schema' })
+    } catch (error) {
+      missingError = error
+    }
+    expect(missingError).toBeInstanceOf(Error)
+    const missingMessage = (missingError as Error).message
+    expect(missingMessage).toContain('Base not found')
+    assertNoLeak(missingMessage)
+  })
 })
 
 describe('agent MCP config injector', () => {
@@ -3470,5 +3731,144 @@ describe('JimoTable MCP local tabular files', () => {
         outputPath: join(directory, 'blocked.csv')
       })
     ).rejects.toThrow(/FORBIDDEN/)
+  })
+
+  it('exports explicit recordIds through jimo_export_tabular', async () => {
+    const directory = createTempDirectory()
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    cores.push(core)
+    const client = await connectLocalServer(core, { allowLocalFilePaths: true })
+    const fixture = await createFileFixture(core)
+    await core.engine.commitChangeSet(fixture.base.baseId, fixture.table.tableId, {
+      operations: [
+        { kind: 'CREATE', fields: { [fixture.title.fieldId]: '甲', [fixture.amount.fieldId]: 1 } },
+        { kind: 'CREATE', fields: { [fixture.title.fieldId]: '乙', [fixture.amount.fieldId]: 2 } },
+        { kind: 'CREATE', fields: { [fixture.title.fieldId]: '丙', [fixture.amount.fieldId]: 3 } }
+      ]
+    })
+    const queried = await core.engine.queryRecords(
+      fixture.base.baseId,
+      fixture.table.tableId,
+      { sorts: [{ fieldId: fixture.amount.fieldId, direction: 'ASC' }] }
+    )
+    const idByTitle = new Map(
+      queried.records.map((record) => [
+        String(record.fields[fixture.title.fieldId]),
+        record.id
+      ])
+    )
+    const outputPath = join(directory, 'selected-records.csv')
+    const exported = await callTool(client, 'jimo_export_tabular', {
+      baseId: fixture.base.baseId,
+      tableId: fixture.table.tableId,
+      outputPath,
+      recordIds: [idByTitle.get('丙'), idByTitle.get('甲')],
+      query: { sorts: [{ fieldId: fixture.amount.fieldId, direction: 'ASC' }] }
+    })
+    expect(exported.rowCount).toBe(2)
+    const preview = await core.engine.previewTabularImport(
+      'csv',
+      readFileSync(outputPath).toString('base64')
+    )
+    expect(preview.sampleRows.map((row) => row['标题'])).toEqual(['甲', '丙'])
+
+    await expect(
+      callTool(client, 'jimo_export_tabular', {
+        baseId: fixture.base.baseId,
+        tableId: fixture.table.tableId,
+        outputPath: join(directory, 'empty-selection.csv'),
+        recordIds: []
+      })
+    ).rejects.toThrow(/recordIds/)
+  })
+
+  it('exports display values through jimo_export_tabular and rejects invalid valueMode', async () => {
+    const directory = createTempDirectory()
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    cores.push(core)
+    const client = await connectLocalServer(core, { allowLocalFilePaths: true })
+    const fixture = await createFileFixture(core)
+    const levelField = await core.engine.createField({
+      baseId: fixture.base.baseId,
+      tableId: fixture.table.tableId,
+      displayName: '级别',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: {
+          options: [{ key: 'ka', label: 'KA大客户', color: 'blue' }]
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const activeField = await core.engine.createField({
+      baseId: fixture.base.baseId,
+      tableId: fixture.table.tableId,
+      displayName: '启用',
+      fieldType: 'boolean'
+    })
+    await core.engine.commitChangeSet(fixture.base.baseId, fixture.table.tableId, {
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: {
+            [fixture.title.fieldId]: '甲',
+            [fixture.amount.fieldId]: 1,
+            [levelField.fieldId]: 'ka',
+            [activeField.fieldId]: true
+          }
+        }
+      ]
+    })
+
+    const displayPath = join(directory, 'display.csv')
+    const displayExport = await callTool(client, 'jimo_export_tabular', {
+      baseId: fixture.base.baseId,
+      tableId: fixture.table.tableId,
+      outputPath: displayPath,
+      valueMode: 'display',
+      fieldIds: [fixture.title.fieldId, levelField.fieldId, activeField.fieldId]
+    })
+    expect(displayExport.rowCount).toBe(1)
+    const displayPreview = await core.engine.previewTabularImport(
+      'csv',
+      readFileSync(displayPath).toString('base64')
+    )
+    expect(displayPreview.sampleRows[0]).toEqual({
+      标题: '甲',
+      级别: 'KA大客户',
+      启用: '是'
+    })
+
+    const rawPath = join(directory, 'raw.csv')
+    await callTool(client, 'jimo_export_tabular', {
+      baseId: fixture.base.baseId,
+      tableId: fixture.table.tableId,
+      outputPath: rawPath,
+      fieldIds: [levelField.fieldId, activeField.fieldId]
+    })
+    const rawPreview = await core.engine.previewTabularImport(
+      'csv',
+      readFileSync(rawPath).toString('base64')
+    )
+    expect(rawPreview.sampleRows[0]).toEqual({ 级别: 'ka', 启用: 'true' })
+
+    const invalid = await client.callTool({
+      name: 'jimo_export_tabular',
+      arguments: {
+        baseId: fixture.base.baseId,
+        tableId: fixture.table.tableId,
+        outputPath: join(directory, 'invalid.csv'),
+        valueMode: 'bogus'
+      }
+    })
+    expect(invalid.isError).toBe(true)
   })
 })

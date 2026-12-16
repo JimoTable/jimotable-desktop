@@ -1,42 +1,14 @@
-import type {
-  CatalogField,
-  ColumnSummaryOp,
-  FieldType
+import {
+  COLUMN_SUMMARY_OPS,
+  isColumnSummaryOpSupported,
+  type CatalogField,
+  type ColumnSummaryOp,
+  type FieldType
 } from '@shared/catalog/catalog-types'
 import type { ColumnSummaryResult } from '@shared/query-dsl/query-dsl-types'
 
-/** Mirrors isSummaryOpSupportedForField() in the backend query compiler. */
-const UNIVERSAL_SUMMARY_OPS = [
-  'count_all',
-  'count_filled',
-  'count_empty',
-  'percent_filled',
-  'percent_empty',
-  'count_unique'
-] as const
-
-const NUMERIC_SUMMARY_OPS = ['sum', 'avg', 'min', 'max'] as const
-const DATE_SUMMARY_OPS = ['earliest', 'latest'] as const
-const BOOLEAN_SUMMARY_OPS = ['checked_count', 'checked_percent'] as const
-
 export function summaryOpsForField(fieldType: FieldType): readonly ColumnSummaryOp[] {
-  const ops: ColumnSummaryOp[] = [...UNIVERSAL_SUMMARY_OPS]
-  switch (fieldType) {
-    case 'integer':
-    case 'decimal':
-      ops.push(...NUMERIC_SUMMARY_OPS)
-      break
-    case 'date':
-    case 'datetime':
-      ops.push(...DATE_SUMMARY_OPS)
-      break
-    case 'boolean':
-      ops.push(...BOOLEAN_SUMMARY_OPS)
-      break
-    default:
-      break
-  }
-  return ops
+  return COLUMN_SUMMARY_OPS.filter((op) => isColumnSummaryOpSupported(fieldType, op))
 }
 
 const COLUMN_SUMMARY_LABELS: Record<ColumnSummaryOp, string> = {

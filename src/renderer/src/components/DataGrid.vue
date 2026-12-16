@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import {
+  computed,
+  getCurrentInstance,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch
+} from 'vue'
 import type {
   AttachmentItemMetadata,
   CatalogField,
@@ -18,6 +27,11 @@ import {
   summaryOpsForField
 } from '../query/column-summary-format'
 import { displayFieldValue } from '../query/field-query-value'
+import {
+  canClearFieldValue,
+  parseClipboardValueForField,
+  serializeCellForClipboard
+} from '../query/cell-clipboard-codec'
 
 const props = withDefaults(
   defineProps<{
@@ -33,19 +47,21 @@ const props = withDefaults(
     groupBuckets?: RecordGroupBucket[]
     columnSummaries?: Record<string, ColumnSummaryOp>
     summaryResults?: Record<string, ColumnSummaryResult>
+    frozenColumns?: 0 | 1
   }>(),
   {
     groups: () => [],
     groupBuckets: () => [],
     columnSummaries: () => ({}),
-    summaryResults: () => ({})
+    summaryResults: () => ({}),
+    frozenColumns: 0
   }
 )
 
 const emit = defineEmits<{
   'toggle-select': [recordId: string]
   'toggle-all': []
-  'update-cell': [payload: { recordId: string; fieldId: string; value: unknown }]
+  'update-cell': [payload: { recordId: string; fieldId: string; value: unknown; done?: () => void }]
   'open-record': [record: DataRecord]
   'select-record': [record: DataRecord]
   'add-record': []
@@ -58,6 +74,14 @@ const emit = defineEmits<{
   'update-column-summary': [
     payload: { fieldId: string; op: ColumnSummaryOp | null }
   ]
+  'range-select': [payload: { recordId: string; visibleRecordIds: string[] }]
+  undo: []
+  'toggle-freeze-first-column': []
+  'quick-add-record': [
+    payload: { fields: Record<string, unknown>; done?: (ok: boolean) => void }
+  ]
+  'grid-error': [message: string]
+  'grid-notice': [message: string]
 }>()
 
 interface EditingCell {
@@ -68,6 +92,21 @@ interface EditingCell {
   originalValue?: unknown
 }
 
+interface PendingTabFocusTarget {
+  id: number
+  recordId: string
+  fieldId: string
+  fallbackRowIndex: number
+  awaitingUpdateDone: boolean
+  cancelled: boolean
+  resolvedRecordId: string | null
+}
+
+interface PendingClipboardGesture {
+  kind: 'copy' | 'paste'
+  timer: ReturnType<typeof setTimeout>
+}
+
 const editing = ref<EditingCell | null>(null)
 const editMultiDraft = ref<string[]>([])
 const editMultiTouched = ref(false)
@@ -75,6 +114,37 @@ const editMultiCleared = ref(false)
 const editMultiPopupVisible = ref(false)
 const focusedCell = ref<{ recordId: string; fieldId: string } | null>(null)
 const gridWrap = ref<HTMLElement | null>(null)
+const quickAddActive = ref(false)
+const quickAddValue = ref('')
+const quickAddSubmitting = ref(false)
+const quickAddInput = ref<HTMLInputElement | null>(null)
+const composing = ref(false)
+const pendingTabFocusTarget = shallowRef<PendingTabFocusTarget | null>(null)
+let activeTabFocusTarget: PendingTabFocusTarget | null = null
+let nextTabFocusTargetId = 0
+const handledClipboardEvents = new WeakSet<Event>()
+let pendingClipboardGesture: PendingClipboardGesture | null = null
+let pasteReadSeq = 0
+
+function invalidatePendingPasteReads(): void {
+  pasteReadSeq += 1
+}
+
+function isSameTabFocusTarget(
+  left: PendingTabFocusTarget | null,
+  right: PendingTabFocusTarget | null
+): boolean {
+  return left !== null && right !== null && left.id === right.id
+}
+
+function isPendingTabFocus(target: PendingTabFocusTarget): boolean {
+  return isSameTabFocusTarget(pendingTabFocusTarget.value, target)
+}
+
+function isActiveTabFocus(target: PendingTabFocusTarget): boolean {
+  return isSameTabFocusTarget(activeTabFocusTarget, target)
+}
+const componentInstance = getCurrentInstance()
 const editingValue = computed({
   get: () => editing.value?.value ?? '',
   set: (value: string) => {
@@ -88,6 +158,157 @@ const resizing = ref<{ fieldId: string; startX: number; startWidth: number } | n
 const visibleFields = computed(() =>
   props.fields.filter((field) => !props.hiddenFieldIds.includes(field.fieldId))
 )
+
+const QUICK_ADD_SCALAR_TYPES = new Set([
+  'short_text',
+  'long_text',
+  'integer',
+  'decimal',
+  'url',
+  'email',
+  'date',
+  'datetime',
+  'boolean',
+  'single_select'
+])
+
+const quickAddField = computed<CatalogField | null>(() => visibleFields.value[0] ?? null)
+
+const quickAddAvailable = computed(() => {
+  const primary = quickAddField.value
+  if (!primary || !QUICK_ADD_SCALAR_TYPES.has(primary.fieldType)) {
+    return false
+  }
+  return props.fields.every((field) => {
+    if (field.fieldId === primary.fieldId) {
+      return true
+    }
+    return (
+      field.definition.nullable ||
+      (field.definition.defaultValue !== null && field.definition.defaultValue !== undefined)
+    )
+  })
+})
+
+function isFrozenFirstField(field: CatalogField): boolean {
+  return (
+    props.frozenColumns === 1 &&
+    visibleFields.value[0]?.fieldId === field.fieldId
+  )
+}
+
+function isImeComposing(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229 || composing.value
+}
+
+function onCompositionStart(): void {
+  composing.value = true
+}
+
+function onCompositionEnd(): void {
+  composing.value = false
+}
+
+function activateQuickAdd(): void {
+  if (!quickAddAvailable.value || !quickAddField.value) {
+    return
+  }
+  quickAddValue.value = ''
+  quickAddActive.value = true
+  void nextTick(() => {
+    quickAddInput.value?.focus()
+  })
+}
+
+function cancelQuickAdd(): void {
+  if (quickAddSubmitting.value) {
+    return
+  }
+  quickAddActive.value = false
+  quickAddValue.value = ''
+  composing.value = false
+}
+
+function onQuickAddBlur(): void {
+  if (quickAddSubmitting.value || composing.value) {
+    return
+  }
+  const domValue = quickAddInput.value?.value ?? ''
+  if (quickAddValue.value.trim().length === 0 && domValue.trim().length === 0) {
+    cancelQuickAdd()
+  }
+}
+
+function finishQuickAdd(ok: boolean): void {
+  quickAddSubmitting.value = false
+  if (ok) {
+    quickAddActive.value = false
+    quickAddValue.value = ''
+    composing.value = false
+    return
+  }
+  void nextTick(() => {
+    quickAddInput.value?.focus()
+  })
+}
+
+function submitQuickAdd(): void {
+  if (quickAddSubmitting.value || composing.value) {
+    return
+  }
+  const field = quickAddField.value
+  if (!field) {
+    return
+  }
+  const parsed = parseClipboardValueForField(field, quickAddValue.value)
+  if (!parsed.ok) {
+    emit('grid-error', parsed.error)
+    return
+  }
+  quickAddSubmitting.value = true
+  let settled = false
+  const done = (ok: boolean): void => {
+    if (settled) {
+      return
+    }
+    settled = true
+    finishQuickAdd(ok)
+  }
+  const hasListener = Boolean(
+    componentInstance?.vnode.props?.onQuickAddRecord ??
+      componentInstance?.attrs?.onQuickAddRecord
+  )
+  try {
+    emit('quick-add-record', { fields: { [field.fieldId]: parsed.value }, done })
+  } catch {
+    done(false)
+    return
+  }
+  if (!hasListener) {
+    done(true)
+  }
+}
+
+function onQuickAddKeydown(event: KeyboardEvent): void {
+  if (isImeComposing(event)) {
+    return
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (quickAddSubmitting.value) {
+      return
+    }
+    submitQuickAdd()
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (quickAddSubmitting.value) {
+      return
+    }
+    cancelQuickAdd()
+  }
+}
 
 type GroupPathSegment = [typeTag: string, value: string]
 type GroupPath = GroupPathSegment[]
@@ -568,9 +789,30 @@ function handleFieldMenu(field: CatalogField, key: unknown): void {
     moveFieldByVisibleStep(field, -1)
   } else if (action === 'move-right') {
     moveFieldByVisibleStep(field, 1)
+  } else if (action === 'toggle-freeze-first-column') {
+    emit('toggle-freeze-first-column')
   } else {
     emit('sort-field', field.fieldId)
   }
+}
+
+function onRowCheckboxClick(event: MouseEvent, record: DataRecord): void {
+  const input = event.currentTarget as HTMLInputElement | null
+  if (event.shiftKey) {
+    emit('range-select', {
+      recordId: record.id,
+      visibleRecordIds: visibleRecords.value.map((candidate) => candidate.id)
+    })
+  } else {
+    emit('toggle-select', record.id)
+  }
+  // Chromium keeps native checked state independently of Vue's :checked binding; reconcile after
+  // emits so range selections that keep a box checked still restore the authoritative prop value.
+  void nextTick(() => {
+    if (input) {
+      input.checked = props.selectedRecordIds.includes(record.id)
+    }
+  })
 }
 
 function onRowClick(record: DataRecord, event: MouseEvent): void {
@@ -601,9 +843,11 @@ function toDateTimeInput(value: unknown): string {
 }
 
 function startEdit(record: DataRecord, field: CatalogField): void {
+  invalidatePendingPasteReads()
   if (field.fieldType === 'boolean') {
     return
   }
+  cancelPendingTabFocus()
   if (
     field.fieldType === 'relation' ||
     field.fieldType === 'attachment' ||
@@ -638,11 +882,7 @@ function startEdit(record: DataRecord, field: CatalogField): void {
   }
   focusedCell.value = { recordId: record.id, fieldId: field.fieldId }
   void nextTick(() => {
-    gridWrap.value
-      ?.querySelector<HTMLInputElement>(
-        `.data-cell[data-record-id="${attributeSelectorValue(record.id)}"][data-field-id="${attributeSelectorValue(field.fieldId)}"] .cell-input`
-      )
-      ?.focus()
+    focusCellEditor(record.id, field.fieldId)
   })
 }
 
@@ -658,12 +898,250 @@ function cellElement(recordId: string, fieldId: string): HTMLElement | null {
   )
 }
 
-function focusCell(recordId: string, fieldId: string): void {
-  focusedCell.value = { recordId, fieldId }
+function isNaturallyFocusableElement(element: HTMLElement): boolean {
+  const tag = element.tagName.toLowerCase()
+  return (
+    tag === 'input' ||
+    tag === 'textarea' ||
+    tag === 'select' ||
+    tag === 'button' ||
+    tag === 'a' ||
+    element.hasAttribute('tabindex')
+  )
+}
+
+function focusCellEditor(recordId: string, fieldId: string): void {
+  const cell = cellElement(recordId, fieldId)
+  if (!cell) {
+    return
+  }
+  const combined = cell.querySelector<HTMLElement>(
+    '.cell-input, .cell-select input, .cell-select [tabindex], .cell-select'
+  )
+  const target =
+    combined && isNaturallyFocusableElement(combined)
+      ? combined
+      : (cell.querySelector<HTMLElement>('.cell-select input') ??
+        cell.querySelector<HTMLElement>('.cell-select [tabindex]') ??
+        cell.querySelector<HTMLElement>('.cell-select'))
+  target?.focus()
+}
+
+function scheduleRestoreCellFocus(recordId: string, fieldId: string): void {
   void nextTick(() => {
-    cellElement(recordId, fieldId)?.focus()
+    if (editing.value) {
+      return
+    }
+    if (pendingTabFocusTarget.value || activeTabFocusTarget) {
+      return
+    }
+    const cell = cellElement(recordId, fieldId)
+    if (!cell) {
+      return
+    }
+    const active = document.activeElement
+    if (
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      active !== cell &&
+      !cell.contains(active)
+    ) {
+      return
+    }
+    focusedCell.value = { recordId, fieldId }
+    cell.focus()
+    if (typeof cell.scrollIntoView === 'function') {
+      cell.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
   })
 }
+
+function focusCell(recordId: string, fieldId: string): void {
+  invalidatePendingPasteReads()
+  cancelPendingTabFocus()
+  focusedCell.value = { recordId, fieldId }
+  void nextTick(() => {
+    const cell = cellElement(recordId, fieldId)
+    cell?.focus()
+    if (cell && typeof cell.scrollIntoView === 'function') {
+      cell.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  })
+}
+
+function cancelPendingTabFocus(): void {
+  if (activeTabFocusTarget) {
+    activeTabFocusTarget.cancelled = true
+    activeTabFocusTarget = null
+  }
+  const pending = pendingTabFocusTarget.value
+  if (pending) {
+    pending.cancelled = true
+    pendingTabFocusTarget.value = null
+  }
+}
+
+function consumePendingTabFocus(pending: PendingTabFocusTarget): void {
+  if (isPendingTabFocus(pending)) {
+    pendingTabFocusTarget.value = null
+  }
+  if (isActiveTabFocus(pending) && !pending.awaitingUpdateDone) {
+    pending.cancelled = true
+    activeTabFocusTarget = null
+  }
+}
+
+function focusTabTarget(pending: PendingTabFocusTarget): boolean {
+  if (pending.cancelled) {
+    return false
+  }
+  const field = visibleFields.value.find((candidate) => candidate.fieldId === pending.fieldId)
+  if (!field) {
+    return false
+  }
+  const rows = visibleRecords.value
+  let targetRecord = rows.find((record) => record.id === pending.recordId)
+  if (!targetRecord) {
+    if (rows.length === 0) {
+      return false
+    }
+    const fallbackIndex = Math.min(Math.max(pending.fallbackRowIndex, 0), rows.length - 1)
+    targetRecord = rows[fallbackIndex]
+  }
+  if (!targetRecord) {
+    return false
+  }
+  pending.resolvedRecordId = targetRecord.id
+  focusedCell.value = { recordId: targetRecord.id, fieldId: field.fieldId }
+  const cell = cellElement(targetRecord.id, field.fieldId)
+  cell?.focus()
+  if (cell && typeof cell.scrollIntoView === 'function') {
+    cell.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+  return true
+}
+
+async function applyPendingTabFocus(consumeAfterRestore = false): Promise<void> {
+  const pending = pendingTabFocusTarget.value
+  if (!pending) {
+    return
+  }
+  await nextTick()
+  if (!isPendingTabFocus(pending) || pending.cancelled || props.loading) {
+    return
+  }
+  if (!focusTabTarget(pending)) {
+    if (isPendingTabFocus(pending)) {
+      pendingTabFocusTarget.value = null
+    }
+    if (isActiveTabFocus(pending)) {
+      pending.cancelled = true
+      activeTabFocusTarget = null
+    }
+    return
+  }
+  if (consumeAfterRestore) {
+    consumePendingTabFocus(pending)
+  }
+}
+
+function finishTabFocusAfterUpdate(target: PendingTabFocusTarget): void {
+  if (target.cancelled) {
+    return
+  }
+  if (!isPendingTabFocus(target) && !isActiveTabFocus(target)) {
+    return
+  }
+  void nextTick(() => {
+    if (target.cancelled) {
+      return
+    }
+    if (!isPendingTabFocus(target) && !isActiveTabFocus(target)) {
+      return
+    }
+    if (!props.loading) {
+      focusTabTarget(target)
+    }
+    if (isActiveTabFocus(target)) {
+      activeTabFocusTarget = null
+    }
+    if (isPendingTabFocus(target)) {
+      pendingTabFocusTarget.value = null
+    }
+  })
+}
+
+function matchesPendingTabFocus(target: PendingTabFocusTarget, element: HTMLElement): boolean {
+  const grid = gridWrap.value
+  if (!grid || !grid.contains(element)) {
+    return false
+  }
+  const cell = element.closest<HTMLElement>('.data-cell')
+  if (!cell) {
+    return false
+  }
+  if (cell.dataset.fieldId !== target.fieldId) {
+    return false
+  }
+  const recordId = cell.dataset.recordId
+  return recordId === target.recordId || recordId === target.resolvedRecordId
+}
+
+function onGridFocusOut(event: FocusEvent): void {
+  invalidatePendingPasteReads()
+  const target = pendingTabFocusTarget.value ?? activeTabFocusTarget
+  if (!target) {
+    return
+  }
+  const related = event.relatedTarget
+  if (!(related instanceof HTMLElement)) {
+    // Detached nodes report null during DOM patches; keep restoration alive across reloads.
+    return
+  }
+  if (!matchesPendingTabFocus(target, related)) {
+    cancelPendingTabFocus()
+  }
+}
+
+function onDocumentMouseDown(): void {
+  if (pendingTabFocusTarget.value || activeTabFocusTarget) {
+    cancelPendingTabFocus()
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('mousedown', onDocumentMouseDown)
+  document.addEventListener('paste', onDocumentPaste)
+  document.addEventListener('copy', onDocumentCopy)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('mousedown', onDocumentMouseDown)
+  document.removeEventListener('paste', onDocumentPaste)
+  document.removeEventListener('copy', onDocumentCopy)
+  invalidatePendingPasteReads()
+  cancelPendingClipboardGesture()
+  cancelPendingTabFocus()
+})
+
+watch(
+  () => props.records,
+  () => {
+    if (pendingTabFocusTarget.value) {
+      void applyPendingTabFocus(true)
+    }
+  }
+)
+
+watch(
+  () => props.loading,
+  (loading) => {
+    if (!loading && pendingTabFocusTarget.value) {
+      void applyPendingTabFocus(true)
+    }
+  }
+)
 
 function cellTabIndex(recordId: string, fieldId: string): number {
   const firstRecord = visibleRecords.value[0]
@@ -681,7 +1159,310 @@ function cellTabIndex(recordId: string, fieldId: string): number {
 }
 
 function onCellFocus(recordId: string, fieldId: string): void {
+  invalidatePendingPasteReads()
   focusedCell.value = { recordId, fieldId }
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null
+  if (!element || typeof element.tagName !== 'string') {
+    return false
+  }
+  const tag = element.tagName.toLowerCase()
+  return (
+    tag === 'input' ||
+    tag === 'textarea' ||
+    tag === 'select' ||
+    element.isContentEditable === true ||
+    typeof element.closest === 'function' && element.closest('[contenteditable]') !== null
+  )
+}
+
+const INTERACTIVE_CELL_SELECTOR =
+  'button, a, input, textarea, select, .arco-switch, .arco-select, .cell-select, [contenteditable]'
+
+function isInteractiveChild(
+  target: EventTarget | null,
+  currentTarget?: EventTarget | null
+): boolean {
+  if (!(target instanceof Element)) {
+    return false
+  }
+  const interactive = target.closest(INTERACTIVE_CELL_SELECTOR)
+  if (!interactive) {
+    return false
+  }
+  return !(currentTarget instanceof Node) || currentTarget.contains(interactive)
+}
+
+function isInteractiveClipboardTarget(target: EventTarget | null): boolean {
+  return (
+    isEditableTarget(target) ||
+    (target instanceof Element && target.closest(INTERACTIVE_CELL_SELECTOR) !== null)
+  )
+}
+
+function resolveActiveGridCell(): {
+  cell: HTMLElement
+  record: DataRecord
+  field: CatalogField
+} | null {
+  if (editing.value) {
+    return null
+  }
+  const activeEl = document.activeElement
+  if (!(activeEl instanceof HTMLElement)) {
+    return null
+  }
+  if (!gridWrap.value || !gridWrap.value.contains(activeEl)) {
+    return null
+  }
+  if (isEditableTarget(activeEl)) {
+    return null
+  }
+  const cell = activeEl.closest<HTMLElement>('.data-cell')
+  if (!cell || !gridWrap.value.contains(cell)) {
+    return null
+  }
+  if (isInteractiveChild(activeEl, cell)) {
+    return null
+  }
+  const recordId = cell.dataset.recordId
+  const fieldId = cell.dataset.fieldId
+  if (!recordId || !fieldId) {
+    return null
+  }
+  const record = visibleRecords.value.find((candidate) => candidate.id === recordId)
+  const field = props.fields.find((candidate) => candidate.fieldId === fieldId)
+  if (!record || !field) {
+    return null
+  }
+  return { cell, record, field }
+}
+
+function onCellMouseDown(event: MouseEvent, record: DataRecord, field: CatalogField): void {
+  if (isInteractiveChild(event.target, event.currentTarget)) {
+    return
+  }
+  const cell = event.currentTarget
+  if (!(cell instanceof HTMLElement)) {
+    return
+  }
+  focusedCell.value = { recordId: record.id, fieldId: field.fieldId }
+  if (document.activeElement !== cell) {
+    cell.focus()
+  }
+}
+
+function cancelPendingClipboardGesture(kind?: 'copy' | 'paste'): void {
+  if (!pendingClipboardGesture) {
+    return
+  }
+  if (kind && pendingClipboardGesture.kind !== kind) {
+    return
+  }
+  clearTimeout(pendingClipboardGesture.timer)
+  pendingClipboardGesture = null
+}
+
+function schedulePendingClipboardGesture(
+  kind: 'copy' | 'paste',
+  record: DataRecord,
+  field: CatalogField,
+  cell: HTMLElement | null
+): void {
+  cancelPendingClipboardGesture()
+  const timer = setTimeout(() => {
+    if (pendingClipboardGesture?.timer !== timer) {
+      return
+    }
+    pendingClipboardGesture = null
+    if (editing.value || !cell) {
+      return
+    }
+    const active = resolveActiveGridCell()
+    if (!active || active.cell !== cell) {
+      return
+    }
+    if (kind === 'copy') {
+      copyFocusedCell(record, field)
+    } else {
+      pasteIntoCell(record, field)
+    }
+  }, 0)
+  pendingClipboardGesture = { kind, timer }
+}
+
+function copyFocusedCell(record: DataRecord, field: CatalogField): void {
+  const text = serializeCellForClipboard(field, record.fields[field.fieldId])
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+  if (clipboard && typeof clipboard.writeText === 'function') {
+    void clipboard.writeText(text).catch(() => {
+      // Clipboard access may be denied by browser permissions; copying is best-effort.
+    })
+  }
+  emit('grid-notice', '已复制单元格内容')
+}
+
+function applyPastedText(record: DataRecord, field: CatalogField, text: string): void {
+  const parsed = parseClipboardValueForField(field, text)
+  if (!parsed.ok) {
+    emit('grid-error', parsed.error)
+    return
+  }
+  emit('update-cell', {
+    recordId: record.id,
+    fieldId: field.fieldId,
+    value: parsed.value
+  })
+}
+
+function resolvePasteTarget(
+  recordId: string,
+  fieldId: string
+): { record: DataRecord; field: CatalogField } | null {
+  const record = visibleRecords.value.find((candidate) => candidate.id === recordId)
+  const field = props.fields.find((candidate) => candidate.fieldId === fieldId)
+  if (!record || !field) {
+    return null
+  }
+  const activeElement = document.activeElement
+  if (activeElement && activeElement !== document.body) {
+    const active = resolveActiveGridCell()
+    if (!active || active.record.id !== recordId || active.field.fieldId !== fieldId) {
+      return null
+    }
+  }
+  return { record, field }
+}
+
+function pasteIntoCell(record: DataRecord, field: CatalogField): void {
+  const readSeq = ++pasteReadSeq
+  const targetRecordId = record.id
+  const targetFieldId = field.fieldId
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+  if (!clipboard || typeof clipboard.readText !== 'function') {
+    emit('grid-error', '当前环境不支持读取剪贴板')
+    return
+  }
+  void clipboard
+    .readText()
+    .then((text) => {
+      if (readSeq !== pasteReadSeq || editing.value !== null) {
+        return
+      }
+      const target = resolvePasteTarget(targetRecordId, targetFieldId)
+      if (!target) {
+        return
+      }
+      applyPastedText(target.record, target.field, text)
+    })
+    .catch(() => {
+      if (readSeq !== pasteReadSeq || editing.value !== null) {
+        return
+      }
+      if (!resolvePasteTarget(targetRecordId, targetFieldId)) {
+        return
+      }
+      emit('grid-error', '无法读取剪贴板内容')
+    })
+}
+
+function writeCellCopy(
+  event: ClipboardEvent,
+  record: DataRecord,
+  field: CatalogField
+): void {
+  const text = serializeCellForClipboard(field, record.fields[field.fieldId])
+  if (event.clipboardData) {
+    event.clipboardData.setData('text/plain', text)
+    event.preventDefault()
+  }
+  emit('grid-notice', '已复制单元格内容')
+}
+
+function onCellCopy(
+  event: ClipboardEvent,
+  record: DataRecord,
+  field: CatalogField
+): void {
+  if (
+    handledClipboardEvents.has(event) ||
+    editing.value ||
+    isEditableTarget(event.target) ||
+    isInteractiveChild(event.target, event.currentTarget) ||
+    window.getSelection()?.toString()
+  ) {
+    return
+  }
+  handledClipboardEvents.add(event)
+  cancelPendingClipboardGesture('copy')
+  writeCellCopy(event, record, field)
+}
+
+function onCellPaste(
+  event: ClipboardEvent,
+  record: DataRecord,
+  field: CatalogField
+): void {
+  if (
+    handledClipboardEvents.has(event) ||
+    editing.value ||
+    isEditableTarget(event.target) ||
+    isInteractiveChild(event.target, event.currentTarget)
+  ) {
+    return
+  }
+  const text = event.clipboardData?.getData('text/plain')
+  if (text === undefined) {
+    return
+  }
+  event.preventDefault()
+  handledClipboardEvents.add(event)
+  invalidatePendingPasteReads()
+  cancelPendingClipboardGesture('paste')
+  applyPastedText(record, field, text)
+}
+
+function onDocumentPaste(event: ClipboardEvent): void {
+  if (handledClipboardEvents.has(event) || event.defaultPrevented) {
+    return
+  }
+  if (editing.value || isInteractiveClipboardTarget(event.target)) {
+    return
+  }
+  const resolved = resolveActiveGridCell()
+  if (!resolved) {
+    return
+  }
+  const text = event.clipboardData?.getData('text/plain')
+  if (text === undefined) {
+    return
+  }
+  event.preventDefault()
+  handledClipboardEvents.add(event)
+  invalidatePendingPasteReads()
+  cancelPendingClipboardGesture('paste')
+  applyPastedText(resolved.record, resolved.field, text)
+}
+
+function onDocumentCopy(event: ClipboardEvent): void {
+  if (handledClipboardEvents.has(event) || event.defaultPrevented) {
+    return
+  }
+  if (editing.value || isInteractiveClipboardTarget(event.target)) {
+    return
+  }
+  if (window.getSelection()?.toString()) {
+    return
+  }
+  const resolved = resolveActiveGridCell()
+  if (!resolved) {
+    return
+  }
+  handledClipboardEvents.add(event)
+  cancelPendingClipboardGesture('copy')
+  writeCellCopy(event, resolved.record, resolved.field)
 }
 
 function onCellKeydown(
@@ -689,12 +1470,108 @@ function onCellKeydown(
   record: DataRecord,
   field: CatalogField
 ): void {
-  if (event.key === 'Escape' && editing.value) {
-    event.preventDefault()
-    cancelEdit()
+  if (isImeComposing(event)) {
     return
   }
-  if (event.target !== event.currentTarget || editing.value) {
+  if (event.key === 'Escape' && editing.value) {
+    const active = editing.value
+    event.preventDefault()
+    cancelPendingTabFocus()
+    cancelEdit()
+    scheduleRestoreCellFocus(active.recordId, active.fieldId)
+    return
+  }
+  if (editing.value) {
+    return
+  }
+  const currentTarget = event.currentTarget
+  const target = event.target
+  if (
+    !(currentTarget instanceof Node) ||
+    !(target instanceof Node) ||
+    !currentTarget.contains(target)
+  ) {
+    return
+  }
+  if (
+    pendingTabFocusTarget.value ||
+    activeTabFocusTarget
+  ) {
+    if (
+      event.key === 'Tab' ||
+      event.key === 'Escape' ||
+      event.key === 'Enter' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'ArrowDown' ||
+      event.key === 'ArrowLeft' ||
+      event.key === 'ArrowRight'
+    ) {
+      cancelPendingTabFocus()
+    }
+  }
+  if (isEditableTarget(target) || isInteractiveChild(target, currentTarget)) {
+    return
+  }
+  const modifier = event.ctrlKey || event.metaKey
+  if (modifier && !event.altKey) {
+    const key = event.key.toLowerCase()
+    if (key === 'c' && !event.shiftKey) {
+      if (window.getSelection()?.toString()) {
+        return
+      }
+      if (!event.isTrusted) {
+        cancelPendingClipboardGesture('copy')
+        event.preventDefault()
+        copyFocusedCell(record, field)
+      } else {
+        const cell =
+          currentTarget instanceof HTMLElement
+            ? currentTarget.closest<HTMLElement>('.data-cell')
+            : null
+        schedulePendingClipboardGesture('copy', record, field, cell)
+      }
+      return
+    }
+    if (key === 'v' && !event.shiftKey) {
+      if (!event.isTrusted) {
+        cancelPendingClipboardGesture('paste')
+        event.preventDefault()
+        pasteIntoCell(record, field)
+      } else {
+        const cell =
+          currentTarget instanceof HTMLElement
+            ? currentTarget.closest<HTMLElement>('.data-cell')
+            : null
+        schedulePendingClipboardGesture('paste', record, field, cell)
+      }
+      return
+    }
+    if (key === 'z' && !event.shiftKey) {
+      event.preventDefault()
+      emit('undo')
+      return
+    }
+  }
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    event.preventDefault()
+    invalidatePendingPasteReads()
+    if (!canClearFieldValue(field)) {
+      emit(
+        'grid-error',
+        field.definition.nullable
+          ? `字段「${field.displayName}」不支持直接清空`
+          : `字段「${field.displayName}」不允许为空，无法清空`
+      )
+      return
+    }
+    const currentValue = record.fields[field.fieldId]
+    if (currentValue !== null && currentValue !== undefined) {
+      emit('update-cell', {
+        recordId: record.id,
+        fieldId: field.fieldId,
+        value: null
+      })
+    }
     return
   }
   if (event.key === ' ' || event.key === 'Space' || event.code === 'Space') {
@@ -760,29 +1637,159 @@ function cancelEdit(): void {
   resetMultiState()
 }
 
+function commitForTab(
+  field: CatalogField,
+  done?: () => void
+): { committed: boolean; doneWired: boolean } {
+  if (field.fieldType === 'single_select') {
+    // Single-select commits immediately on change; leaving the cell must not re-emit it.
+    cancelEdit()
+    return { committed: true, doneWired: false }
+  }
+  if (field.fieldType === 'multi_select') {
+    const emitted = commitMulti(done)
+    return { committed: editing.value === null, doneWired: emitted && done !== undefined }
+  }
+  const emitted = commitEdit(done)
+  return { committed: editing.value === null, doneWired: emitted && done !== undefined }
+}
+
+function handleEditingTab(event: KeyboardEvent): boolean {
+  if (isImeComposing(event)) {
+    return false
+  }
+  if (event.key !== 'Tab') {
+    return false
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  const active = editing.value
+  if (!active) {
+    return true
+  }
+  const field = props.fields.find((candidate) => candidate.fieldId === active.fieldId)
+  if (!field) {
+    cancelEdit()
+    return true
+  }
+  const recordId = active.recordId
+  const fieldId = active.fieldId
+  const step = event.shiftKey ? -1 : 1
+  cancelPendingTabFocus()
+  const fields = visibleFields.value
+  const currentIndex = fields.findIndex((candidate) => candidate.fieldId === fieldId)
+  const target =
+    currentIndex >= 0 && fields.length > 0
+      ? fields[Math.min(Math.max(currentIndex + step, 0), fields.length - 1)]
+      : undefined
+  let candidate: PendingTabFocusTarget | null = null
+  const done = (): void => {
+    if (candidate) {
+      finishTabFocusAfterUpdate(candidate)
+    }
+  }
+  if (target) {
+    const rowIndex = visibleRecords.value.findIndex((record) => record.id === recordId)
+    candidate = {
+      id: ++nextTabFocusTargetId,
+      recordId,
+      fieldId: target.fieldId,
+      fallbackRowIndex: Math.max(rowIndex, 0),
+      awaitingUpdateDone: false,
+      cancelled: false,
+      resolvedRecordId: null
+    }
+    pendingTabFocusTarget.value = candidate
+  }
+  const result = commitForTab(field, candidate ? done : undefined)
+  if (!result.committed) {
+    if (candidate) {
+      candidate.cancelled = true
+      if (isPendingTabFocus(candidate)) {
+        pendingTabFocusTarget.value = null
+      }
+    }
+    return true
+  }
+  if (candidate) {
+    candidate.awaitingUpdateDone = result.doneWired
+    activeTabFocusTarget = result.doneWired ? candidate : null
+    focusedCell.value = { recordId, fieldId: candidate.fieldId }
+    void applyPendingTabFocus()
+  }
+  return true
+}
+
 function onEditingKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Enter') {
+  if (isImeComposing(event)) {
+    return
+  }
+  if (event.key === 'Tab') {
+    handleEditingTab(event)
+  } else if (event.key === 'Enter') {
     event.preventDefault()
     event.stopPropagation()
-    commitEdit()
+    const active = editing.value
+    if (commitEdit() && active) {
+      scheduleRestoreCellFocus(active.recordId, active.fieldId)
+    }
   } else if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
+    cancelPendingTabFocus()
+    const active = editing.value
     cancelEdit()
+    if (active) {
+      scheduleRestoreCellFocus(active.recordId, active.fieldId)
+    }
   }
 }
 
-function commitValue(field: CatalogField, recordId: string, value: unknown): void {
-  emit('update-cell', { recordId, fieldId: field.fieldId, value })
+function onSelectEditingKeydown(event: KeyboardEvent): void {
+  if (isImeComposing(event)) {
+    return
+  }
+  if (event.key === 'Tab') {
+    handleEditingTab(event)
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    cancelPendingTabFocus()
+    const active = editing.value
+    cancelEdit()
+    if (active) {
+      scheduleRestoreCellFocus(active.recordId, active.fieldId)
+    }
+  }
+}
+
+function commitValue(
+  field: CatalogField,
+  recordId: string,
+  value: unknown,
+  done?: () => void,
+  restoreFocus = false
+): void {
+  invalidatePendingPasteReads()
+  emit(
+    'update-cell',
+    done
+      ? { recordId, fieldId: field.fieldId, value, done }
+      : { recordId, fieldId: field.fieldId, value }
+  )
   editing.value = null
   resetMultiState()
+  if (restoreFocus) {
+    scheduleRestoreCellFocus(recordId, field.fieldId)
+  }
 }
 
 function commitSingleSelect(field: CatalogField, value: unknown): void {
+  invalidatePendingPasteReads()
   const active = editing.value
   if (!active) return
   const next = value === null || value === undefined || value === '' ? null : String(value)
-  commitValue(field, active.recordId, next)
+  commitValue(field, active.recordId, next, undefined, true)
 }
 
 function activeField(): CatalogField | undefined {
@@ -792,20 +1799,27 @@ function activeField(): CatalogField | undefined {
     : undefined
 }
 
-function commitMulti(): void {
+function commitMulti(done?: () => void, restoreFocus = false): boolean {
+  invalidatePendingPasteReads()
   const active = editing.value
   const field = activeField()
   if (!active || !field) {
     cancelEdit()
-    return
+    return false
   }
   if (!editMultiTouched.value) {
+    const recordId = active.recordId
+    const fieldId = field.fieldId
     cancelEdit()
-    return
+    if (restoreFocus) {
+      scheduleRestoreCellFocus(recordId, fieldId)
+    }
+    return false
   }
   const value =
     editMultiCleared.value && field.definition.nullable ? null : [...editMultiDraft.value]
-  commitValue(field, active.recordId, value)
+  commitValue(field, active.recordId, value, done, restoreFocus)
+  return true
 }
 
 function onMultiChange(value: unknown): void {
@@ -814,12 +1828,12 @@ function onMultiChange(value: unknown): void {
   editMultiCleared.value = false
   if (!editMultiPopupVisible.value) {
     if (editMultiDraft.value.length > 0) {
-      commitMulti()
+      commitMulti(undefined, true)
     } else {
       // Arco may emit change([]) immediately before clear for the nullable clear button.
       queueMicrotask(() => {
         if (editing.value && !editMultiCleared.value) {
-          commitMulti()
+          commitMulti(undefined, true)
         }
       })
     }
@@ -830,25 +1844,26 @@ function onMultiClear(): void {
   editMultiDraft.value = []
   editMultiTouched.value = true
   editMultiCleared.value = true
-  commitMulti()
+  commitMulti(undefined, true)
 }
 
 function onMultiPopupVisibleChange(visible: boolean): void {
   editMultiPopupVisible.value = visible
   if (!visible) {
-    commitMulti()
+    commitMulti(undefined, true)
   }
 }
 
-function commitEdit(): void {
+function commitEdit(done?: () => void): boolean {
+  invalidatePendingPasteReads()
   const active = editing.value
   if (!active) {
-    return
+    return false
   }
   const field = props.fields.find((candidate) => candidate.fieldId === active.fieldId)
   if (!field) {
     editing.value = null
-    return
+    return false
   }
   const raw = active.value.trim()
   try {
@@ -895,11 +1910,14 @@ function commitEdit(): void {
     emit('update-cell', {
       recordId: active.recordId,
       fieldId: active.fieldId,
-      value
+      value,
+      ...(done ? { done } : {})
     })
     editing.value = null
+    return true
   } catch {
     // Keep editing so the operator can correct the invalid input.
+    return false
   }
 }
 
@@ -986,7 +2004,13 @@ function recordLabel(record: DataRecord): string {
 </script>
 
 <template>
-  <div ref="gridWrap" class="data-grid-wrap scrollbar-sleek">
+  <div
+    ref="gridWrap"
+    class="data-grid-wrap scrollbar-sleek"
+    @compositionstart="onCompositionStart"
+    @compositionend="onCompositionEnd"
+    @focusout="onGridFocusOut"
+  >
     <table class="data-grid" role="grid" aria-label="记录数据表">
       <colgroup>
         <col style="width: 62px" />
@@ -1016,7 +2040,8 @@ function recordLabel(record: DataRecord): string {
               'drop-target-left':
                 dropTarget?.fieldId === field.fieldId && dropTarget.side === 'left',
               'drop-target-right':
-                dropTarget?.fieldId === field.fieldId && dropTarget.side === 'right'
+                dropTarget?.fieldId === field.fieldId && dropTarget.side === 'right',
+              'frozen-first-column': isFrozenFirstField(field)
             }"
             @mousedown="onHeaderMouseDown"
             @dragstart="onHeaderDragStart($event, field)"
@@ -1061,6 +2086,12 @@ function recordLabel(record: DataRecord): string {
                     :disabled="visibleFieldIndex(field) === visibleFields.length - 1"
                   >
                     向右移一列
+                  </a-doption>
+                  <a-doption
+                    v-if="visibleFieldIndex(field) === 0"
+                    value="toggle-freeze-first-column"
+                  >
+                    {{ frozenColumns === 1 ? '取消冻结首列' : '冻结首列' }}
                   </a-doption>
                   <div class="jt-dropdown-divider" role="separator" />
                   <a-doption value="sort">排序 / 切换方向</a-doption>
@@ -1141,14 +2172,16 @@ function recordLabel(record: DataRecord): string {
             </tr>
             <tr v-else class="data-row" @click="onRowClick(row.record, $event)">
           <td class="index-cell">
-            <label class="row-select">
-              <input
-                type="checkbox"
-                :checked="selectedRecordIds.includes(row.record.id)"
-                aria-label="选择记录"
-                @change="emit('toggle-select', row.record.id)"
-              />
-              <span class="row-number">{{ offset + row.pageIndex + 1 }}</span>
+            <div class="row-index-controls">
+              <label class="row-select">
+                <input
+                  type="checkbox"
+                  :checked="selectedRecordIds.includes(row.record.id)"
+                  aria-label="选择记录"
+                  @click="onRowCheckboxClick($event, row.record)"
+                />
+                <span class="row-number">{{ offset + row.pageIndex + 1 }}</span>
+              </label>
               <button
                 type="button"
                 class="expand-button"
@@ -1158,18 +2191,22 @@ function recordLabel(record: DataRecord): string {
               >
                 ↗
               </button>
-            </label>
+            </div>
           </td>
           <td
             v-for="field in visibleFields"
             :key="field.fieldId"
             class="data-cell"
+            :class="{ 'frozen-first-column': isFrozenFirstField(field) }"
             :data-record-id="row.record.id"
             :data-field-id="field.fieldId"
             :tabindex="cellTabIndex(row.record.id, field.fieldId)"
             @focus="onCellFocus(row.record.id, field.fieldId)"
+            @mousedown="onCellMouseDown($event, row.record, field)"
             @dblclick="startEdit(row.record, field)"
             @keydown="onCellKeydown($event, row.record, field)"
+            @copy="onCellCopy($event, row.record, field)"
+            @paste="onCellPaste($event, row.record, field)"
           >
             <template v-if="isEditing(row.record, field)">
               <a-select
@@ -1180,7 +2217,7 @@ function recordLabel(record: DataRecord): string {
                 :allow-clear="field.definition.nullable"
                 :aria-label="`编辑 ${field.displayName}`"
                 @change="(value) => commitSingleSelect(field, value)"
-                @keydown.esc="cancelEdit"
+                @keydown="onSelectEditingKeydown"
               >
                 <template #option="{ data }">
                   <span class="cell-option">
@@ -1200,7 +2237,7 @@ function recordLabel(record: DataRecord): string {
                 @change="onMultiChange"
                 @clear="onMultiClear"
                 @popup-visible-change="onMultiPopupVisibleChange"
-                @keydown.esc="cancelEdit"
+                @keydown="onSelectEditingKeydown"
               >
                 <template #option="{ data }">
                   <span class="cell-option">
@@ -1216,7 +2253,9 @@ function recordLabel(record: DataRecord): string {
                 type="date"
                 :aria-label="`编辑 ${field.displayName}`"
                 autofocus
-                @change="commitEdit"
+                @compositionstart="onCompositionStart"
+                @compositionend="onCompositionEnd"
+                @change="commitEdit()"
                 @keydown="onEditingKeydown"
               />
               <input
@@ -1227,7 +2266,9 @@ function recordLabel(record: DataRecord): string {
                 step="0.001"
                 :aria-label="`编辑 ${field.displayName}`"
                 autofocus
-                @change="commitEdit"
+                @compositionstart="onCompositionStart"
+                @compositionend="onCompositionEnd"
+                @change="commitEdit()"
                 @keydown="onEditingKeydown"
               />
               <input
@@ -1238,8 +2279,10 @@ function recordLabel(record: DataRecord): string {
                 :step="field.fieldType === 'integer' ? '1' : 'any'"
                 :aria-label="`编辑 ${field.displayName}`"
                 autofocus
+                @compositionstart="onCompositionStart"
+                @compositionend="onCompositionEnd"
                 @keydown="onEditingKeydown"
-                @blur="commitEdit"
+                @blur="commitEdit()"
               />
               <input
                 v-else
@@ -1248,8 +2291,10 @@ function recordLabel(record: DataRecord): string {
                 :type="field.fieldType === 'email' ? 'email' : field.fieldType === 'url' ? 'url' : 'text'"
                 :aria-label="`编辑 ${field.displayName}`"
                 autofocus
+                @compositionstart="onCompositionStart"
+                @compositionend="onCompositionEnd"
                 @keydown="onEditingKeydown"
-                @blur="commitEdit"
+                @blur="commitEdit()"
               />
             </template>
             <template v-else-if="field.fieldType === 'boolean'">
@@ -1350,10 +2395,79 @@ function recordLabel(record: DataRecord): string {
           </template>
         </template>
         <tr class="add-row">
-          <td :colspan="visibleFields.length + 1">
-            <button type="button" class="add-row-button" aria-label="新增记录" @click="emit('add-record')">
-              + 新增记录
-            </button>
+          <td
+            v-if="visibleFields.length > 0"
+            class="index-cell add-row-index"
+            aria-hidden="true"
+          >
+            +
+          </td>
+          <td
+            :colspan="Math.max(visibleFields.length, 1)"
+            class="add-row-content"
+          >
+            <div class="quick-add-row">
+              <template v-if="quickAddAvailable && quickAddField">
+                <div
+                  v-if="!quickAddActive"
+                  class="quick-add-cell"
+                  role="button"
+                  tabindex="0"
+                  :aria-label="`快速新增记录（${quickAddField.displayName}）`"
+                  @click="activateQuickAdd"
+                  @keydown.enter.prevent="activateQuickAdd"
+                  @keydown.space.prevent="activateQuickAdd"
+                >
+                  <span class="quick-add-placeholder">
+                    + 输入「{{ quickAddField.displayName }}」快速新增
+                  </span>
+                </div>
+                <div v-else class="quick-add-active">
+                  <input
+                    ref="quickAddInput"
+                    v-model="quickAddValue"
+                    class="quick-add-input"
+                    type="text"
+                    :disabled="quickAddSubmitting"
+                    :aria-busy="quickAddSubmitting"
+                    :aria-label="`快速新增 ${quickAddField.displayName}`"
+                    :placeholder="`输入 ${quickAddField.displayName}，Enter 新增 / Esc 取消`"
+                    @compositionstart="onCompositionStart"
+                    @compositionend="onCompositionEnd"
+                    @blur="onQuickAddBlur"
+                    @keydown="onQuickAddKeydown"
+                  />
+                  <button
+                    type="button"
+                    class="quick-add-confirm"
+                    :disabled="quickAddSubmitting"
+                    aria-label="确认快速新增"
+                    @click="submitQuickAdd"
+                  >
+                    新增
+                  </button>
+                  <button
+                    type="button"
+                    class="quick-add-cancel"
+                    :disabled="quickAddSubmitting"
+                    aria-label="取消快速新增"
+                    @mousedown.prevent
+                    @click="cancelQuickAdd"
+                  >
+                    取消
+                  </button>
+                </div>
+                <span class="quick-add-divider" aria-hidden="true" />
+              </template>
+              <button
+                type="button"
+                class="add-row-button"
+                aria-label="新增记录（完整表单）"
+                @click="emit('add-record')"
+              >
+                + 新建记录（完整表单）
+              </button>
+            </div>
           </td>
         </tr>
       </tbody>
@@ -1364,6 +2478,7 @@ function recordLabel(record: DataRecord): string {
             v-for="field in visibleFields"
             :key="field.fieldId"
             class="summary-cell"
+            :class="{ 'frozen-first-column': isFrozenFirstField(field) }"
             :data-field-id="field.fieldId"
           >
             <a-dropdown
@@ -1541,9 +2656,11 @@ function recordLabel(record: DataRecord): string {
   background: var(--jt-surface-hover);
 }
 
+.data-cell:focus,
 .data-cell:focus-visible {
   outline: none;
-  box-shadow: inset 0 0 0 2px var(--jt-accent);
+  box-shadow: inset 0 0 0 2px var(--foreground);
+  background: color-mix(in srgb, var(--foreground) 4%, var(--jt-surface));
 }
 
 .index-cell {
@@ -1559,6 +2676,13 @@ function recordLabel(record: DataRecord): string {
 
 .select-all,
 .row-select {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+}
+
+.row-index-controls {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1999,27 +3123,169 @@ function recordLabel(record: DataRecord): string {
 }
 
 .add-row td {
-  padding: 4px 6px;
   border-bottom: 1px solid var(--jt-border);
   background: var(--jt-surface-subtle);
 }
 
-.add-row-button {
-  width: 100%;
-  height: 26px;
-  border: 1px dashed transparent;
-  border-radius: var(--jt-radius-sm);
-  background: transparent;
+.add-row-index {
   color: var(--jt-text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: center;
+  user-select: none;
+}
+
+.add-row-content {
+  padding: 6px 8px;
+}
+
+.quick-add-row {
+  position: sticky;
+  left: 70px;
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-add-cell {
+  display: inline-flex;
+  width: clamp(220px, 24vw, 320px);
+  max-width: 100%;
+  height: 28px;
+  align-items: center;
+  padding: 0 10px;
+  border: 1px dashed var(--jt-border);
+  border-radius: var(--jt-radius-md);
+  background: transparent;
+  color: var(--jt-text-secondary);
   font-family: var(--jt-font-ui);
-  font-size: 11px;
+  font-size: 12px;
+  cursor: text;
+  transition: background-color var(--jt-motion-fast) ease, border-color var(--jt-motion-fast) ease, color var(--jt-motion-fast) ease;
+}
+
+.quick-add-cell:hover,
+.quick-add-cell:focus-visible {
+  border-color: var(--jt-border-strong);
+  background: var(--jt-surface-hover);
+  color: var(--jt-text);
+  outline: none;
+}
+
+.quick-add-placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-add-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+}
+
+.quick-add-input {
+  width: clamp(220px, 24vw, 320px);
+  max-width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--jt-border-strong);
+  border-radius: var(--jt-radius-md);
+  background: var(--jt-surface);
+  color: var(--jt-text);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  transition: border-color var(--jt-motion-fast) ease, box-shadow var(--jt-motion-fast) ease;
+}
+
+.quick-add-input::placeholder {
+  color: var(--jt-text-muted);
+}
+
+.quick-add-input:focus {
+  outline: none;
+  border-color: var(--foreground);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--foreground) 10%, transparent);
+}
+
+.quick-add-confirm,
+.quick-add-cancel {
+  display: inline-flex;
+  flex-shrink: 0;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--jt-radius-md);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  white-space: nowrap;
   cursor: pointer;
+  transition: background-color var(--jt-motion-fast) ease, border-color var(--jt-motion-fast) ease, color var(--jt-motion-fast) ease;
+}
+
+.quick-add-confirm {
+  padding: 0 12px;
+  border: 1px solid var(--jt-action);
+  background: var(--jt-action);
+  color: var(--jt-action-fg);
+  font-weight: 500;
+}
+
+.quick-add-confirm:hover:not(:disabled) {
+  border-color: var(--jt-action-hover);
+  background: var(--jt-action-hover);
+}
+
+.quick-add-cancel {
+  padding: 0 10px;
+  border: 1px solid var(--jt-border);
+  background: var(--jt-surface);
+  color: var(--jt-text-secondary);
+}
+
+.quick-add-cancel:hover:not(:disabled) {
+  border-color: var(--jt-border-strong);
+  background: var(--jt-surface-hover);
+  color: var(--jt-text);
+}
+
+.quick-add-confirm:disabled,
+.quick-add-cancel:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.quick-add-divider {
+  width: 1px;
+  height: 14px;
+  flex-shrink: 0;
+  background: var(--jt-border);
+}
+
+.add-row-button {
+  display: inline-flex;
+  width: auto;
+  flex-shrink: 0;
+  height: 28px;
+  align-items: center;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--jt-radius-md);
+  background: transparent;
+  color: var(--jt-text-secondary);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--jt-motion-fast) ease, color var(--jt-motion-fast) ease;
 }
 
 .add-row-button:hover {
-  border-color: var(--jt-border-strong);
-  color: var(--jt-accent);
   background: var(--jt-surface-hover);
+  color: var(--jt-text);
 }
 
 .data-grid input[type='checkbox']:focus-visible,
@@ -2027,8 +3293,54 @@ function recordLabel(record: DataRecord): string {
 .field-more:focus-visible,
 .summary-trigger:focus-visible,
 .expand-button:focus-visible,
-.add-row-button:focus-visible {
+.add-row-button:focus-visible,
+.quick-add-cell:focus-visible,
+.quick-add-confirm:focus-visible,
+.quick-add-cancel:focus-visible {
   outline: none;
   box-shadow: var(--jt-focus-ring);
+}
+
+.field-header.frozen-first-column {
+  position: sticky;
+  left: 62px;
+  z-index: var(--jt-sticky-column);
+  background: var(--jt-surface-subtle);
+  box-shadow:
+    inset -1px 0 0 var(--border),
+    4px 0 6px -4px color-mix(in srgb, var(--foreground) 14%, transparent);
+}
+
+.data-cell.frozen-first-column {
+  position: sticky;
+  left: 62px;
+  z-index: var(--jt-sticky-column);
+  background: var(--jt-surface);
+  box-shadow:
+    inset -1px 0 0 var(--border),
+    4px 0 6px -4px color-mix(in srgb, var(--foreground) 14%, transparent);
+}
+
+.data-row:hover .data-cell.frozen-first-column {
+  background: var(--jt-surface-hover);
+}
+
+.data-cell.frozen-first-column:focus,
+.data-cell.frozen-first-column:focus-visible {
+  background: color-mix(in srgb, var(--foreground) 4%, var(--jt-surface));
+  box-shadow:
+    inset -1px 0 0 var(--border),
+    inset 0 0 0 2px var(--foreground),
+    4px 0 6px -4px color-mix(in srgb, var(--foreground) 14%, transparent);
+}
+
+.summary-cell.frozen-first-column {
+  position: sticky;
+  left: 62px;
+  z-index: var(--jt-sticky-corner);
+  background: var(--jt-surface-subtle);
+  box-shadow:
+    inset -1px 0 0 var(--border),
+    4px 0 6px -4px color-mix(in srgb, var(--foreground) 14%, transparent);
 }
 </style>

@@ -1,4 +1,9 @@
-import type { CatalogField } from '@shared/catalog/catalog-types'
+import {
+  COLUMN_SUMMARY_OPS,
+  MAX_NAMED_VIEW_FIELD_ORDER,
+  type CatalogField
+} from '@shared/catalog/catalog-types'
+import { QUERY_DSL_LIMITS } from '@shared/query-dsl/query-dsl-types'
 import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
 import { MCP_CLIENT_AGENTS } from '@shared/runtime-config/access-config-types'
 
@@ -279,17 +284,35 @@ export async function buildDynamicOpenApiDocument(
                   required: ['format'],
                   properties: {
                     format: { type: 'string', enum: ['csv', 'xlsx'] },
+                    valueMode: {
+                      type: 'string',
+                      enum: ['raw', 'display'],
+                      description:
+                        "Cell value mode: 'raw' (default) exports stored values; 'display' exports human-readable labels for select, relation, attachment and boolean fields."
+                    },
                     query: {
                       type: 'object',
                       description:
-                        'Optional Query DSL filter/sorts/searchKeyword. Pagination: when query.limit is omitted every matching row from query.offset onward is exported; when query.limit is provided at most query.limit rows starting at query.offset are exported.',
+                        'Optional Query DSL filter/sorts/searchKeyword, or a named view via query.viewId. Pagination: when query.limit is omitted every matching row from query.offset onward is exported; when query.limit is provided at most query.limit rows starting at query.offset are exported.',
                       properties: {
+                        viewId: {
+                          type: 'string',
+                          minLength: 1,
+                          description:
+                            'Named view whose saved filter, sorts, groups and summaries seed the export query; explicit query fields override it.'
+                        },
                         filter: { type: 'object', description: 'Query DSL filter tree' },
                         searchKeyword: { type: 'string', description: 'Keyword search' },
                         sorts: {
                           type: 'array',
                           items: { type: 'object' },
                           description: 'Sort specifications'
+                        },
+                        groups: {
+                          type: 'array',
+                          items: { type: 'object' },
+                          maxItems: QUERY_DSL_LIMITS.maxGroups,
+                          description: 'Group specifications'
                         },
                         limit: {
                           type: 'integer',
@@ -312,6 +335,15 @@ export async function buildDynamicOpenApiDocument(
                       uniqueItems: true,
                       description:
                         'Unique field ids to export, in the requested order. Omit to export every table field; an empty selection is rejected.'
+                    },
+                    recordIds: {
+                      type: 'array',
+                      items: { type: 'string', minLength: 1 },
+                      minItems: 1,
+                      maxItems: QUERY_DSL_LIMITS.maxChangeSetOps,
+                      uniqueItems: true,
+                      description:
+                        'Optional unique logical record ids to export; only non-deleted records in this list are exported and rows keep query ordering.'
                     }
                   }
                 }
@@ -553,8 +585,112 @@ export async function buildDynamicOpenApiDocument(
           },
           required: ['seq', 'timestamp', 'scope', 'origin']
         },
-        NamedView: { type: 'object', additionalProperties: true },
-        RecordQueryRequest: { type: 'object', additionalProperties: true },
+        NamedViewConfig: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            filter: { type: 'object', description: 'Saved Query DSL filter tree' },
+            sorts: {
+              type: 'array',
+              items: { type: 'object' },
+              maxItems: QUERY_DSL_LIMITS.maxSorts,
+              description: 'Saved sort specifications'
+            },
+            groups: {
+              type: 'array',
+              items: { type: 'object' },
+              maxItems: QUERY_DSL_LIMITS.maxGroups,
+              description: 'Saved group specifications'
+            },
+            hiddenFieldIds: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Hidden field identifiers'
+            },
+            columnWidths: {
+              type: 'object',
+              additionalProperties: { type: 'number' },
+              description: 'Field id to column width in pixels'
+            },
+            fieldOrder: {
+              type: 'array',
+              items: { type: 'string' },
+              maxItems: MAX_NAMED_VIEW_FIELD_ORDER,
+              description: 'View-owned column order; absent means table ordinal order'
+            },
+            density: {
+              type: 'string',
+              enum: ['compact', 'standard', 'comfortable'],
+              description: 'Legacy compatibility field'
+            },
+            columnSummaries: {
+              type: 'object',
+              additionalProperties: { type: 'string', enum: [...COLUMN_SUMMARY_OPS] },
+              description: 'Field id to persisted summary operator'
+            },
+            frozenColumns: {
+              type: 'integer',
+              enum: [0, 1],
+              description: 'Number of leading columns pinned in this view; omitted or 0 means none'
+            }
+          }
+        },
+        NamedView: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            viewId: { type: 'string' },
+            baseId: { type: 'string' },
+            tableId: { type: 'string' },
+            displayName: { type: 'string' },
+            displayOrder: { type: 'integer' },
+            isDefault: { type: 'boolean' },
+            config: { $ref: '#/components/schemas/NamedViewConfig' }
+          }
+        },
+        RecordQueryRequest: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            viewId: {
+              type: 'string',
+              minLength: 1,
+              description:
+                'Named view whose saved filter, sorts, groups and column summaries seed this query; explicit query fields override it.'
+            },
+            filter: { type: 'object', description: 'Query DSL filter tree' },
+            searchKeyword: { type: 'string', description: 'Full-text keyword search' },
+            sorts: {
+              type: 'array',
+              items: { type: 'object' },
+              maxItems: QUERY_DSL_LIMITS.maxSorts,
+              description: 'Sort specifications'
+            },
+            groups: {
+              type: 'array',
+              items: { type: 'object' },
+              maxItems: QUERY_DSL_LIMITS.maxGroups,
+              description: 'Group specifications'
+            },
+            expands: {
+              type: 'array',
+              items: { type: 'object' },
+              description: 'Relation expansions'
+            },
+            summaries: {
+              type: 'array',
+              items: { type: 'object' },
+              maxItems: QUERY_DSL_LIMITS.maxSummaries,
+              description: 'Column summaries computed over the filtered set'
+            },
+            limit: {
+              type: 'integer',
+              minimum: QUERY_DSL_LIMITS.minPageSize,
+              maximum: QUERY_DSL_LIMITS.maxPageSize
+            },
+            offset: { type: 'integer', minimum: 0 }
+          }
+        },
         CommitChangeSetRequest: { type: 'object', additionalProperties: true },
         CommitChangeSetResponse: { type: 'object', additionalProperties: true },
         ...tableSchemas

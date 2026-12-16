@@ -174,6 +174,9 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   if (config.density !== undefined && !DENSITIES.has(config.density as WorkspaceDensity)) {
     throw new JimoError('INVALID_PAYLOAD', 'View density must be compact, standard, or comfortable')
   }
+  if (config.frozenColumns !== undefined && config.frozenColumns !== 0 && config.frozenColumns !== 1) {
+    throw new JimoError('INVALID_PAYLOAD', 'View frozenColumns must be 0 or 1')
+  }
   if (config.columnSummaries !== undefined) {
     if (!isPlainObject(config.columnSummaries)) {
       throw new JimoError('INVALID_PAYLOAD', 'View columnSummaries must be an object')
@@ -291,7 +294,7 @@ export class NamedViewStore {
     this.db.run('DELETE FROM jt_views WHERE view_id = ?', viewId)
   }
 
-  private getView(baseId: string, tableId: string, viewId: string): NamedView {
+  getView(baseId: string, tableId: string, viewId: string): NamedView {
     const row = this.db.get<ViewRow>(
       'SELECT * FROM jt_views WHERE view_id = ? AND base_id = ? AND table_id = ?',
       viewId,

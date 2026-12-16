@@ -1,24 +1,38 @@
 import { unzipSync, zipSync, strFromU8, strToU8 } from 'fflate'
-import type {
-  CatalogField,
-  TabularFormat,
-  TabularImportColumnMapping,
-  TabularImportPreview,
-  TabularImportRequest,
-  TabularImportResult
+import {
+  SELECT_COLORS,
+  type CatalogField,
+  type FieldDefinition,
+  type SelectOptionDefinition,
+  type TabularFormat,
+  type TabularImportColumnMapping,
+  type TabularImportPreview,
+  type TabularImportRequest,
+  type TabularImportResult
 } from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
+import { assertValidLogicalId } from '@shared/identifiers/sql-identifier-guard'
 import type {
   ExportTabularInput,
-  ExportTabularOutput
+  ExportTabularOutput,
+  TabularExportValueMode
 } from '@shared/rpc/backend-rpc-contract'
-import type { DataRecord, TypedQueryValue } from '@shared/query-dsl/query-dsl-types'
+import {
+  QUERY_DSL_LIMITS,
+  type DataRecord,
+  type QueryExpandSpec,
+  type RecordQueryRequest,
+  type TypedQueryValue
+} from '@shared/query-dsl/query-dsl-types'
 import type { TableEngine } from './table-engine'
 import { stripControlCharacters } from './control-character-filter'
 
 const MAX_ZIP_ENTRIES = 5_000
 const MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 const PREVIEW_SAMPLE_ROWS = 20
+const MAX_IMPORT_SELECT_OPTIONS = 1_000
+const MAX_SELECT_LABEL_LENGTH = 200
+const MAX_EXPORT_EXPAND_CHUNK = 20
 const XLSX_MIME =
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 const CSV_MIME = 'text/csv;charset=utf-8'
@@ -110,6 +124,17 @@ export function parseCsvFile(text: string): string[][] {
     rows.push(row)
   }
   return rows.filter((candidate) => candidate.some((value) => value.length > 0))
+}
+
+/**
+ * Prefixes spreadsheet formula triggers in display CSV with an apostrophe so spreadsheet apps
+ * treat the label as text; raw CSV and numeric values stay untouched.
+ */
+export function neutralizeDisplayCsvFormula(value: unknown): unknown {
+  if (typeof value !== 'string') {
+    return value
+  }
+  return /^[\t\r]|^[ \t\r\n]*[=+\-@]/.test(value) ? `'${value}` : value
 }
 
 function csvCell(value: unknown): string {
@@ -330,6 +355,114 @@ function parseTabularFile(format: TabularFormat, base64: string): ParsedTabularF
   return { headers, rows: dataRows }
 }
 
+function selectOptionsOf(field: CatalogField): SelectOptionDefinition[] {
+  if (field.definition.type !== 'single_select' && field.definition.type !== 'multi_select') {
+    return []
+  }
+  return field.definition.config.options
+}
+
+/** Import accepts both JSON string arrays and comma/Chinese-comma delimited select values. */
+function parseImportMultiSelectTokens(raw: string): string[] {
+  if (raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
+        return (parsed as string[]).map((item) => item.trim()).filter((item) => item.length > 0)
+      }
+    } catch {
+      // Fall through to the delimiter parser below.
+    }
+  }
+  return raw
+    .split(/[,，]/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+}
+
+function resolveImportOptionKey(
+  field: CatalogField,
+  rawToken: string,
+  rowNumber: number
+): string {
+  const token = rawToken.trim()
+  const options = selectOptionsOf(field)
+  const exactKey = options.find((option) => option.key === token)
+  if (exactKey) {
+    return exactKey.key
+  }
+  const exactLabels = options.filter((option) => option.label === token)
+  if (exactLabels.length === 1) {
+    return exactLabels[0]!.key
+  }
+  if (exactLabels.length > 1) {
+    invalidImport(`Row ${rowNumber}: ambiguous option label "${token}" for ${field.displayName}`)
+  }
+  const lower = token.toLowerCase()
+  const insensitiveKeys = options.filter((option) => option.key.toLowerCase() === lower)
+  if (insensitiveKeys.length === 1) {
+    return insensitiveKeys[0]!.key
+  }
+  if (insensitiveKeys.length > 1) {
+    invalidImport(`Row ${rowNumber}: ambiguous option key "${token}" for ${field.displayName}`)
+  }
+  const insensitiveLabels = options.filter((option) => option.label.toLowerCase() === lower)
+  if (insensitiveLabels.length === 1) {
+    return insensitiveLabels[0]!.key
+  }
+  if (insensitiveLabels.length > 1) {
+    invalidImport(`Row ${rowNumber}: ambiguous option label "${token}" for ${field.displayName}`)
+  }
+  invalidImport(`Row ${rowNumber}: option "${token}" does not exist in ${field.displayName}`)
+}
+
+function buildImportSelectOptions(
+  rows: string[][],
+  sourceIndex: number,
+  fieldType: 'single_select' | 'multi_select',
+  columnLabel: string
+): SelectOptionDefinition[] {
+  const seenLabels = new Set<string>()
+  const labels: string[] = []
+  for (const row of rows) {
+    const raw = (row[sourceIndex] ?? '').trim()
+    if (raw.length === 0) {
+      continue
+    }
+    const tokens = fieldType === 'multi_select' ? parseImportMultiSelectTokens(raw) : [raw]
+    for (const token of tokens) {
+      const label = token.trim()
+      if (label.length === 0 || seenLabels.has(label)) {
+        continue
+      }
+      seenLabels.add(label)
+      labels.push(label)
+      if (labels.length > MAX_IMPORT_SELECT_OPTIONS) {
+        invalidImport(
+          `Column "${columnLabel}" has more than ${MAX_IMPORT_SELECT_OPTIONS} distinct select options`
+        )
+      }
+    }
+  }
+  const usedKeys = new Set<string>()
+  let keyCounter = 0
+  return labels.map((label, index) => {
+    if (label.length > MAX_SELECT_LABEL_LENGTH) {
+      invalidImport(
+        `Column "${columnLabel}" option label exceeds ${MAX_SELECT_LABEL_LENGTH} characters`
+      )
+    }
+    let key: string
+    do {
+      keyCounter += 1
+      key = `opt_${keyCounter}`
+    } while (usedKeys.has(key) || seenLabels.has(key))
+    usedKeys.add(key)
+    const color = SELECT_COLORS[index % SELECT_COLORS.length] ?? 'gray'
+    return { key, label, color }
+  })
+}
+
 function coerceCellValue(field: CatalogField, raw: string, rowNumber: number): unknown {
   const value = raw.trim()
   if (value.length === 0 && field.definition.nullable) {
@@ -353,11 +486,40 @@ function coerceCellValue(field: CatalogField, raw: string, rowNumber: number): u
       }
       case 'boolean': {
         const normalized = value.toLowerCase()
-        if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true
-        if (normalized === 'false' || normalized === '0' || normalized === 'no') return false
+        if (
+          normalized === 'true' ||
+          normalized === '1' ||
+          normalized === 'yes' ||
+          normalized === '是'
+        ) {
+          return true
+        }
+        if (
+          normalized === 'false' ||
+          normalized === '0' ||
+          normalized === 'no' ||
+          normalized === '否'
+        ) {
+          return false
+        }
         invalidImport(`Row ${rowNumber}: ${field.displayName} requires a boolean`)
       }
-      case 'multi_select':
+      case 'single_select':
+        return resolveImportOptionKey(field, value, rowNumber)
+      case 'multi_select': {
+        if (value.length === 0) {
+          return null
+        }
+        const resolved = parseImportMultiSelectTokens(value).map((token) =>
+          resolveImportOptionKey(field, token, rowNumber)
+        )
+        return [...new Set(resolved)]
+      }
+      case 'date':
+      case 'datetime':
+      case 'url':
+      case 'email':
+        return value
       case 'attachment':
       case 'json':
         return value.length === 0 ? null : (JSON.parse(value) as unknown)
@@ -406,6 +568,130 @@ function queryValueForField(field: CatalogField, value: unknown): TypedQueryValu
     default:
       return { type: 'STRING', value }
   }
+}
+
+function parseExportValueMode(value: unknown): TabularExportValueMode | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  if (value === 'raw' || value === 'display') {
+    return value
+  }
+  invalidImport("valueMode must be 'raw' or 'display'")
+}
+
+function displaySelectLabel(field: CatalogField, key: string): string {
+  const option = selectOptionsOf(field).find((candidate) => candidate.key === key)
+  return option ? option.label : key
+}
+
+export function formatCellForDisplayExport(field: CatalogField, record: DataRecord): unknown {
+  const raw = record.fields[field.fieldId]
+  if (raw === null || raw === undefined) {
+    return null
+  }
+  switch (field.fieldType) {
+    case 'single_select':
+      return displaySelectLabel(field, String(raw))
+    case 'multi_select': {
+      if (!Array.isArray(raw)) {
+        return String(raw)
+      }
+      return raw.map((item) => displaySelectLabel(field, String(item))).join(', ')
+    }
+    case 'relation': {
+      const expanded = record.expandedRelations?.[field.fieldId]
+      if (Array.isArray(expanded) && expanded.length > 0) {
+        return expanded.map((item) => item.label || item.recordId).join(', ')
+      }
+      if (Array.isArray(raw)) {
+        return raw.map((item) => String(item)).join(', ')
+      }
+      return String(raw)
+    }
+    case 'attachment': {
+      if (!Array.isArray(raw)) {
+        return String(raw)
+      }
+      return raw
+        .map((item) => {
+          if (item && typeof item === 'object') {
+            const candidate = item as Record<string, unknown>
+            if (typeof candidate.fileName === 'string' && candidate.fileName.length > 0) {
+              return candidate.fileName
+            }
+            if (
+              typeof candidate.attachmentId === 'string' &&
+              candidate.attachmentId.length > 0
+            ) {
+              return candidate.attachmentId
+            }
+          }
+          return String(item)
+        })
+        .join(', ')
+    }
+    case 'boolean':
+      return raw === true ? '是' : '否'
+    case 'json':
+      return typeof raw === 'string' ? raw : JSON.stringify(raw)
+    default:
+      return raw
+  }
+}
+
+function displayExportExpandChunks(
+  query: RecordQueryRequest,
+  fields: CatalogField[]
+): QueryExpandSpec[][] {
+  const callerExpands = Array.isArray(query.expands) ? query.expands : []
+  const merged = [...callerExpands]
+  const seen = new Set(merged.map((expand) => expand.fieldId))
+  for (const field of fields) {
+    if (field.fieldType !== 'relation' || seen.has(field.fieldId)) {
+      continue
+    }
+    seen.add(field.fieldId)
+    merged.push({ fieldId: field.fieldId })
+  }
+  const chunks: QueryExpandSpec[][] = []
+  for (let start = 0; start < merged.length; start += MAX_EXPORT_EXPAND_CHUNK) {
+    chunks.push(merged.slice(start, start + MAX_EXPORT_EXPAND_CHUNK))
+  }
+  return chunks
+}
+
+function parseExportRecordIds(value: unknown): string[] | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    invalidImport('recordIds must be a non-empty array of record ids')
+  }
+  if (value.length > QUERY_DSL_LIMITS.maxChangeSetOps) {
+    invalidImport(
+      `recordIds supports at most ${QUERY_DSL_LIMITS.maxChangeSetOps} record ids`
+    )
+  }
+  const seen = new Set<string>()
+  const recordIds: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'string' || entry.trim().length === 0) {
+      invalidImport('recordIds entries must be non-empty logical record ids')
+    }
+    let recordId: string
+    try {
+      recordId = assertValidLogicalId(entry, 'record id')
+    } catch {
+      invalidImport(`Invalid recordId in recordIds: ${entry}`)
+    }
+    if (seen.has(recordId)) {
+      invalidImport(`Duplicate recordId in recordIds: ${recordId}`)
+    }
+    seen.add(recordId)
+    recordIds.push(recordId)
+  }
+  return recordIds
 }
 
 function safeDownloadName(displayName: string, tableId: string): string {
@@ -459,11 +745,32 @@ export class TabularFileTransferService {
         if (!mapping.createField) {
           invalidImport(`No target field or createField for ${mapping.sourceHeader}`)
         }
+        let definition: FieldDefinition | undefined
+        const createFieldType = mapping.createField.fieldType
+        if (createFieldType === 'single_select' || createFieldType === 'multi_select') {
+          const sourceIndex = headerIndex.get(mapping.sourceHeader)
+          if (sourceIndex === undefined) {
+            invalidImport(`CSV header not found: ${mapping.sourceHeader}`)
+          }
+          const options = buildImportSelectOptions(
+            parsed.rows,
+            sourceIndex,
+            createFieldType,
+            mapping.sourceHeader
+          )
+          definition = {
+            type: createFieldType,
+            config: { options },
+            nullable: true,
+            defaultValue: null
+          }
+        }
         const created = this.engine.catalog.createField({
           baseId: input.baseId,
           tableId: input.tableId,
           displayName: mapping.createField.displayName,
-          fieldType: mapping.createField.fieldType
+          fieldType: createFieldType,
+          definition
         })
         createdFieldIds.push(created.fieldId)
         targetFieldIds.push(created.fieldId)
@@ -543,7 +850,40 @@ export class TabularFileTransferService {
     return { insertedCount, updatedCount, createdFieldIds }
   }
 
+  private attachExtraDisplayRelationExpands(
+    baseId: string,
+    tableId: string,
+    pageRecords: DataRecord[],
+    chunks: QueryExpandSpec[][]
+  ): void {
+    const recordIds = pageRecords.map((record) => record.id)
+    const recordById = new Map(pageRecords.map((record) => [record.id, record]))
+    for (const chunk of chunks) {
+      const expandedPage = this.engine.records.queryRecordsByRecordIds(
+        baseId,
+        tableId,
+        {
+          filter: { kind: 'matchAll' },
+          expands: chunk,
+          limit: pageRecords.length
+        },
+        recordIds
+      )
+      for (const expandedRecord of expandedPage.records) {
+        const target = recordById.get(expandedRecord.id)
+        if (!target || !expandedRecord.expandedRelations) {
+          continue
+        }
+        target.expandedRelations = {
+          ...target.expandedRelations,
+          ...expandedRecord.expandedRelations
+        }
+      }
+    }
+  }
+
   exportTabular(input: ExportTabularInput): ExportTabularOutput {
+    const valueMode = parseExportValueMode(input.valueMode)
     const schema = this.engine.catalog.getBaseSchema(input.baseId)
     const table = schema.tables.find((candidate) => candidate.tableId === input.tableId)
     if (!table) {
@@ -570,25 +910,74 @@ export class TabularFileTransferService {
         return field
       })
     }
-    const query = input.query ?? {}
+    const recordIds = parseExportRecordIds(input.recordIds)
+    const resolvedQuery = this.engine.resolveQueryRequest(
+      input.baseId,
+      input.tableId,
+      input.query ?? {}
+    )
+    const callerExpands = resolvedQuery.expands
+    // Keep the public >20 expands rejection intact; only auto-added relation expands are chunked.
+    const canChunkDisplayExpands =
+      valueMode === 'display' &&
+      (callerExpands === undefined ||
+        (Array.isArray(callerExpands) &&
+          callerExpands.length <= MAX_EXPORT_EXPAND_CHUNK))
+    const expandChunks = canChunkDisplayExpands
+      ? displayExportExpandChunks(resolvedQuery, fields)
+      : []
+    const query: RecordQueryRequest =
+      expandChunks.length > 0
+        ? { ...resolvedQuery, expands: expandChunks[0] }
+        : resolvedQuery
+    const extraExpandChunks = expandChunks.slice(1)
     const records: DataRecord[] = []
     const pageLimit = query.limit ?? 500
     let offset = query.offset ?? 0
     for (;;) {
-      const page = this.engine.records.queryRecords(input.baseId, input.tableId, {
+      const pageQuery: RecordQueryRequest = {
         ...query,
         limit: pageLimit,
         offset
-      })
+      }
+      const page =
+        recordIds === undefined
+          ? this.engine.records.queryRecords(input.baseId, input.tableId, pageQuery)
+          : this.engine.records.queryRecordsByRecordIds(
+              input.baseId,
+              input.tableId,
+              pageQuery,
+              recordIds
+            )
+      if (extraExpandChunks.length > 0 && page.records.length > 0) {
+        this.attachExtraDisplayRelationExpands(
+          input.baseId,
+          input.tableId,
+          page.records,
+          extraExpandChunks
+        )
+      }
       records.push(...page.records)
       if (query.limit !== undefined || !page.hasMore) {
         break
       }
       offset += page.limit
     }
+    const neutralizeCell =
+      input.format === 'csv' && valueMode === 'display'
+        ? neutralizeDisplayCsvFormula
+        : (value: unknown): unknown => value
     const rows: unknown[][] = [
-      fields.map((field) => field.displayName),
-      ...records.map((record) => fields.map((field) => record.fields[field.fieldId]))
+      fields.map((field) => neutralizeCell(field.displayName)),
+      ...records.map((record) =>
+        fields.map((field) =>
+          neutralizeCell(
+            valueMode === 'display'
+              ? formatCellForDisplayExport(field, record)
+              : record.fields[field.fieldId]
+          )
+        )
+      )
     ]
     const safeName = safeDownloadName(table.displayName, table.tableId)
     if (input.format === 'xlsx') {

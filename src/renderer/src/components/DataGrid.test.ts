@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { Select } from '@arco-design/web-vue'
 import type { CatalogField } from '@shared/catalog/catalog-types'
@@ -88,7 +88,11 @@ const SelectStub = defineComponent({
 
 function mountGrid(
   listeners: Record<string, unknown> = {},
-  selection: { fields?: CatalogField[]; records?: DataRecord[] } = {}
+  selection: {
+    fields?: CatalogField[]
+    records?: DataRecord[]
+    selectedRecordIds?: string[]
+  } = {}
 ) {
   return mount(DataGrid, {
     attachTo: document.body,
@@ -99,7 +103,7 @@ function mountGrid(
       hiddenFieldIds: [],
       columnWidths: {},
       allSelected: false,
-      selectedRecordIds: [],
+      selectedRecordIds: selection.selectedRecordIds ?? [],
       offset: 0,
       loading: false
     },
@@ -121,6 +125,105 @@ function mountGrid(
       }
     }
   })
+}
+
+function numericClipboardFixture(): { revenueField: CatalogField; revenueRecord: DataRecord } {
+  const revenueField: CatalogField = {
+    ...field('fld_revenue', '年营收（万元）'),
+    fieldType: 'integer',
+    definition: { type: 'integer', config: {}, nullable: true, defaultValue: null }
+  }
+  const revenueRecord: DataRecord = {
+    ...records[0]!,
+    id: 'rec_revenue',
+    fields: { fld_revenue: 100 }
+  }
+  return { revenueField, revenueRecord }
+}
+
+interface TestKeyboardEvent {
+  defaultPrevented: boolean
+}
+
+interface VueEventInvoker {
+  (event: unknown): void
+  value?: unknown
+}
+
+function dispatchTrustedKeydown(element: Element, init: KeyboardEventInit): TestKeyboardEvent {
+  let prevented = false
+  const event = {
+    key: init.key ?? '',
+    code: init.code ?? '',
+    ctrlKey: init.ctrlKey ?? false,
+    metaKey: init.metaKey ?? false,
+    altKey: init.altKey ?? false,
+    shiftKey: init.shiftKey ?? false,
+    isComposing: false,
+    keyCode: 0,
+    target: element,
+    currentTarget: element,
+    get defaultPrevented(): boolean {
+      return prevented
+    },
+    preventDefault: () => {
+      prevented = true
+    },
+    stopPropagation: () => {},
+    stopImmediatePropagation: () => {}
+  }
+  Object.defineProperty(event, 'isTrusted', { configurable: true, value: true })
+  const invokersSymbol = Object.getOwnPropertySymbols(element).find(
+    (symbol) => symbol.description === '_vei'
+  )
+  const invokers = invokersSymbol
+    ? (element as unknown as Record<symbol, Record<string, VueEventInvoker>>)[invokersSymbol]
+    : undefined
+  const invoker = invokers?.onKeydown
+  if (!invoker) {
+    throw new Error('DataGrid keydown handler is not attached')
+  }
+  invoker(event)
+  return event
+}
+
+function waitForClipboardFallbackTimer(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function createDeferred<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason?: unknown) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function createClipboardEvent(type: 'copy' | 'paste', text = ''): ClipboardEvent {
+  const event: Event =
+    typeof ClipboardEvent === 'function'
+      ? new ClipboardEvent(type, { bubbles: true, cancelable: true })
+      : new Event(type, { bubbles: true, cancelable: true })
+  const store = new Map<string, string>()
+  if (type === 'paste') {
+    store.set('text/plain', text)
+  }
+  Object.defineProperty(event, 'clipboardData', {
+    configurable: true,
+    value: {
+      setData: vi.fn((format: string, value: string) => {
+        store.set(format, value)
+      }),
+      getData: vi.fn((format: string) => store.get(format) ?? '')
+    }
+  })
+  return event as ClipboardEvent
 }
 
 describe('DataGrid keyboard navigation', () => {
@@ -1286,5 +1389,1579 @@ describe('DataGrid sticky summary footer', () => {
     expect(dataGridSource).toContain('bottom: 0')
     expect(dataGridSource).toContain('height: 30px')
     expect(dataGridSource).toContain('border-top: 1px solid var(--border)')
+  })
+})
+
+describe('DataGrid selection, clipboard and keyboard shortcuts', () => {
+  it('emits range-select with visible record ids on Shift+Click and toggle-select otherwise', async () => {
+    const rangeSelect = vi.fn()
+    const toggleSelect = vi.fn()
+    const wrapper = mountGrid({
+      onRangeSelect: rangeSelect,
+      onToggleSelect: toggleSelect
+    })
+    const checkboxes = wrapper.findAll('.row-select input')
+    await checkboxes[1]?.trigger('click', { shiftKey: true })
+    expect(rangeSelect).toHaveBeenCalledWith({
+      recordId: 'rec_2',
+      visibleRecordIds: ['rec_1', 'rec_2']
+    })
+    expect(toggleSelect).not.toHaveBeenCalled()
+
+    await checkboxes[0]?.trigger('click')
+    expect(toggleSelect).toHaveBeenCalledWith('rec_1')
+    wrapper.unmount()
+  })
+
+  it('does not prevent default checkbox clicks and reconciles DOM checked with selection', async () => {
+    let selected: string[] = []
+    let wrapper: ReturnType<typeof mountGrid>
+    const toggleSelect = vi.fn((recordId: string) => {
+      selected = selected.includes(recordId)
+        ? selected.filter((id) => id !== recordId)
+        : [...selected, recordId]
+      void wrapper.setProps({ selectedRecordIds: [...selected] })
+    })
+    wrapper = mountGrid({ onToggleSelect: toggleSelect }, { selectedRecordIds: [] })
+    const checkbox = wrapper.findAll('.row-select input')[0]!.element as HTMLInputElement
+    expect(checkbox.checked).toBe(false)
+
+    const clickEvent = new MouseEvent('click', { bubbles: true, cancelable: true })
+    expect(checkbox.dispatchEvent(clickEvent)).toBe(true)
+    expect(clickEvent.defaultPrevented).toBe(false)
+    await flushPromises()
+    expect(toggleSelect).toHaveBeenCalledWith('rec_1')
+    expect(checkbox.checked).toBe(true)
+
+    const secondEvent = new MouseEvent('click', { bubbles: true, cancelable: true })
+    expect(checkbox.dispatchEvent(secondEvent)).toBe(true)
+    expect(secondEvent.defaultPrevented).toBe(false)
+    await flushPromises()
+    expect(toggleSelect).toHaveBeenLastCalledWith('rec_1')
+    expect(checkbox.checked).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('reconciles Shift+Click DOM checked state without calling preventDefault', async () => {
+    let selected: string[] = ['rec_1']
+    let wrapper: ReturnType<typeof mountGrid>
+    const rangeSelect = vi.fn()
+    const toggleSelect = vi.fn((recordId: string) => {
+      selected = selected.includes(recordId)
+        ? selected.filter((id) => id !== recordId)
+        : [...selected, recordId]
+      void wrapper.setProps({ selectedRecordIds: [...selected] })
+    })
+    wrapper = mountGrid(
+      {
+        onRangeSelect: rangeSelect,
+        onToggleSelect: toggleSelect
+      },
+      { selectedRecordIds: ['rec_1'] }
+    )
+    await nextTick()
+    const checkedBox = wrapper.findAll('.row-select input')[0]!.element as HTMLInputElement
+    expect(checkedBox.checked).toBe(true)
+
+    const checkedShiftEvent = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      shiftKey: true
+    })
+    expect(checkedBox.dispatchEvent(checkedShiftEvent)).toBe(true)
+    expect(checkedShiftEvent.defaultPrevented).toBe(false)
+    expect(rangeSelect).toHaveBeenCalledWith({
+      recordId: 'rec_1',
+      visibleRecordIds: ['rec_1', 'rec_2']
+    })
+    await flushPromises()
+    expect(checkedBox.checked).toBe(true)
+
+    const uncheckedBox = wrapper.findAll('.row-select input')[1]!.element as HTMLInputElement
+    const uncheckedShiftEvent = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      shiftKey: true
+    })
+    expect(uncheckedBox.dispatchEvent(uncheckedShiftEvent)).toBe(true)
+    expect(uncheckedShiftEvent.defaultPrevented).toBe(false)
+    await flushPromises()
+    expect(uncheckedBox.checked).toBe(false)
+    expect(toggleSelect).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps the expand button outside the row checkbox label and never toggles selection', async () => {
+    const openRecord = vi.fn()
+    const toggleSelect = vi.fn()
+    const rangeSelect = vi.fn()
+    const wrapper = mountGrid({
+      onOpenRecord: openRecord,
+      onToggleSelect: toggleSelect,
+      onRangeSelect: rangeSelect
+    })
+    expect(wrapper.find('label.row-select .expand-button').exists()).toBe(false)
+    const expandButton = wrapper.find('.row-index-controls .expand-button')
+    expect(expandButton.exists()).toBe(true)
+    await expandButton.trigger('click')
+    expect(openRecord).toHaveBeenCalledWith(records[0])
+    expect(toggleSelect).not.toHaveBeenCalled()
+    expect(rangeSelect).not.toHaveBeenCalled()
+    const checkbox = wrapper.findAll('.row-select input')[0]!.element as HTMLInputElement
+    expect(checkbox.checked).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('copies, pastes and triggers undo from focused cells', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    const readText = vi.fn().mockResolvedValue('粘贴值')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText, readText }
+    })
+    const updateCell = vi.fn()
+    const undo = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell, onUndo: undo })
+    const firstCell = wrapper.findAll('.data-cell')[0]
+
+    await firstCell?.trigger('keydown', { key: 'c', ctrlKey: true })
+    expect(writeText).toHaveBeenCalledWith('第一行')
+
+    await firstCell?.trigger('keydown', { key: 'v', metaKey: true })
+    await flushPromises()
+    expect(readText).toHaveBeenCalled()
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_1',
+      fieldId: 'fld_title',
+      value: '粘贴值'
+    })
+
+    await firstCell?.trigger('keydown', { key: 'z', ctrlKey: true })
+    expect(undo).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('reports grid-error and never writes invalid pasted clipboard values', async () => {
+    const integerField: CatalogField = {
+      ...field('fld_count', '数量'),
+      fieldType: 'integer',
+      definition: { type: 'integer', config: {}, nullable: true, defaultValue: null }
+    }
+    const integerRecord: DataRecord = {
+      ...records[0]!,
+      id: 'rec_count',
+      fields: { fld_count: 1 }
+    }
+    const readText = vi.fn().mockResolvedValue('abc')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell, onGridError: gridError },
+      { fields: [integerField], records: [integerRecord] }
+    )
+    await wrapper.find('.data-cell').trigger('keydown', { key: 'v', ctrlKey: true })
+    await flushPromises()
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(gridError).toHaveBeenCalledWith(expect.stringContaining('整数'))
+    wrapper.unmount()
+  })
+
+  it('clears nullable cells with Delete/Backspace and reports non-nullable fields', async () => {
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell, onGridError: gridError })
+    await wrapper.findAll('.data-cell')[0]?.trigger('keydown', { key: 'Delete' })
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_1',
+      fieldId: 'fld_title',
+      value: null
+    })
+
+    const requiredField: CatalogField = {
+      ...field('fld_required', '必填'),
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    }
+    const requiredRecord: DataRecord = {
+      ...records[0]!,
+      id: 'rec_required',
+      fields: { fld_required: '值' }
+    }
+    const requiredGrid = mountGrid(
+      { onUpdateCell: updateCell, onGridError: gridError },
+      { fields: [requiredField], records: [requiredRecord] }
+    )
+    updateCell.mockClear()
+    await requiredGrid.find('.data-cell').trigger('keydown', { key: 'Backspace' })
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(gridError).toHaveBeenCalledWith(expect.stringContaining('不允许为空'))
+    requiredGrid.unmount()
+    wrapper.unmount()
+  })
+
+  it('commits and moves focus to the next/previous visible column on Tab/Shift+Tab', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('新标题')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+    expect(updateCell).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recordId: 'rec_1',
+        fieldId: 'fld_title',
+        value: '新标题'
+      })
+    )
+    expect(document.activeElement).toBe(cells[1]?.element)
+
+    await cells[1]?.trigger('dblclick')
+    const secondInput = wrapper.find('.cell-input')
+    await secondInput.setValue('新备注')
+    await secondInput.trigger('keydown', { key: 'Tab', shiftKey: true })
+    await flushPromises()
+    expect(updateCell).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        recordId: 'rec_1',
+        fieldId: 'fld_note',
+        value: '新备注'
+      })
+    )
+    expect(document.activeElement).toBe(cells[0]?.element)
+    wrapper.unmount()
+  })
+
+  it('moves focus from a select editor on Tab', async () => {
+    const selectField: CatalogField = {
+      ...field('fld_status', '状态'),
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: { options: [{ key: 'todo', label: '待处理', color: 'blue' }] },
+        nullable: true,
+        defaultValue: null
+      }
+    }
+    const selectRecord: DataRecord = {
+      ...records[0]!,
+      id: 'rec_select',
+      fields: { fld_status: 'todo', fld_note: 'B' }
+    }
+    const wrapper = mountGrid(
+      {},
+      { fields: [selectField, fields[1]!], records: [selectRecord] }
+    )
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const select = wrapper.find('.cell-select')
+    expect(select.exists()).toBe(true)
+    await select.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+    expect(document.activeElement).toBe(cells[1]?.element)
+    wrapper.unmount()
+  })
+
+  it('ignores editor Tab, Enter and Escape during IME composition and commits after compositionend', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('新标题')
+    await input.trigger('compositionstart')
+    await input.trigger('keydown', { key: 'Tab' })
+    await input.trigger('keydown', { key: 'Enter' })
+    await input.trigger('keydown', { key: 'Escape' })
+    await nextTick()
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(wrapper.find('.cell-input').exists()).toBe(true)
+    expect((wrapper.find('.cell-input').element as HTMLInputElement).value).toBe('新标题')
+
+    const composingTab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true
+    })
+    Object.defineProperty(composingTab, 'isComposing', { value: true })
+    wrapper.find('.cell-input').element.dispatchEvent(composingTab)
+    await nextTick()
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(wrapper.find('.cell-input').exists()).toBe(true)
+
+    await input.trigger('compositionend')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+    expect(updateCell).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recordId: 'rec_1',
+        fieldId: 'fld_title',
+        value: '新标题'
+      })
+    )
+    expect(wrapper.find('.cell-input').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('restores Tab focus after a deferred reload reorders rows', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('新标题')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+    expect(document.activeElement).toBe(cells[1]?.element)
+
+    await wrapper.setProps({ loading: true })
+    await nextTick()
+    const reordered = [records[1]!, { ...records[0]!, fields: { fld_title: '新标题', fld_note: 'A' } }]
+    await wrapper.setProps({ loading: false, records: reordered })
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-record-id')).toBe('rec_1')
+    expect(document.activeElement?.getAttribute('data-field-id')).toBe('fld_note')
+    wrapper.unmount()
+  })
+
+  it('falls back to the same column on the nearest row when the edited record leaves a filtered reload', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('新标题')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+
+    await wrapper.setProps({ loading: true })
+    await nextTick()
+    await wrapper.setProps({ loading: false, records: [records[1]!] })
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-record-id')).toBe('rec_2')
+    expect(document.activeElement?.getAttribute('data-field-id')).toBe('fld_note')
+    wrapper.unmount()
+  })
+
+  it('keeps focus on an outside button after Tab edit, focusout and a later records refresh', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('Saved')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+    await wrapper.setProps({
+      records: [
+        { ...records[0]!, version: 2, fields: { ...records[0]!.fields, fld_title: 'Saved' } },
+        records[1]!
+      ]
+    })
+    await flushPromises()
+
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    await cells[1]?.trigger('focusout', { relatedTarget: outside })
+    outside.focus()
+    expect(document.activeElement).toBe(outside)
+
+    await wrapper.setProps({
+      records: [
+        { ...records[0]!, version: 3, fields: { ...records[0]!.fields, fld_title: 'External' } },
+        records[1]!
+      ]
+    })
+    await flushPromises()
+    expect(document.activeElement).toBe(outside)
+
+    const payload = updateCell.mock.calls[0]?.[0] as { done?: () => void } | undefined
+    payload?.done?.()
+    await flushPromises()
+    expect(document.activeElement).toBe(outside)
+    wrapper.unmount()
+    outside.remove()
+  })
+
+  it('does not steal focus on a second records refresh after a completed Tab edit', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('Saved')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+    await wrapper.setProps({
+      records: [
+        { ...records[0]!, version: 2, fields: { ...records[0]!.fields, fld_title: 'Saved' } },
+        records[1]!
+      ]
+    })
+    await flushPromises()
+
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    outside.focus()
+    expect(document.activeElement).toBe(outside)
+
+    await wrapper.setProps({
+      records: [
+        { ...records[0]!, version: 3, fields: { ...records[0]!.fields, fld_title: 'External' } },
+        records[1]!
+      ]
+    })
+    await flushPromises()
+    expect(document.activeElement).toBe(outside)
+    wrapper.unmount()
+    outside.remove()
+  })
+
+  it('does not replay Tab focus after a failed save settles without replacing records', async () => {
+    let finishUpdate!: () => void
+    const updateCell = vi.fn((payload: { done?: () => void }) => {
+      finishUpdate = payload.done ?? (() => {})
+    })
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('Saved')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+
+    finishUpdate()
+    await flushPromises()
+    const focus = vi.spyOn(cells[1]!.element as HTMLElement, 'focus')
+    await wrapper.setProps({
+      records: [
+        { ...records[0]!, version: 2, fields: { ...records[0]!.fields, fld_title: 'External' } },
+        records[1]!
+      ]
+    })
+    await flushPromises()
+    expect(focus).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not reclaim lost DOM focus on an unrelated loading refresh after a failed save settles', async () => {
+    let finishUpdate!: () => void
+    const updateCell = vi.fn((payload: { done?: () => void }) => {
+      finishUpdate = payload.done ?? (() => {})
+    })
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('Saved')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+
+    finishUpdate()
+    await flushPromises()
+    await wrapper.setProps({ loading: true })
+    await flushPromises()
+    expect(document.activeElement).toBe(document.body)
+    await wrapper.setProps({
+      loading: false,
+      records: [
+        { ...records[0]!, version: 2, fields: { ...records[0]!.fields, fld_title: 'External' } },
+        records[1]!
+      ]
+    })
+    await flushPromises()
+    expect(document.activeElement).toBe(document.body)
+    wrapper.unmount()
+  })
+
+  it('restores Tab focus through a deferred reload and expires after the update done callback', async () => {
+    let finishUpdate!: () => void
+    const updateCell = vi.fn((payload: { done?: () => void }) => {
+      finishUpdate = payload.done ?? (() => {})
+    })
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('Saved')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+
+    await wrapper.setProps({ loading: true })
+    await nextTick()
+    const reordered = [
+      records[1]!,
+      { ...records[0]!, version: 2, fields: { ...records[0]!.fields, fld_title: 'Saved' } }
+    ]
+    await wrapper.setProps({ loading: false, records: reordered })
+    await flushPromises()
+    finishUpdate()
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-record-id')).toBe('rec_1')
+    expect(document.activeElement?.getAttribute('data-field-id')).toBe('fld_note')
+
+    document.body.focus()
+    await wrapper.setProps({
+      records: [
+        { ...records[0]!, version: 3, fields: { ...records[0]!.fields, fld_title: 'Later' } },
+        records[1]!
+      ]
+    })
+    await flushPromises()
+    expect(document.activeElement).toBe(document.body)
+    wrapper.unmount()
+  })
+
+  it('stops restoring Tab focus after the user clicks elsewhere', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cells = wrapper.findAll('.data-cell')
+    await cells[0]?.trigger('dblclick')
+    const input = wrapper.find('.cell-input')
+    await input.setValue('新标题')
+    await input.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    await wrapper.setProps({ loading: true })
+    await nextTick()
+    await wrapper.setProps({ loading: false, records: [records[1]!] })
+    await flushPromises()
+    expect(document.activeElement?.getAttribute('data-record-id')).not.toBe('rec_2')
+    wrapper.unmount()
+  })
+
+  it('copies serialized values through native copy events and emits grid-notice', async () => {
+    const gridNotice = vi.fn()
+    const wrapper = mountGrid({ onGridNotice: gridNotice })
+    const cell = wrapper.findAll('.data-cell')[0]!
+    const copy = createClipboardEvent('copy')
+    cell.element.dispatchEvent(copy)
+    expect(copy.defaultPrevented).toBe(true)
+    expect(copy.clipboardData?.getData('text/plain')).toBe('第一行')
+    expect(gridNotice).toHaveBeenCalledWith('已复制单元格内容')
+
+    gridNotice.mockClear()
+    const selectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => '第一行'
+    } as Selection)
+    const selectedCopy = createClipboardEvent('copy')
+    cell.element.dispatchEvent(selectedCopy)
+    expect(selectedCopy.defaultPrevented).toBe(false)
+    expect(selectedCopy.clipboardData?.getData('text/plain')).toBe('')
+    expect(gridNotice).not.toHaveBeenCalled()
+    selectionSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('parses native paste events and reports invalid values via grid-error', async () => {
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell, onGridError: gridError })
+    const cell = wrapper.findAll('.data-cell')[0]!
+    const paste = createClipboardEvent('paste', '粘贴值')
+    cell.element.dispatchEvent(paste)
+    expect(paste.defaultPrevented).toBe(true)
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_1',
+      fieldId: 'fld_title',
+      value: '粘贴值'
+    })
+    expect(gridError).not.toHaveBeenCalled()
+
+    const integerField: CatalogField = {
+      ...field('fld_count', '数量'),
+      fieldType: 'integer',
+      definition: { type: 'integer', config: {}, nullable: true, defaultValue: null }
+    }
+    const integerRecord: DataRecord = {
+      ...records[0]!,
+      id: 'rec_count',
+      fields: { fld_count: 1 }
+    }
+    const integerWrapper = mountGrid(
+      { onUpdateCell: updateCell, onGridError: gridError },
+      { fields: [integerField], records: [integerRecord] }
+    )
+    updateCell.mockClear()
+    const invalidPaste = createClipboardEvent('paste', 'abc')
+    integerWrapper.find('.data-cell').element.dispatchEvent(invalidPaste)
+    expect(invalidPaste.defaultPrevented).toBe(true)
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(gridError).toHaveBeenCalledWith(expect.stringContaining('整数'))
+    integerWrapper.unmount()
+    wrapper.unmount()
+  })
+
+  it('handles native paste dispatched to document.body for a focused numeric cell', () => {
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const { revenueField, revenueRecord } = numericClipboardFixture()
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell, onGridError: gridError },
+      { fields: [revenueField], records: [revenueRecord] }
+    )
+    const cell = wrapper.find('.data-cell')
+    ;(cell.element as HTMLElement).focus()
+    expect(document.activeElement).toBe(cell.element)
+    const paste = createClipboardEvent('paste', 'KA大客户')
+    document.body.dispatchEvent(paste)
+    expect(paste.defaultPrevented).toBe(true)
+    expect(gridError).toHaveBeenCalledWith(expect.stringContaining('整数'))
+    expect(updateCell).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('pastes valid document.body events once and does not double-fire bubbling cell paste', () => {
+    const updateCell = vi.fn()
+    const { revenueField, revenueRecord } = numericClipboardFixture()
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell },
+      { fields: [revenueField], records: [revenueRecord] }
+    )
+    const cell = wrapper.find('.data-cell')
+    ;(cell.element as HTMLElement).focus()
+    const bodyPaste = createClipboardEvent('paste', '50000')
+    document.body.dispatchEvent(bodyPaste)
+    expect(bodyPaste.defaultPrevented).toBe(true)
+    expect(updateCell).toHaveBeenCalledTimes(1)
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_revenue',
+      fieldId: 'fld_revenue',
+      value: 50000
+    })
+
+    updateCell.mockClear()
+    const cellPaste = createClipboardEvent('paste', '50000')
+    cell.element.dispatchEvent(cellPaste)
+    expect(cellPaste.defaultPrevented).toBe(true)
+    expect(updateCell).toHaveBeenCalledTimes(1)
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_revenue',
+      fieldId: 'fld_revenue',
+      value: 50000
+    })
+    wrapper.unmount()
+  })
+
+  it('copies document.body copy events once and does not double-emit bubbling cell copy', () => {
+    const gridNotice = vi.fn()
+    const selectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => ''
+    } as Selection)
+    const wrapper = mountGrid({ onGridNotice: gridNotice })
+    const cell = wrapper.findAll('.data-cell')[0]!
+    ;(cell.element as HTMLElement).focus()
+    expect(document.activeElement).toBe(cell.element)
+    const bodyCopy = createClipboardEvent('copy')
+    document.body.dispatchEvent(bodyCopy)
+    expect(bodyCopy.defaultPrevented).toBe(true)
+    expect(bodyCopy.clipboardData?.getData('text/plain')).toBe('第一行')
+    expect(gridNotice).toHaveBeenCalledTimes(1)
+    expect(gridNotice).toHaveBeenCalledWith('已复制单元格内容')
+
+    gridNotice.mockClear()
+    const cellCopy = createClipboardEvent('copy')
+    cell.element.dispatchEvent(cellCopy)
+    expect(cellCopy.defaultPrevented).toBe(true)
+    expect(cellCopy.clipboardData?.getData('text/plain')).toBe('第一行')
+    expect(gridNotice).toHaveBeenCalledTimes(1)
+    selectionSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('falls back to navigator.clipboard on trusted Ctrl+V without native paste for invalid numeric text', async () => {
+    const readText = vi.fn().mockResolvedValue('KA大客户')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const { revenueField, revenueRecord } = numericClipboardFixture()
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell, onGridError: gridError },
+      { fields: [revenueField], records: [revenueRecord] }
+    )
+    const cell = wrapper.find('.data-cell')
+    ;(cell.element as HTMLElement).focus()
+    const keydown = dispatchTrustedKeydown(cell.element, { key: 'v', ctrlKey: true })
+    expect(keydown.defaultPrevented).toBe(false)
+    await waitForClipboardFallbackTimer()
+    await flushPromises()
+    expect(readText).toHaveBeenCalledTimes(1)
+    expect(gridError).toHaveBeenCalledWith(expect.stringContaining('整数'))
+    expect(updateCell).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('falls back to navigator.clipboard on trusted Ctrl+V without native paste for valid text', async () => {
+    const readText = vi.fn().mockResolvedValue('50000')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const { revenueField, revenueRecord } = numericClipboardFixture()
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell, onGridError: gridError },
+      { fields: [revenueField], records: [revenueRecord] }
+    )
+    const cell = wrapper.find('.data-cell')
+    ;(cell.element as HTMLElement).focus()
+    const keydown = dispatchTrustedKeydown(cell.element, { key: 'v', metaKey: true })
+    expect(keydown.defaultPrevented).toBe(false)
+    await waitForClipboardFallbackTimer()
+    await flushPromises()
+    expect(readText).toHaveBeenCalledTimes(1)
+    expect(updateCell).toHaveBeenCalledTimes(1)
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_revenue',
+      fieldId: 'fld_revenue',
+      value: 50000
+    })
+    expect(gridError).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('cancels the trusted Ctrl+V fallback when a native paste follows synchronously', async () => {
+    const readText = vi.fn().mockResolvedValue('50000')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const { revenueField, revenueRecord } = numericClipboardFixture()
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell },
+      { fields: [revenueField], records: [revenueRecord] }
+    )
+    const cell = wrapper.find('.data-cell')
+    ;(cell.element as HTMLElement).focus()
+    const keydown = dispatchTrustedKeydown(cell.element, { key: 'v', ctrlKey: true })
+    expect(keydown.defaultPrevented).toBe(false)
+    const paste = createClipboardEvent('paste', '50000')
+    document.body.dispatchEvent(paste)
+    expect(updateCell).toHaveBeenCalledTimes(1)
+    await waitForClipboardFallbackTimer()
+    await flushPromises()
+    expect(readText).not.toHaveBeenCalled()
+    expect(updateCell).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('cancels a pending clipboard fallback timer on unmount', async () => {
+    const readText = vi.fn().mockResolvedValue('50000')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const { revenueField, revenueRecord } = numericClipboardFixture()
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell },
+      { fields: [revenueField], records: [revenueRecord] }
+    )
+    const cell = wrapper.find('.data-cell')
+    ;(cell.element as HTMLElement).focus()
+    dispatchTrustedKeydown(cell.element, { key: 'v', ctrlKey: true })
+    wrapper.unmount()
+    await waitForClipboardFallbackTimer()
+    await flushPromises()
+    expect(readText).not.toHaveBeenCalled()
+    expect(updateCell).not.toHaveBeenCalled()
+  })
+
+  it('restores focus to the edited cell after Enter/Escape but not after blur to another control', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cell = wrapper.findAll('.data-cell')[0]!
+
+    await cell.trigger('dblclick')
+    await nextTick()
+    const input = cell.find('.cell-input')
+    await input.setValue('新标题')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(updateCell).toHaveBeenCalledWith(
+      expect.objectContaining({ recordId: 'rec_1', fieldId: 'fld_title', value: '新标题' })
+    )
+    expect(wrapper.find('.cell-input').exists()).toBe(false)
+    expect(document.activeElement).toBe(cell.element)
+
+    await cell.trigger('dblclick')
+    await nextTick()
+    await cell.find('.cell-input').trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(wrapper.find('.cell-input').exists()).toBe(false)
+    expect(document.activeElement).toBe(cell.element)
+
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    await cell.trigger('dblclick')
+    await nextTick()
+    const blurInput = cell.find('.cell-input')
+    await blurInput.setValue('外部提交')
+    outside.focus()
+    await blurInput.trigger('blur')
+    await flushPromises()
+    expect(updateCell).toHaveBeenLastCalledWith(
+      expect.objectContaining({ recordId: 'rec_1', fieldId: 'fld_title', value: '外部提交' })
+    )
+    expect(wrapper.find('.cell-input').exists()).toBe(false)
+    expect(document.activeElement).toBe(outside)
+    outside.remove()
+    wrapper.unmount()
+  })
+
+  it('focuses the select editor when editing a single_select cell and restores focus on commit', async () => {
+    const selectField: CatalogField = {
+      ...field('fld_status', '状态'),
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: { options: [{ key: 'todo', label: '待处理', color: 'blue' }] },
+        nullable: true,
+        defaultValue: null
+      }
+    }
+    const selectRecord: DataRecord = {
+      ...records[0]!,
+      id: 'rec_select',
+      fields: { fld_status: 'todo' }
+    }
+    const updateCell = vi.fn()
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell },
+      { fields: [selectField], records: [selectRecord] }
+    )
+    const cell = wrapper.find('.data-cell')
+    await cell.trigger('dblclick')
+    await nextTick()
+    const select = cell.find('.cell-select')
+    expect(select.exists()).toBe(true)
+    expect(document.activeElement).toBe(select.element)
+    await select.setValue('todo')
+    await flushPromises()
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_select',
+      fieldId: 'fld_status',
+      value: 'todo'
+    })
+    expect(document.activeElement).toBe(cell.element)
+    wrapper.unmount()
+  })
+
+  it('focuses the cell from non-interactive mousedown targets and handles shortcuts from child content', async () => {
+    const updateCell = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell })
+    const cell = wrapper.findAll('.data-cell')[0]!
+    const text = cell.find('.cell-text')
+    await text.trigger('mousedown')
+    expect(document.activeElement).toBe(cell.element)
+    await text.trigger('keydown', { key: 'Delete' })
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_1',
+      fieldId: 'fld_title',
+      value: null
+    })
+    wrapper.unmount()
+  })
+
+  it('ignores native copy and paste bubbling from interactive cell children', async () => {
+    const selectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => ''
+    } as Selection)
+    const updateCell = vi.fn()
+    const gridNotice = vi.fn()
+    const urlField: CatalogField = {
+      ...field('fld_url', '链接'),
+      fieldType: 'url',
+      definition: { type: 'url', config: {}, nullable: true, defaultValue: null }
+    }
+    const booleanField: CatalogField = {
+      ...field('fld_flag', '启用'),
+      fieldType: 'boolean',
+      definition: { type: 'boolean', config: {}, nullable: true, defaultValue: null }
+    }
+    const selectField: CatalogField = {
+      ...field('fld_status', '状态'),
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: { options: [{ key: 'todo', label: '待处理', color: 'blue' }] },
+        nullable: true,
+        defaultValue: null
+      }
+    }
+    const record: DataRecord = {
+      ...records[0]!,
+      id: 'rec_interactive',
+      fields: {
+        fld_title: '第一行',
+        fld_url: 'https://current.example',
+        fld_flag: false,
+        fld_status: 'todo'
+      }
+    }
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell, onGridNotice: gridNotice },
+      { fields: [fields[0]!, urlField, booleanField, selectField], records: [record] }
+    )
+    const cells = wrapper.findAll('.data-cell')
+
+    const link = cells[1]!.find('a.cell-link')
+    expect(link.exists()).toBe(true)
+    const linkCopy = createClipboardEvent('copy')
+    link.element.dispatchEvent(linkCopy)
+    expect(linkCopy.defaultPrevented).toBe(false)
+    expect(linkCopy.clipboardData?.getData('text/plain')).toBe('')
+    const linkPaste = createClipboardEvent('paste', 'https://other.example')
+    link.element.dispatchEvent(linkPaste)
+    expect(linkPaste.defaultPrevented).toBe(false)
+
+    const switchButton = cells[2]!.find('button')
+    expect(switchButton.exists()).toBe(true)
+    const switchCopy = createClipboardEvent('copy')
+    switchButton.element.dispatchEvent(switchCopy)
+    expect(switchCopy.defaultPrevented).toBe(false)
+    expect(switchCopy.clipboardData?.getData('text/plain')).toBe('')
+    const switchPaste = createClipboardEvent('paste', 'true')
+    switchButton.element.dispatchEvent(switchPaste)
+    expect(switchPaste.defaultPrevented).toBe(false)
+
+    const titleCell = cells[0]!
+    await titleCell.trigger('dblclick')
+    await nextTick()
+    const input = titleCell.find('input.cell-input')
+    expect(input.exists()).toBe(true)
+    const inputCopy = createClipboardEvent('copy')
+    input.element.dispatchEvent(inputCopy)
+    expect(inputCopy.defaultPrevented).toBe(false)
+    expect(inputCopy.clipboardData?.getData('text/plain')).toBe('')
+    const inputPaste = createClipboardEvent('paste', '覆盖')
+    input.element.dispatchEvent(inputPaste)
+    expect(inputPaste.defaultPrevented).toBe(false)
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(gridNotice).not.toHaveBeenCalled()
+    selectionSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('still handles native copy and paste from non-interactive cell text and option pills', () => {
+    const selectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => ''
+    } as Selection)
+    const updateCell = vi.fn()
+    const gridNotice = vi.fn()
+    const selectField: CatalogField = {
+      ...field('fld_status', '状态'),
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: { options: [{ key: 'todo', label: '待处理', color: 'blue' }] },
+        nullable: true,
+        defaultValue: null
+      }
+    }
+    const record: DataRecord = {
+      ...records[0]!,
+      id: 'rec_noninteractive',
+      fields: { fld_title: '第一行', fld_status: 'todo' }
+    }
+    const wrapper = mountGrid(
+      { onUpdateCell: updateCell, onGridNotice: gridNotice },
+      { fields: [fields[0]!, selectField], records: [record] }
+    )
+    const cells = wrapper.findAll('.data-cell')
+
+    const textCopy = createClipboardEvent('copy')
+    cells[0]!.find('.cell-text').element.dispatchEvent(textCopy)
+    expect(textCopy.defaultPrevented).toBe(true)
+    expect(textCopy.clipboardData?.getData('text/plain')).toBe('第一行')
+    const textPaste = createClipboardEvent('paste', '粘贴值')
+    cells[0]!.find('.cell-text').element.dispatchEvent(textPaste)
+    expect(textPaste.defaultPrevented).toBe(true)
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_noninteractive',
+      fieldId: 'fld_title',
+      value: '粘贴值'
+    })
+
+    updateCell.mockClear()
+    const pill = cells[1]!.find('.jt-option-pill')
+    expect(pill.exists()).toBe(true)
+    const pillCopy = createClipboardEvent('copy')
+    pill.element.dispatchEvent(pillCopy)
+    expect(pillCopy.defaultPrevented).toBe(true)
+    expect(pillCopy.clipboardData?.getData('text/plain')).toBe('待处理')
+    const pillPaste = createClipboardEvent('paste', '待处理')
+    pill.element.dispatchEvent(pillPaste)
+    expect(pillPaste.defaultPrevented).toBe(true)
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_noninteractive',
+      fieldId: 'fld_status',
+      value: 'todo'
+    })
+    expect(gridNotice).toHaveBeenCalledWith('已复制单元格内容')
+    selectionSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('ignores Ctrl/Cmd+Shift+C and Ctrl/Cmd+Shift+V clipboard chords', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    const readText = vi.fn().mockResolvedValue('粘贴值')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText, readText }
+    })
+    const updateCell = vi.fn()
+    const gridNotice = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid({
+      onUpdateCell: updateCell,
+      onGridNotice: gridNotice,
+      onGridError: gridError
+    })
+    const cell = wrapper.findAll('.data-cell')[0]!
+    for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+      const trustedCopy = dispatchTrustedKeydown(cell.element, {
+        key: 'c',
+        shiftKey: true,
+        ...modifier
+      })
+      expect(trustedCopy.defaultPrevented).toBe(false)
+      const trustedPaste = dispatchTrustedKeydown(cell.element, {
+        key: 'v',
+        shiftKey: true,
+        ...modifier
+      })
+      expect(trustedPaste.defaultPrevented).toBe(false)
+      for (const key of ['c', 'v']) {
+        const synthetic = new KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          cancelable: true,
+          shiftKey: true,
+          ...modifier
+        })
+        cell.element.dispatchEvent(synthetic)
+        expect(synthetic.defaultPrevented).toBe(false)
+      }
+    }
+    await waitForClipboardFallbackTimer()
+    await flushPromises()
+    expect(writeText).not.toHaveBeenCalled()
+    expect(readText).not.toHaveBeenCalled()
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(gridNotice).not.toHaveBeenCalled()
+    expect(gridError).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('discards a deferred clipboard read after a newer edit commits in the same cell', async () => {
+    const deferredRead = createDeferred<string>()
+    const readText = vi.fn().mockReturnValue(deferredRead.promise)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell, onGridError: gridError })
+    const cell = wrapper.findAll('.data-cell')[0]!
+    await cell.trigger('keydown', { key: 'v', ctrlKey: true })
+    expect(readText).toHaveBeenCalledTimes(1)
+
+    await cell.trigger('dblclick')
+    await nextTick()
+    const input = cell.find('.cell-input')
+    await input.setValue('新标题')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(updateCell).toHaveBeenCalledTimes(1)
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_1',
+      fieldId: 'fld_title',
+      value: '新标题'
+    })
+
+    deferredRead.resolve('过期粘贴')
+    await flushPromises()
+    expect(updateCell).toHaveBeenCalledTimes(1)
+    expect(updateCell).toHaveBeenCalledWith({
+      recordId: 'rec_1',
+      fieldId: 'fld_title',
+      value: '新标题'
+    })
+    expect(gridError).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('discards a deferred clipboard read after focus moves to another cell', async () => {
+    const deferredRead = createDeferred<string>()
+    const readText = vi.fn().mockReturnValue(deferredRead.promise)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell, onGridError: gridError })
+    const cells = wrapper.findAll('.data-cell')
+    const cellA = cells[0]!
+    const cellB = cells[1]!
+    ;(cellA.element as HTMLElement).focus()
+    await cellA.trigger('keydown', { key: 'v', ctrlKey: true })
+    expect(readText).toHaveBeenCalledTimes(1)
+
+    ;(cellB.element as HTMLElement).focus()
+    deferredRead.resolve('过期粘贴')
+    await flushPromises()
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(gridError).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('discards a deferred clipboard read after unmount', async () => {
+    const deferredRead = createDeferred<string>()
+    const readText = vi.fn().mockReturnValue(deferredRead.promise)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell, onGridError: gridError })
+    const cell = wrapper.findAll('.data-cell')[0]!
+    ;(cell.element as HTMLElement).focus()
+    await cell.trigger('keydown', { key: 'v', ctrlKey: true })
+    expect(readText).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+    deferredRead.resolve('过期粘贴')
+    await flushPromises()
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(gridError).not.toHaveBeenCalled()
+  })
+
+  it('discards a deferred clipboard rejection after focus moves', async () => {
+    const deferredRead = createDeferred<string>()
+    const readText = vi.fn().mockReturnValue(deferredRead.promise)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined), readText }
+    })
+    const updateCell = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid({ onUpdateCell: updateCell, onGridError: gridError })
+    const cells = wrapper.findAll('.data-cell')
+    const cellA = cells[0]!
+    const cellB = cells[1]!
+    ;(cellA.element as HTMLElement).focus()
+    await cellA.trigger('keydown', { key: 'v', ctrlKey: true })
+    expect(readText).toHaveBeenCalledTimes(1)
+
+    ;(cellB.element as HTMLElement).focus()
+    deferredRead.reject(new Error('clipboard denied'))
+    await flushPromises()
+    expect(updateCell).not.toHaveBeenCalled()
+    expect(gridError).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('ignores Ctrl/Cmd+Shift+Z redo chords on focused cells and child content', () => {
+    const undo = vi.fn()
+    const wrapper = mountGrid({ onUndo: undo })
+    const cell = wrapper.findAll('.data-cell')[0]!
+    const text = cell.find('.cell-text')
+    const targets = [cell.element, text.element]
+    for (const target of targets) {
+      for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+        const event = new KeyboardEvent('keydown', {
+          key: 'z',
+          bubbles: true,
+          cancelable: true,
+          shiftKey: true,
+          ...modifier
+        })
+        target.dispatchEvent(event)
+        expect(event.defaultPrevented).toBe(false)
+      }
+    }
+    expect(undo).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
+
+describe('DataGrid frozen first column', () => {
+  it('marks the first visible column as frozen across header, body and summary', () => {
+    const wrapper = mountReorderGrid(
+      {
+        frozenColumns: 1,
+        columnSummaries: { [fields[0]?.fieldId ?? '']: 'count_all' },
+        summaryResults: {
+          [fields[0]?.fieldId ?? '']: {
+            fieldId: fields[0]?.fieldId,
+            op: 'count_all',
+            value: 2
+          }
+        }
+      },
+      {}
+    )
+    const headers = wrapper.findAll('th.field-header')
+    expect(headers[0]?.classes()).toContain('frozen-first-column')
+    expect(headers[1]?.classes()).not.toContain('frozen-first-column')
+    const firstRowCells = wrapper.findAll('.data-row')[0]?.findAll('.data-cell') ?? []
+    expect(firstRowCells[0]?.classes()).toContain('frozen-first-column')
+    expect(firstRowCells[1]?.classes()).not.toContain('frozen-first-column')
+    const summaryCells = wrapper.findAll('.summary-cell')
+    expect(summaryCells[0]?.classes()).toContain('frozen-first-column')
+    expect(summaryCells[1]?.classes()).not.toContain('frozen-first-column')
+    expect(dataGridSource).toContain('.data-cell.frozen-first-column')
+    expect(dataGridSource).toContain('position: sticky')
+    expect(dataGridSource).toContain('left: 62px')
+    wrapper.unmount()
+  })
+
+  it('toggles freeze from the column header menu', async () => {
+    const toggleFreeze = vi.fn()
+    const unfrozen = mountReorderGrid({}, { onToggleFreezeFirstColumn: toggleFreeze })
+    expect(unfrozen.text()).toContain('冻结首列')
+    const dropdown = unfrozen.findAllComponents({ name: 'ADropdown' })[0]
+    dropdown?.vm.$emit('select', 'toggle-freeze-first-column')
+    expect(toggleFreeze).toHaveBeenCalledTimes(1)
+    unfrozen.unmount()
+
+    const frozen = mountReorderGrid({ frozenColumns: 1 })
+    expect(frozen.text()).toContain('取消冻结首列')
+    frozen.unmount()
+  })
+})
+
+describe('DataGrid inline quick-add row', () => {
+  it('activates inline input, validates and submits quick-add-record on Enter', async () => {
+    const quickAdd = vi.fn(
+      (payload: { fields: Record<string, unknown>; done?: (ok: boolean) => void }) => {
+        payload.done?.(true)
+      }
+    )
+    const addRecord = vi.fn()
+    const wrapper = mountGrid({ onQuickAddRecord: quickAdd, onAddRecord: addRecord })
+    const quickCell = wrapper.find('.quick-add-cell')
+    expect(quickCell.exists()).toBe(true)
+    expect(wrapper.find('.add-row-button').text()).toContain('完整表单')
+
+    await quickCell.trigger('click')
+    await nextTick()
+    const input = wrapper.find('.quick-add-input')
+    expect(input.exists()).toBe(true)
+    expect(document.activeElement).toBe(input.element)
+    await input.setValue('新记录')
+    await input.trigger('keydown', { key: 'Enter' })
+    expect(quickAdd).toHaveBeenCalledWith({
+      fields: { fld_title: '新记录' },
+      done: expect.any(Function)
+    })
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    await wrapper.find('.quick-add-input').setValue('取消值')
+    await wrapper.find('.quick-add-input').trigger('keydown', { key: 'Escape' })
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+    expect(quickAdd).toHaveBeenCalledTimes(1)
+
+    await wrapper.find('.add-row-button').trigger('click')
+    expect(addRecord).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+
+  it('keeps the quick-add draft and unlocks after async failure while ignoring duplicate submits and Escape', async () => {
+    const pending: Array<(ok: boolean) => void> = []
+    const quickAdd = vi.fn((payload: { done?: (ok: boolean) => void }) => {
+      pending.push(payload.done!)
+    })
+    const wrapper = mountGrid({ onQuickAddRecord: quickAdd })
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    const input = wrapper.find('.quick-add-input')
+    await input.setValue('草稿值')
+    await input.trigger('keydown', { key: 'Enter' })
+    await nextTick()
+    expect(quickAdd).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.quick-add-input').attributes('disabled')).toBeDefined()
+
+    await wrapper.find('.quick-add-input').trigger('keydown', { key: 'Enter' })
+    await wrapper.find('.quick-add-input').trigger('keydown', { key: 'Escape' })
+    await nextTick()
+    expect(quickAdd).toHaveBeenCalledTimes(1)
+    const stillOpen = wrapper.find('.quick-add-input')
+    expect(stillOpen.exists()).toBe(true)
+    expect((stillOpen.element as HTMLInputElement).value).toBe('草稿值')
+    expect(stillOpen.attributes('disabled')).toBeDefined()
+
+    pending[0]?.(false)
+    await nextTick()
+    const restored = wrapper.find('.quick-add-input')
+    expect(restored.exists()).toBe(true)
+    expect((restored.element as HTMLInputElement).value).toBe('草稿值')
+    expect(restored.attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(restored.element)
+
+    await restored.setValue('修正值')
+    await restored.trigger('keydown', { key: 'Enter' })
+    expect(quickAdd).toHaveBeenCalledTimes(2)
+    pending[1]?.(true)
+    await nextTick()
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('submits from the confirm button and cancels a non-empty draft from the cancel button', async () => {
+    const quickAdd = vi.fn(
+      (payload: { fields: Record<string, unknown>; done?: (ok: boolean) => void }) => {
+        payload.done?.(true)
+      }
+    )
+    const wrapper = mountGrid({ onQuickAddRecord: quickAdd })
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    const input = wrapper.find('.quick-add-input')
+    expect(input.attributes('placeholder')).toBe('输入 标题，Enter 新增 / Esc 取消')
+    await input.setValue('按钮新增')
+    const confirmButton = wrapper.find('.quick-add-confirm')
+    expect(confirmButton.text()).toBe('新增')
+    expect(confirmButton.attributes('aria-label')).toBe('确认快速新增')
+    await confirmButton.trigger('click')
+    expect(quickAdd).toHaveBeenCalledWith({
+      fields: { fld_title: '按钮新增' },
+      done: expect.any(Function)
+    })
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    await wrapper.find('.quick-add-input').setValue('取消草稿')
+    const cancelButton = wrapper.find('.quick-add-cancel')
+    expect(cancelButton.text()).toBe('取消')
+    expect(cancelButton.attributes('aria-label')).toBe('取消快速新增')
+    await cancelButton.trigger('click')
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+    expect(quickAdd).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('disables quick-add confirm/cancel buttons while submitting and ignores their clicks', async () => {
+    const pending: Array<(ok: boolean) => void> = []
+    const quickAdd = vi.fn((payload: { done?: (ok: boolean) => void }) => {
+      pending.push(payload.done!)
+    })
+    const wrapper = mountGrid({ onQuickAddRecord: quickAdd })
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    await wrapper.find('.quick-add-input').setValue('提交中')
+    await wrapper.find('.quick-add-input').trigger('keydown', { key: 'Enter' })
+    await nextTick()
+    const confirmButton = wrapper.find('.quick-add-confirm')
+    const cancelButton = wrapper.find('.quick-add-cancel')
+    expect(confirmButton.attributes('disabled')).toBeDefined()
+    expect(cancelButton.attributes('disabled')).toBeDefined()
+    await cancelButton.trigger('click')
+    await confirmButton.trigger('click')
+    expect(quickAdd).toHaveBeenCalledTimes(1)
+    const stillOpen = wrapper.find('.quick-add-input')
+    expect(stillOpen.exists()).toBe(true)
+    expect((stillOpen.element as HTMLInputElement).value).toBe('提交中')
+    pending[0]?.(true)
+    await nextTick()
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('auto-closes on empty blur but keeps a non-empty draft open on blur', async () => {
+    const wrapper = mountGrid()
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    const emptyInput = wrapper.find('.quick-add-input')
+    await emptyInput.trigger('blur')
+    await nextTick()
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    const input = wrapper.find('.quick-add-input')
+    await input.setValue('    ')
+    await input.trigger('blur')
+    await nextTick()
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    const draftInput = wrapper.find('.quick-add-input')
+    await draftInput.setValue('保留草稿')
+    await draftInput.trigger('blur')
+    await nextTick()
+    const kept = wrapper.find('.quick-add-input')
+    expect(kept.exists()).toBe(true)
+    expect((kept.element as HTMLInputElement).value).toBe('保留草稿')
+    wrapper.unmount()
+  })
+
+  it('ignores quick-add Enter and Escape during IME composition', async () => {
+    const quickAdd = vi.fn(
+      (payload: { fields: Record<string, unknown>; done?: (ok: boolean) => void }) => {
+        payload.done?.(true)
+      }
+    )
+    const wrapper = mountGrid({ onQuickAddRecord: quickAdd })
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    const input = wrapper.find('.quick-add-input')
+    await input.setValue('中文')
+    await input.trigger('compositionstart')
+    await input.trigger('keydown', { key: 'Enter' })
+    await input.trigger('keydown', { key: 'Escape' })
+    await nextTick()
+    expect(quickAdd).not.toHaveBeenCalled()
+    expect(wrapper.find('.quick-add-input').exists()).toBe(true)
+
+    await input.trigger('compositionend')
+    const composingEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true
+    })
+    Object.defineProperty(composingEnter, 'isComposing', { value: true })
+    input.element.dispatchEvent(composingEnter)
+    await nextTick()
+    expect(quickAdd).not.toHaveBeenCalled()
+
+    const keyCodeEscape = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true
+    })
+    Object.defineProperty(keyCodeEscape, 'keyCode', { value: 229 })
+    input.element.dispatchEvent(keyCodeEscape)
+    await nextTick()
+    expect(wrapper.find('.quick-add-input').exists()).toBe(true)
+
+    await input.trigger('keydown', { key: 'Enter' })
+    expect(quickAdd).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps a composing draft open and submits only after compositionend commits the value', async () => {
+    const quickAdd = vi.fn(
+      (payload: { fields: Record<string, unknown>; done?: (ok: boolean) => void }) => {
+        payload.done?.(true)
+      }
+    )
+    const wrapper = mountGrid({ onQuickAddRecord: quickAdd })
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    const input = wrapper.find('.quick-add-input')
+
+    await input.trigger('compositionstart')
+    const composingInput = input.element as HTMLInputElement
+    composingInput.value = '中文'
+    composingInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    expect((wrapper.find('.quick-add-input').element as HTMLInputElement).value).toBe('中文')
+
+    await wrapper.find('.quick-add-confirm').trigger('click')
+    await nextTick()
+    expect(quickAdd).not.toHaveBeenCalled()
+    expect(wrapper.find('.quick-add-input').exists()).toBe(true)
+
+    await wrapper.find('.quick-add-input').trigger('blur')
+    await nextTick()
+    const blurredInput = wrapper.find('.quick-add-input')
+    expect(blurredInput.exists()).toBe(true)
+    expect((blurredInput.element as HTMLInputElement).value).toBe('中文')
+
+    await blurredInput.trigger('compositionend')
+    const committedInput = wrapper.find('.quick-add-input')
+    const committedElement = committedInput.element as HTMLInputElement
+    committedElement.value = '中文'
+    committedElement.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    await wrapper.find('.quick-add-confirm').trigger('click')
+    await nextTick()
+    expect(quickAdd).toHaveBeenCalledTimes(1)
+    expect(quickAdd).toHaveBeenCalledWith({
+      fields: { fld_title: '中文' },
+      done: expect.any(Function)
+    })
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    const cancelInput = wrapper.find('.quick-add-input')
+    await cancelInput.trigger('compositionstart')
+    const cancelElement = cancelInput.element as HTMLInputElement
+    cancelElement.value = '取消中'
+    await wrapper.find('.quick-add-cancel').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.quick-add-input').exists()).toBe(false)
+    expect(quickAdd).toHaveBeenCalledTimes(1)
+
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    await wrapper.find('.quick-add-input').setValue('取消后新增')
+    await wrapper.find('.quick-add-confirm').trigger('click')
+    await nextTick()
+    expect(quickAdd).toHaveBeenCalledTimes(2)
+    expect(quickAdd).toHaveBeenLastCalledWith({
+      fields: { fld_title: '取消后新增' },
+      done: expect.any(Function)
+    })
+    wrapper.unmount()
+  })
+
+  it('reports grid-error for invalid quick-add input', async () => {
+    const integerField: CatalogField = {
+      ...field('fld_count', '数量'),
+      fieldType: 'integer',
+      definition: { type: 'integer', config: {}, nullable: true, defaultValue: null }
+    }
+    const quickAdd = vi.fn()
+    const gridError = vi.fn()
+    const wrapper = mountGrid(
+      { onQuickAddRecord: quickAdd, onGridError: gridError },
+      { fields: [integerField], records: [] }
+    )
+    await wrapper.find('.quick-add-cell').trigger('click')
+    await nextTick()
+    await wrapper.find('.quick-add-input').setValue('abc')
+    await wrapper.find('.quick-add-input').trigger('keydown', { key: 'Enter' })
+    expect(quickAdd).not.toHaveBeenCalled()
+    expect(gridError).toHaveBeenCalledWith(expect.stringContaining('整数'))
+    wrapper.unmount()
+  })
+
+  it('hides inline quick-add when another field is required without a default but keeps the form button', async () => {
+    const requiredField: CatalogField = {
+      ...field('fld_required', '必填'),
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    }
+    const addRecord = vi.fn()
+    const wrapper = mountGrid(
+      { onAddRecord: addRecord },
+      { fields: [fields[0]!, requiredField], records: records }
+    )
+    expect(wrapper.find('.quick-add-cell').exists()).toBe(false)
+    await wrapper.find('.add-row-button').trigger('click')
+    expect(addRecord).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
   })
 })

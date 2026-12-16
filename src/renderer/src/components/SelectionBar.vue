@@ -1,9 +1,41 @@
 <script setup lang="ts">
-defineProps<{
-  count: number
-  deleting?: boolean
+import { computed } from 'vue'
+
+const props = withDefaults(
+  defineProps<{
+    count: number
+    deleting?: boolean
+    busy?: boolean
+    duplicateDisabledReason?: string | null
+  }>(),
+  {
+    deleting: false,
+    busy: false,
+    duplicateDisabledReason: null
+  }
+)
+
+const emit = defineEmits<{
+  delete: []
+  clear: []
+  'batch-edit': []
+  duplicate: []
+  'export-selected': []
 }>()
-const emit = defineEmits<{ delete: []; clear: [] }>()
+
+const busyState = computed(() => props.deleting || props.busy)
+const duplicateDisabled = computed(
+  () => busyState.value || Boolean(props.duplicateDisabledReason)
+)
+const duplicateTitle = computed(() => {
+  if (props.duplicateDisabledReason) {
+    return props.duplicateDisabledReason
+  }
+  if (busyState.value) {
+    return '正在处理，请稍候'
+  }
+  return '复制所选记录'
+})
 </script>
 
 <template>
@@ -13,6 +45,7 @@ const emit = defineEmits<{ delete: []; clear: [] }>()
       type="button"
       class="ghost-tool"
       aria-label="清除选中记录"
+      :disabled="busyState"
       @click="emit('clear')"
     >
       取消选择
@@ -20,8 +53,36 @@ const emit = defineEmits<{ delete: []; clear: [] }>()
     <span class="selection-spacer" />
     <button
       type="button"
+      class="ghost-tool"
+      aria-label="批量编辑所选记录"
+      :disabled="busyState"
+      @click="emit('batch-edit')"
+    >
+      批量编辑
+    </button>
+    <button
+      type="button"
+      class="ghost-tool"
+      aria-label="复制所选记录"
+      :title="duplicateTitle"
+      :disabled="duplicateDisabled"
+      @click="emit('duplicate')"
+    >
+      复制记录
+    </button>
+    <button
+      type="button"
+      class="ghost-tool"
+      aria-label="导出所选记录"
+      :disabled="busyState"
+      @click="emit('export-selected')"
+    >
+      导出已选
+    </button>
+    <button
+      type="button"
       class="destructive-tool"
-      :disabled="deleting"
+      :disabled="busyState"
       aria-label="批量移入回收站"
       @click="emit('delete')"
     >
@@ -54,6 +115,30 @@ const emit = defineEmits<{ delete: []; clear: [] }>()
   flex: 1;
 }
 
+.ghost-tool {
+  display: inline-flex;
+  height: 24px;
+  align-items: center;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ghost-tool:hover:not(:disabled),
+.ghost-tool:focus-visible:not(:disabled) {
+  background: var(--accent);
+  outline: none;
+}
+
+.ghost-tool:focus-visible {
+  box-shadow: var(--jt-focus-ring);
+}
+
 .destructive-tool {
   display: inline-flex;
   height: 24px;
@@ -68,12 +153,17 @@ const emit = defineEmits<{ delete: []; clear: [] }>()
   cursor: pointer;
 }
 
-.destructive-tool:hover,
-.destructive-tool:focus-visible {
+.destructive-tool:hover:not(:disabled),
+.destructive-tool:focus-visible:not(:disabled) {
   background: color-mix(in srgb, var(--destructive) 10%, transparent);
   outline: none;
 }
 
+.destructive-tool:focus-visible {
+  box-shadow: var(--jt-focus-ring);
+}
+
+.ghost-tool:disabled,
 .destructive-tool:disabled {
   cursor: default;
   opacity: 0.6;

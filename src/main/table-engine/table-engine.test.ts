@@ -1335,6 +1335,25 @@ describe('TableEngine Query DSL', () => {
     expect(response.records).toHaveLength(1)
     expect(response.records[0]?.fields[thirdField.fieldId]).toBe(7)
   })
+
+  it('caps STARTS_WITH lookup prefixes for 60,000-character unique long_text values', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine, 'Long text', 'Long text table')
+    const longField = await addField(engine, fixture, 'Long unique', 'long_text', {
+      unique: true
+    })
+    const longValue = '长'.repeat(60_000)
+    await createRecord(engine, fixture, { [longField.fieldId]: longValue })
+    // Mirrors capLikeLookupPrefix's 16,000 escaped-UTF-8-byte budget (5,333 three-byte chars).
+    const lookupPrefix = longValue.slice(0, 5_333)
+    expect(lookupPrefix.length).toBeLessThan(longValue.length)
+    expect(new TextEncoder().encode(`${lookupPrefix}%`).length).toBeLessThanOrEqual(16_000)
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      filter: filter(longField.fieldId, 'STARTS_WITH', stringValue(lookupPrefix))
+    })
+    expect(response.records).toHaveLength(1)
+    expect(response.records[0]?.fields[longField.fieldId]).toBe(longValue)
+  })
 })
 
 describe('TableEngine relations', () => {
@@ -3260,5 +3279,402 @@ describe('TableEngine column summaries', () => {
         config: { ...baseConfig, columnWidths: prototypeWidths }
       })
     ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+  })
+})
+
+describe('TableEngine frozen columns and view-backed queries', () => {
+  async function createViewQueryFixture(engine: TableEngine): Promise<{
+    baseId: string
+    tableId: string
+    name: CatalogField
+    qty: CatalogField
+    status: CatalogField
+    relation: CatalogField
+    targetRecordId: string
+  }> {
+    const base = await engine.createBase({ displayName: 'Views base' })
+    const targetTable = await engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Targets'
+    })
+    const targetLabel = await engine.createField({
+      baseId: base.baseId,
+      tableId: targetTable.tableId,
+      displayName: 'Label',
+      fieldType: 'short_text'
+    })
+    const targetRecord = firstOf(
+      (
+        await engine.commitChangeSet(base.baseId, targetTable.tableId, {
+          operations: [{ kind: 'CREATE', fields: { [targetLabel.fieldId]: 'Linked' } }]
+        })
+      ).records
+    )
+    const table = await engine.createTable({
+      baseId: base.baseId,
+      displayName: 'Main'
+    })
+    const fixture = { baseId: base.baseId, tableId: table.tableId }
+    const name = await addField(engine, fixture, 'Name', 'short_text')
+    const qty = await addField(engine, fixture, 'Qty', 'integer')
+    const status = await addField(engine, fixture, 'Status', 'short_text')
+    const relation = await addField(engine, fixture, 'Target', 'relation', {
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: targetTable.tableId,
+          labelFieldId: targetLabel.fieldId,
+          onDelete: 'SET_NULL'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    await createRecord(engine, fixture, {
+      [name.fieldId]: 'Alpha',
+      [qty.fieldId]: 10,
+      [status.fieldId]: 'todo'
+    })
+    await createRecord(engine, fixture, {
+      [name.fieldId]: 'Beta',
+      [qty.fieldId]: 20,
+      [status.fieldId]: 'todo'
+    })
+    await createRecord(engine, fixture, {
+      [name.fieldId]: 'Gamma',
+      [qty.fieldId]: 30,
+      [status.fieldId]: 'todo',
+      [relation.fieldId]: targetRecord.id
+    })
+    await createRecord(engine, fixture, {
+      [name.fieldId]: 'Delta',
+      [qty.fieldId]: 40,
+      [status.fieldId]: 'done'
+    })
+    return {
+      ...fixture,
+      name,
+      qty,
+      status,
+      relation,
+      targetRecordId: targetRecord.id
+    }
+  }
+
+  function recordNames(
+    records: Array<{ fields: Record<string, unknown> }>,
+    nameFieldId: string
+  ): unknown[] {
+    return records.map((record) => record.fields[nameFieldId])
+  }
+
+  it('persists optional frozenColumns and rejects values outside 0 and 1', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const field = await addField(engine, fixture, 'Title', 'short_text')
+    const baseConfig = {
+      filter: { kind: 'matchAll' as const },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: { [field.fieldId]: 200 }
+    }
+
+    const frozenOne = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Frozen one',
+      config: { ...baseConfig, frozenColumns: 1 }
+    })
+    expect(frozenOne.config.frozenColumns).toBe(1)
+    expect(
+      engine.namedViews.getView(fixture.baseId, fixture.tableId, frozenOne.viewId).config
+        .frozenColumns
+    ).toBe(1)
+    const listed = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(listed[0]?.config.frozenColumns).toBe(1)
+
+    const frozenZero = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      viewId: frozenOne.viewId,
+      displayName: 'Frozen one',
+      config: { ...baseConfig, frozenColumns: 0 }
+    })
+    expect(frozenZero.config.frozenColumns).toBe(0)
+
+    const omitted = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Legacy-compatible',
+      config: baseConfig
+    })
+    expect(omitted.config.frozenColumns).toBeUndefined()
+
+    for (const frozenColumns of [2, -1, '1', true, null]) {
+      await expect(
+        engine.saveView({
+          baseId: fixture.baseId,
+          tableId: fixture.tableId,
+          displayName: 'Invalid frozen',
+          config: { ...baseConfig, frozenColumns: frozenColumns as never }
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    }
+  })
+
+  it('applies a named view filter, sorts, groups and summaries and strips viewId', async () => {
+    const engine = createEngine()
+    const fixture = await createViewQueryFixture(engine)
+    const view = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Filtered',
+      config: {
+        filter: filter(fixture.qty.fieldId, 'GTE', integerValue(20)),
+        sorts: [{ fieldId: fixture.qty.fieldId, direction: 'DESC' }],
+        groups: [{ fieldId: fixture.status.fieldId, direction: 'ASC' }],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        columnSummaries: {
+          [fixture.qty.fieldId]: 'sum',
+          [fixture.name.fieldId]: 'count_filled'
+        }
+      }
+    })
+
+    const request = { viewId: view.viewId }
+    const resolved = engine.resolveQueryRequest(fixture.baseId, fixture.tableId, request)
+    expect(resolved.viewId).toBeUndefined()
+    expect(request.viewId).toBe(view.viewId)
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, request)
+    expect(response.totalCount).toBe(3)
+    expect(recordNames(response.records, fixture.name.fieldId)).toEqual([
+      'Delta',
+      'Gamma',
+      'Beta'
+    ])
+    expect(response.groupBuckets).toEqual([
+      { groupValue: 'done', count: 1 },
+      { groupValue: 'todo', count: 2 }
+    ])
+    expect(response.summaries?.[fixture.qty.fieldId]?.value).toBe(90)
+    expect(response.summaries?.[fixture.name.fieldId]?.value).toBe(3)
+  })
+
+  it('lets explicit query fields override view defaults while keeping expands', async () => {
+    const engine = createEngine()
+    const fixture = await createViewQueryFixture(engine)
+    const view = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Defaults',
+      config: {
+        filter: filter(fixture.qty.fieldId, 'GTE', integerValue(20)),
+        sorts: [{ fieldId: fixture.qty.fieldId, direction: 'DESC' }],
+        groups: [{ fieldId: fixture.status.fieldId, direction: 'ASC' }],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        columnSummaries: { [fixture.qty.fieldId]: 'sum' }
+      }
+    })
+
+    const filtered = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId,
+      filter: filter(fixture.qty.fieldId, 'LTE', integerValue(20))
+    })
+    expect(filtered.totalCount).toBe(2)
+    expect(recordNames(filtered.records, fixture.name.fieldId)).toEqual(['Beta', 'Alpha'])
+    expect(filtered.summaries?.[fixture.qty.fieldId]?.value).toBe(30)
+
+    const resorted = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId,
+      sorts: [{ fieldId: fixture.qty.fieldId, direction: 'ASC' }]
+    })
+    expect(recordNames(resorted.records, fixture.name.fieldId)).toEqual([
+      'Delta',
+      'Beta',
+      'Gamma'
+    ])
+
+    const ungrouped = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId,
+      groups: []
+    })
+    expect(ungrouped.groupBuckets).toBeUndefined()
+    expect(recordNames(ungrouped.records, fixture.name.fieldId)).toEqual([
+      'Delta',
+      'Gamma',
+      'Beta'
+    ])
+
+    const searched = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId,
+      searchKeyword: 'Gamma'
+    })
+    expect(searched.totalCount).toBe(1)
+    expect(recordNames(searched.records, fixture.name.fieldId)).toEqual(['Gamma'])
+
+    const paged = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId,
+      limit: 1,
+      offset: 1
+    })
+    expect(paged.limit).toBe(1)
+    expect(paged.offset).toBe(1)
+    expect(paged.totalCount).toBe(3)
+    expect(paged.hasMore).toBe(true)
+    expect(recordNames(paged.records, fixture.name.fieldId)).toEqual(['Gamma'])
+
+    const expanded = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId,
+      expands: [{ fieldId: fixture.relation.fieldId }]
+    })
+    const gamma = expanded.records.find(
+      (record) => record.fields[fixture.name.fieldId] === 'Gamma'
+    )
+    expect(gamma?.expandedRelations?.[fixture.relation.fieldId]).toEqual([
+      { recordId: fixture.targetRecordId, label: 'Linked', deleted: false }
+    ])
+  })
+
+  it('reconciles deleted fields in view filter, sorts, groups and summaries', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine, 'Reconcile base', 'Reconcile table')
+    const name = await addField(engine, fixture, 'Name', 'short_text')
+    const qty = await addField(engine, fixture, 'Qty', 'integer')
+    const doomedFilter = await addField(engine, fixture, 'Doomed filter', 'short_text')
+    const doomedSort = await addField(engine, fixture, 'Doomed sort', 'short_text')
+    const doomedGroup = await addField(engine, fixture, 'Doomed group', 'short_text')
+    const doomedSummary = await addField(engine, fixture, 'Doomed summary', 'integer')
+    await createRecord(engine, fixture, { [name.fieldId]: 'First', [qty.fieldId]: 1 })
+    await createRecord(engine, fixture, { [name.fieldId]: 'Second', [qty.fieldId]: 2 })
+    await createRecord(engine, fixture, { [name.fieldId]: 'Third', [qty.fieldId]: 3 })
+
+    const view = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'References doomed fields',
+      config: {
+        filter: filter(doomedFilter.fieldId, 'EQ', stringValue('gone')),
+        sorts: [
+          { fieldId: doomedSort.fieldId, direction: 'ASC' },
+          { fieldId: qty.fieldId, direction: 'DESC' }
+        ],
+        groups: [{ fieldId: doomedGroup.fieldId, direction: 'ASC' }],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        columnSummaries: {
+          [doomedSummary.fieldId]: 'sum',
+          [qty.fieldId]: 'sum'
+        }
+      }
+    })
+    for (const doomed of [doomedFilter, doomedSort, doomedGroup, doomedSummary]) {
+      await engine.deleteField(fixture.baseId, fixture.tableId, doomed.fieldId)
+    }
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId
+    })
+    expect(response.totalCount).toBe(3)
+    expect(recordNames(response.records, name.fieldId)).toEqual(['Third', 'Second', 'First'])
+    expect(response.groupBuckets).toBeUndefined()
+    expect(Object.keys(response.summaries ?? {})).toEqual([qty.fieldId])
+    expect(response.summaries?.[qty.fieldId]?.value).toBe(6)
+  })
+
+
+  it('drops incompatible view summaries for view-backed queries and exports but rejects explicit overrides', async () => {
+    const engine = createEngine()
+    const fixture = await createViewQueryFixture(engine)
+    const view = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Incompatible summaries',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        columnSummaries: {
+          [fixture.name.fieldId]: 'sum',
+          [fixture.qty.fieldId]: 'sum',
+          [fixture.status.fieldId]: 'earliest'
+        } as Record<string, ColumnSummaryOp>
+      }
+    })
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId
+    })
+    expect(response.totalCount).toBe(4)
+    expect(Object.keys(response.summaries ?? {})).toEqual([fixture.qty.fieldId])
+    expect(response.summaries?.[fixture.qty.fieldId]?.value).toBe(100)
+
+    const exported = await engine.exportTabular({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      format: 'csv',
+      query: { viewId: view.viewId }
+    })
+    expect(exported.rowCount).toBe(4)
+
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, {
+        summaries: [{ fieldId: fixture.name.fieldId, op: 'sum' }]
+      }),
+      'INVALID_QUERY'
+    )
+    await expectJimoCode(
+      engine.exportTabular({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        format: 'csv',
+        query: { summaries: [{ fieldId: fixture.name.fieldId, op: 'sum' }] }
+      }),
+      'INVALID_QUERY'
+    )
+  })
+
+  it('rejects unknown, cross-table and malformed viewIds', async () => {
+    const engine = createEngine()
+    const fixture = await createViewQueryFixture(engine)
+    const otherTable = await engine.createTable({
+      baseId: fixture.baseId,
+      displayName: 'Other'
+    })
+    const view = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Saved',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {}
+      }
+    })
+
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, fixture.tableId, { viewId: 'view_missing' }),
+      'NOT_FOUND'
+    )
+    await expectJimoCode(
+      engine.queryRecords(fixture.baseId, otherTable.tableId, { viewId: view.viewId }),
+      'NOT_FOUND'
+    )
+    const otherBase = await engine.createBase({ displayName: 'Other base' })
+    await expectJimoCode(
+      engine.queryRecords(otherBase.baseId, fixture.tableId, { viewId: view.viewId }),
+      'NOT_FOUND'
+    )
+    for (const viewId of ['', '   ', 123 as never, null as never]) {
+      await expectJimoCode(
+        engine.queryRecords(fixture.baseId, fixture.tableId, { viewId }),
+        'INVALID_PAYLOAD'
+      )
+    }
   })
 })

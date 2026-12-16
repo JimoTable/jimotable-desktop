@@ -17,7 +17,10 @@ import type {
   UpdateFieldInput
 } from '@shared/rpc/backend-rpc-contract'
 import type { UpdateLocalAccessConfigInput } from '@shared/runtime-config/access-config-types'
-import type { ExportTabularInput } from '@shared/rpc/backend-rpc-contract'
+import type {
+  ExportTabularInput,
+  TabularExportValueMode
+} from '@shared/rpc/backend-rpc-contract'
 import type { TabularFormat, TabularImportRequest } from '@shared/catalog/catalog-types'
 import { buildDynamicOpenApiDocument } from './dynamic-openapi-document'
 import { isLoopbackAddress, resolveRemoteAddress } from './lan-auth-guard'
@@ -107,6 +110,19 @@ function parseTabularFormat(value: unknown): TabularFormat {
     return value
   }
   throw new JimoError('INVALID_PAYLOAD', 'format must be csv or xlsx')
+}
+
+function parseExportValueMode(
+  body: Record<string, unknown>
+): TabularExportValueMode | undefined {
+  const value = body.valueMode
+  if (value === undefined) {
+    return undefined
+  }
+  if (value === 'raw' || value === 'display') {
+    return value
+  }
+  throw new JimoError('INVALID_PAYLOAD', "valueMode must be 'raw' or 'display'")
 }
 
 function optionalStringArray(body: Record<string, unknown>, key: string): string[] | undefined {
@@ -264,12 +280,16 @@ export function registerV1ApiRoutes(
   app.post('/api/v1/bases/:baseId/tables/:tableId/tabular/export', async (request) => {
     const body = bodyObject(request)
     const fieldIds = optionalStringArray(body, 'fieldIds')
+    const recordIds = optionalStringArray(body, 'recordIds')
+    const valueMode = parseExportValueMode(body)
     return api.exportTabular({
       ...body,
       baseId: pathParam(request, 'baseId'),
       tableId: pathParam(request, 'tableId'),
       format: parseTabularFormat(body.format),
-      ...(fieldIds === undefined ? {} : { fieldIds })
+      ...(fieldIds === undefined ? {} : { fieldIds }),
+      ...(recordIds === undefined ? {} : { recordIds }),
+      ...(valueMode === undefined ? {} : { valueMode })
     } as unknown as ExportTabularInput)
   })
 

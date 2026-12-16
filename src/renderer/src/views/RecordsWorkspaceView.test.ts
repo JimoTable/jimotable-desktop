@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 import type {
   BaseSchemaSnapshot,
   CatalogBase,
@@ -33,8 +33,20 @@ vi.mock('../components/DataGrid.vue', async () => {
   return {
     default: defineComponent({
       name: 'DataGrid',
-      props: { fields: { type: Array, default: () => [] } },
-      emits: ['reorder-field'],
+      props: {
+        fields: { type: Array, default: () => [] },
+        frozenColumns: { type: Number, default: 0 }
+      },
+      emits: [
+        'reorder-field',
+        'range-select',
+        'undo',
+        'toggle-freeze-first-column',
+        'quick-add-record',
+        'grid-error',
+        'grid-notice',
+        'update-cell'
+      ],
       setup: () => () => h('div', { class: 'data-grid-stub' })
     })
   }
@@ -64,7 +76,38 @@ vi.mock('../components/WorkspaceHeader.vue', async () => {
 
 vi.mock('../components/SelectionBar.vue', async () => {
   const { defineComponent, h } = await import('vue')
-  return { default: defineComponent({ name: 'SelectionBar', setup: () => () => h('div') }) }
+  return {
+    default: defineComponent({
+      name: 'SelectionBar',
+      props: {
+        count: { type: Number, default: 0 },
+        deleting: { type: Boolean, default: false },
+        busy: { type: Boolean, default: false },
+        duplicateDisabledReason: { type: String, default: null }
+      },
+      emits: ['delete', 'clear', 'batch-edit', 'duplicate', 'export-selected'],
+      setup: () => () => h('div', { class: 'selection-bar-stub' })
+    })
+  }
+})
+
+vi.mock('../components/BatchEditModal.vue', async () => {
+  const { defineComponent, h } = await import('vue')
+  return {
+    default: defineComponent({
+      name: 'BatchEditModal',
+      props: {
+        visible: { type: Boolean, default: false },
+        fields: { type: Array, default: () => [] },
+        selectedCount: { type: Number, default: 0 },
+        saving: { type: Boolean, default: false },
+        error: { type: String, default: null }
+      },
+      emits: ['update:visible', 'submit'],
+      setup: (props) => () =>
+        props.visible ? h('div', { class: 'batch-edit-stub' }) : null
+    })
+  }
 })
 
 vi.mock('../components/StatusBar.vue', async () => {
@@ -75,7 +118,16 @@ vi.mock('../components/StatusBar.vue', async () => {
 vi.mock('../components/TableTransferDrawer.vue', async () => {
   const { defineComponent, h } = await import('vue')
   return {
-    default: defineComponent({ name: 'TableTransferDrawer', setup: () => () => h('div') })
+    default: defineComponent({
+      name: 'TableTransferDrawer',
+      props: {
+        visible: { type: Boolean, default: false },
+        initialTab: { type: String, default: undefined },
+        initialExportScope: { type: String, default: undefined }
+      },
+      emits: ['update:visible'],
+      setup: (props) => () => (props.visible ? h('div', { class: 'transfer-stub' }) : null)
+    })
   }
 })
 
@@ -182,7 +234,10 @@ function fieldIds(fields: unknown): string[] {
   return (fields as CatalogField[]).map((field) => field.fieldId)
 }
 
-async function mountWorkspace(views: NamedView[]): Promise<{
+async function mountWorkspace(
+  views: NamedView[],
+  mountOptions: { attachTo?: HTMLElement } = {}
+): Promise<{
   records: ReturnType<typeof useRecordsStore>
   wrapper: VueWrapper
 }> {
@@ -190,7 +245,10 @@ async function mountWorkspace(views: NamedView[]): Promise<{
   const workspace = useWorkspaceStore()
   await workspace.loadBases()
   const records = useRecordsStore()
-  const wrapper = mount(RecordsWorkspaceView, { global: globalOptions })
+  const wrapper = mount(RecordsWorkspaceView, {
+    global: globalOptions,
+    ...mountOptions
+  })
   await flushPromises()
   return { records, wrapper }
 }
@@ -268,5 +326,724 @@ describe('RecordsWorkspaceView column order routing', () => {
     })
     expect(records.fieldOrder).toEqual([])
     wrapper.unmount()
+  })
+})
+
+describe('RecordsWorkspaceView batch action wiring', () => {
+  it('opens BatchEditModal from SelectionBar and applies batch edits', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    records.toggleRecordSelection('rec_1')
+    await flushPromises()
+    const selectionBar = wrapper.findComponent({ name: 'SelectionBar' })
+    expect(selectionBar.exists()).toBe(true)
+
+    selectionBar.vm.$emit('batch-edit')
+    await flushPromises()
+    const modal = wrapper.findComponent({ name: 'BatchEditModal' })
+    expect(modal.props('visible')).toBe(true)
+    expect(modal.props('selectedCount')).toBe(1)
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [{ ...record, version: 2, fields: { ...record.fields, fld_title: '批量' } }],
+      deletedRecordIds: []
+    })
+    modal.vm.$emit('submit', {
+      fieldId: titleField.fieldId,
+      patch: { mode: 'set', value: '批量' }
+    })
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({
+            kind: 'UPDATE',
+            recordId: 'rec_1',
+            fields: { fld_title: '批量' }
+          })
+        ],
+        provenance: 'ui'
+      })
+    )
+    expect(wrapper.findComponent({ name: 'BatchEditModal' }).props('visible')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('duplicates selected records and opens export-selected scope in the transfer drawer', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    records.toggleRecordSelection('rec_1')
+    await flushPromises()
+    fakeApi.commitChangeSet.mockResolvedValue({ records: [], deletedRecordIds: [] })
+    const selectionBar = wrapper.findComponent({ name: 'SelectionBar' })
+
+    selectionBar.vm.$emit('duplicate')
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        provenance: 'ui',
+        operations: [expect.objectContaining({ kind: 'CREATE' })]
+      })
+    )
+    expect(records.selectedRecordIds).toEqual([])
+
+    records.toggleRecordSelection('rec_1')
+    await flushPromises()
+    wrapper.findComponent({ name: 'SelectionBar' }).vm.$emit('export-selected')
+    await flushPromises()
+    const drawer = wrapper.findComponent({ name: 'TableTransferDrawer' })
+    expect(drawer.props('visible')).toBe(true)
+    expect(drawer.props('initialTab')).toBe('export')
+    expect(drawer.props('initialExportScope')).toBe('selected')
+    wrapper.unmount()
+  })
+
+  it('wires DataGrid range selection, undo, freeze, quick-add and grid errors', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    expect(grid.props('frozenColumns')).toBe(0)
+
+    grid.vm.$emit('range-select', {
+      recordId: 'rec_1',
+      visibleRecordIds: ['rec_1']
+    })
+    await flushPromises()
+    expect(records.selectedRecordIds).toEqual(['rec_1'])
+
+    grid.vm.$emit('toggle-freeze-first-column')
+    await flushPromises()
+    expect(records.frozenColumns).toBe(1)
+    expect(wrapper.findComponent({ name: 'DataGrid' }).props('frozenColumns')).toBe(1)
+
+    grid.vm.$emit('undo')
+    await flushPromises()
+
+    grid.vm.$emit('grid-error', '单元格值无效')
+    await flushPromises()
+    expect(records.error).toBe('单元格值无效')
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [{ ...record, id: 'rec_new' }],
+      deletedRecordIds: []
+    })
+    grid.vm.$emit('quick-add-record', { fields: { fld_title: '快速新增' } })
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [{ kind: 'CREATE', fields: { fld_title: '快速新增' } }]
+      })
+    )
+    wrapper.unmount()
+  })
+  it('duplicates required unique short_text fields through the selection bar with a copy suffix', async () => {
+    const uniqueTextField: CatalogField = {
+      ...titleField,
+      fieldId: 'fld_code',
+      displayName: '编码',
+      unique: true,
+      ordinal: 2,
+      definition: {
+        type: 'short_text',
+        config: {},
+        nullable: false,
+        defaultValue: null
+      }
+    }
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, statusField, uniqueTextField]
+      }
+    })
+    fakeApi.queryRecords.mockResolvedValue({
+      records: [{ ...record, fields: { ...record.fields, fld_code: 'KA-001' } }],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    const { records, wrapper } = await mountWorkspace([])
+    records.toggleRecordSelection('rec_1')
+    await flushPromises()
+    const selectionBar = wrapper.findComponent({ name: 'SelectionBar' })
+    expect(selectionBar.props('duplicateDisabledReason')).toBeNull()
+    fakeApi.commitChangeSet.mockResolvedValue({ records: [], deletedRecordIds: [] })
+
+    selectionBar.vm.$emit('duplicate')
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        provenance: 'ui',
+        operations: [
+          expect.objectContaining({
+            kind: 'CREATE',
+            fields: expect.objectContaining({ fld_code: 'KA-001-copy' })
+          })
+        ]
+      })
+    )
+    wrapper.unmount()
+  })
+
+  it('passes the duplicate blocking reason for defaulted unique non-text fields', async () => {
+    const uniqueDefaultField: CatalogField = {
+      ...titleField,
+      fieldId: 'fld_code',
+      displayName: '编码',
+      fieldType: 'integer',
+      unique: true,
+      ordinal: 2,
+      definition: {
+        type: 'integer',
+        config: {},
+        nullable: true,
+        defaultValue: 1
+      }
+    }
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, statusField, uniqueDefaultField]
+      }
+    })
+    const { records, wrapper } = await mountWorkspace([])
+    records.toggleRecordSelection('rec_1')
+    await flushPromises()
+    const selectionBar = wrapper.findComponent({ name: 'SelectionBar' })
+    expect(selectionBar.props('duplicateDisabledReason')).toContain('编码')
+    expect(selectionBar.props('duplicateDisabledReason')).toContain('默认值')
+
+    selectionBar.vm.$emit('duplicate')
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).not.toHaveBeenCalled()
+    expect(records.error).toContain('无法复制记录')
+    expect(records.selectedRecordIds).toEqual(['rec_1'])
+    wrapper.unmount()
+  })
+
+  it('settles the update-cell done callback only after the save request completes', async () => {
+    const { wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    let resolveCommit!: (value: { records: DataRecord[]; deletedRecordIds: string[] }) => void
+    fakeApi.commitChangeSet.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveCommit = resolve
+      })
+    )
+    const done = vi.fn()
+    grid.vm.$emit('update-cell', {
+      recordId: 'rec_1',
+      fieldId: 'fld_title',
+      value: '保存后',
+      done
+    })
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalled()
+    expect(done).not.toHaveBeenCalled()
+
+    resolveCommit({
+      records: [
+        { ...record, version: 2, fields: { ...record.fields, fld_title: '保存后' } }
+      ],
+      deletedRecordIds: []
+    })
+    await flushPromises()
+    expect(done).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('settles quick-add done callbacks only after the create request completes', async () => {
+    const { wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    let resolveCreate!: (value: { records: DataRecord[]; deletedRecordIds: string[] }) => void
+    fakeApi.commitChangeSet.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveCreate = resolve
+      })
+    )
+    const failedDone = vi.fn()
+    grid.vm.$emit('quick-add-record', {
+      fields: { fld_title: '未成功' },
+      done: failedDone
+    })
+    await flushPromises()
+    expect(failedDone).not.toHaveBeenCalled()
+
+    resolveCreate({ records: [], deletedRecordIds: [] })
+    await flushPromises()
+    expect(failedDone).toHaveBeenCalledWith(false)
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [{ ...record, id: 'rec_created' }],
+      deletedRecordIds: []
+    })
+    const succeededDone = vi.fn()
+    grid.vm.$emit('quick-add-record', {
+      fields: { fld_title: '成功' },
+      done: succeededDone
+    })
+    await flushPromises()
+    expect(succeededDone).toHaveBeenCalledWith(true)
+    wrapper.unmount()
+  })
+
+})
+
+function dispatchUndoKeydown(
+  target: EventTarget = document.body,
+  init: KeyboardEventInit = {}
+): KeyboardEvent {
+  const event = new KeyboardEvent('keydown', {
+    key: 'z',
+    ctrlKey: true,
+    bubbles: true,
+    cancelable: true,
+    ...init
+  })
+  target.dispatchEvent(event)
+  return event
+}
+
+async function seedUndoEntry(records: ReturnType<typeof useRecordsStore>): Promise<void> {
+  fakeApi.commitChangeSet.mockResolvedValueOnce({
+    records: [
+      { ...record, version: 2, fields: { ...record.fields, fld_title: '已编辑' } }
+    ],
+    deletedRecordIds: []
+  })
+  await records.updateRecordCell('rec_1', titleField.fieldId, '已编辑')
+  expect(records.canUndo).toBe(true)
+}
+
+describe('RecordsWorkspaceView workspace undo shortcut and transient notices', () => {
+  it('triggers undoLastEdit from body focus with Ctrl/Cmd+Z and shows confirmation', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    await seedUndoEntry(records)
+    const undoSpy = vi.spyOn(records, 'undoLastEdit').mockResolvedValue(true)
+
+    document.body.focus()
+    const ctrlEvent = dispatchUndoKeydown()
+    await flushPromises()
+    expect(undoSpy).toHaveBeenCalledTimes(1)
+    expect(ctrlEvent.defaultPrevented).toBe(true)
+    expect(wrapper.text()).toContain('已撤销上一步编辑')
+
+    const metaEvent = dispatchUndoKeydown(document.body, { ctrlKey: false, metaKey: true })
+    await flushPromises()
+    expect(undoSpy).toHaveBeenCalledTimes(2)
+    expect(metaEvent.defaultPrevented).toBe(true)
+
+    undoSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('ignores Ctrl/Cmd+Z inside editable controls and modifier variants', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    await seedUndoEntry(records)
+    const undoSpy = vi.spyOn(records, 'undoLastEdit').mockResolvedValue(true)
+
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.focus()
+    const inputEvent = dispatchUndoKeydown(input)
+    await flushPromises()
+    expect(undoSpy).not.toHaveBeenCalled()
+    expect(inputEvent.defaultPrevented).toBe(false)
+
+    const shiftEvent = dispatchUndoKeydown(document.body, { shiftKey: true })
+    await flushPromises()
+    expect(undoSpy).not.toHaveBeenCalled()
+    expect(shiftEvent.defaultPrevented).toBe(false)
+
+    const plainEvent = dispatchUndoKeydown(document.body, { ctrlKey: false })
+    await flushPromises()
+    expect(undoSpy).not.toHaveBeenCalled()
+    expect(plainEvent.defaultPrevented).toBe(false)
+
+    undoSpy.mockRestore()
+    input.remove()
+    wrapper.unmount()
+  })
+
+  it('ignores Ctrl/Cmd+Z while workspace modals, drawers or overlay wrappers are open', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    await seedUndoEntry(records)
+    const undoSpy = vi.spyOn(records, 'undoLastEdit').mockResolvedValue(true)
+    records.toggleRecordSelection('rec_1')
+    await flushPromises()
+
+    const selectionBar = wrapper.findComponent({ name: 'SelectionBar' })
+    selectionBar.vm.$emit('batch-edit')
+    await flushPromises()
+    const modal = wrapper.findComponent({ name: 'BatchEditModal' })
+    expect(modal.props('visible')).toBe(true)
+    const modalEvent = dispatchUndoKeydown()
+    await flushPromises()
+    expect(undoSpy).not.toHaveBeenCalled()
+    expect(modalEvent.defaultPrevented).toBe(false)
+
+    modal.vm.$emit('update:visible', false)
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'BatchEditModal' }).props('visible')).toBe(false)
+
+    selectionBar.vm.$emit('export-selected')
+    await flushPromises()
+    const drawer = wrapper.findComponent({ name: 'TableTransferDrawer' })
+    expect(drawer.props('visible')).toBe(true)
+    const drawerEvent = dispatchUndoKeydown()
+    await flushPromises()
+    expect(undoSpy).not.toHaveBeenCalled()
+    expect(drawerEvent.defaultPrevented).toBe(false)
+
+    drawer.vm.$emit('update:visible', false)
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'TableTransferDrawer' }).props('visible')).toBe(false)
+
+    const modalWrapper = document.createElement('div')
+    modalWrapper.className = 'arco-modal-wrapper'
+    document.body.appendChild(modalWrapper)
+    const overlayEvent = dispatchUndoKeydown()
+    await flushPromises()
+    expect(undoSpy).not.toHaveBeenCalled()
+    expect(overlayEvent.defaultPrevented).toBe(false)
+    modalWrapper.remove()
+
+    const drawerWrapper = document.createElement('div')
+    drawerWrapper.className = 'arco-drawer-wrapper'
+    document.body.appendChild(drawerWrapper)
+    const drawerOverlayEvent = dispatchUndoKeydown()
+    await flushPromises()
+    expect(undoSpy).not.toHaveBeenCalled()
+    expect(drawerOverlayEvent.defaultPrevented).toBe(false)
+    drawerWrapper.remove()
+
+    undoSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('shows grid-notice transiently and clears its timer on unmount', async () => {
+    const { wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    vi.useFakeTimers()
+    try {
+      grid.vm.$emit('grid-notice', '已复制单元格内容')
+      await nextTick()
+      const toast = wrapper.find('.workspace-transient-notice')
+      expect(toast.exists()).toBe(true)
+      expect(toast.attributes('role')).toBe('status')
+      expect(toast.attributes('aria-live')).toBe('polite')
+      expect(toast.find('.workspace-transient-dot').exists()).toBe(true)
+      expect(toast.text()).toContain('已复制单元格内容')
+      const gridEl = wrapper.find('.data-grid-stub').element
+      expect(
+        Boolean(gridEl.compareDocumentPosition(toast.element) & Node.DOCUMENT_POSITION_FOLLOWING)
+      ).toBe(true)
+
+      vi.advanceTimersByTime(1999)
+      await nextTick()
+      expect(wrapper.text()).toContain('已复制单元格内容')
+      vi.advanceTimersByTime(1)
+      await nextTick()
+      // The toast leaves through a 140ms CSS transition before it is removed from the DOM.
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(wrapper.text()).not.toContain('已复制单元格内容')
+
+      grid.vm.$emit('grid-notice', '再次提示')
+      await nextTick()
+      // Let the enter transition frame settle so only the notice timer remains pending.
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(wrapper.text()).toContain('再次提示')
+      expect(vi.getTimerCount()).toBe(1)
+      wrapper.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('RecordsWorkspaceView workspace error toast', () => {
+  it('renders grid errors inside the toast stack after DataGrid with alert semantics', async () => {
+    const { wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    expect(wrapper.find('.workspace-error').exists()).toBe(false)
+
+    grid.vm.$emit('grid-error', '单元格值无效')
+    await nextTick()
+
+    const stack = wrapper.find('.workspace-toast-stack')
+    expect(stack.exists()).toBe(true)
+    const error = stack.find('.workspace-error')
+    expect(error.exists()).toBe(true)
+    expect(error.attributes('role')).toBe('alert')
+    expect(error.attributes('aria-live')).toBe('assertive')
+    expect(error.find('.workspace-error-dot').exists()).toBe(true)
+    expect(error.find('.workspace-error-text').text()).toBe('单元格值无效')
+    expect(error.find('.workspace-error-text').attributes('title')).toBe('单元格值无效')
+    const close = error.find('.workspace-error-close')
+    expect(close.exists()).toBe(true)
+    expect(close.attributes('aria-label')).toBe('关闭错误提示')
+
+    const gridEl = grid.element
+    expect(
+      Boolean(gridEl.compareDocumentPosition(error.element) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ).toBe(true)
+    expect(
+      Boolean(gridEl.compareDocumentPosition(stack.element) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('dismisses immediately from the close button and clears its timer', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    vi.useFakeTimers()
+    try {
+      grid.vm.$emit('grid-error', '保存失败')
+      await nextTick()
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(vi.getTimerCount()).toBe(1)
+
+      await wrapper.find('.workspace-error-close').trigger('click')
+      await nextTick()
+      expect(records.error).toBeNull()
+
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(wrapper.find('.workspace-error').exists()).toBe(false)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('auto-dismisses after 4500ms but not at 4499ms', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    vi.useFakeTimers()
+    try {
+      grid.vm.$emit('grid-error', '自动关闭')
+      await nextTick()
+      vi.advanceTimersByTime(4499)
+      await nextTick()
+      expect(records.error).toBe('自动关闭')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      vi.advanceTimersByTime(1)
+      await nextTick()
+      expect(records.error).toBeNull()
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(wrapper.find('.workspace-error').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('pauses auto-dismiss while hovered and restarts a full timer on mouseleave', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    vi.useFakeTimers()
+    try {
+      grid.vm.$emit('grid-error', '悬停暂停')
+      await nextTick()
+      const error = wrapper.find('.workspace-error')
+      await error.trigger('mouseenter')
+
+      vi.advanceTimersByTime(10000)
+      await nextTick()
+      expect(records.error).toBe('悬停暂停')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      await error.trigger('mouseleave')
+      vi.advanceTimersByTime(4499)
+      await nextTick()
+      expect(records.error).toBe('悬停暂停')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      vi.advanceTimersByTime(1)
+      await nextTick()
+      expect(records.error).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('resets the 4500ms timer when the same grid error is emitted again', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    vi.useFakeTimers()
+    try {
+      grid.vm.$emit('grid-error', '重复错误')
+      await nextTick()
+      vi.advanceTimersByTime(3000)
+      await nextTick()
+      expect(records.error).toBe('重复错误')
+
+      grid.vm.$emit('grid-error', '重复错误')
+      await nextTick()
+      vi.advanceTimersByTime(4499)
+      await nextTick()
+      expect(records.error).toBe('重复错误')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      vi.advanceTimersByTime(1)
+      await nextTick()
+      expect(records.error).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('restarts the 4500ms timer when a store action re-emits the same error', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    vi.useFakeTimers()
+    try {
+      await records.duplicateRecords([])
+      await nextTick()
+      expect(records.error).toBe('请先选择要复制的记录')
+      vi.advanceTimersByTime(4400)
+      await nextTick()
+      expect(records.error).toBe('请先选择要复制的记录')
+
+      await records.duplicateRecords([])
+      await nextTick()
+      vi.advanceTimersByTime(100)
+      await nextTick()
+      expect(records.error).toBe('请先选择要复制的记录')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      vi.advanceTimersByTime(4400)
+      await nextTick()
+      expect(records.error).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('pauses auto-dismiss while the close button has keyboard focus', async () => {
+    const { records, wrapper } = await mountWorkspace([], { attachTo: document.body })
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    vi.useFakeTimers()
+    try {
+      grid.vm.$emit('grid-error', '焦点暂停')
+      await nextTick()
+      const close = wrapper.find('.workspace-error-close')
+      expect(close.exists()).toBe(true)
+      ;(close.element as HTMLElement).focus()
+      expect(document.activeElement).toBe(close.element)
+      await nextTick()
+
+      vi.advanceTimersByTime(5000)
+      await nextTick()
+      expect(records.error).toBe('焦点暂停')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      wrapper.find('.workspace-error').element.dispatchEvent(
+        new FocusEvent('focusout', { bubbles: true, relatedTarget: document.body })
+      )
+      await nextTick()
+      vi.advanceTimersByTime(4499)
+      await nextTick()
+      expect(records.error).toBe('焦点暂停')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      vi.advanceTimersByTime(1)
+      await nextTick()
+      expect(records.error).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps auto-dismiss paused until both hover and focus leave the error pill', async () => {
+    const { records, wrapper } = await mountWorkspace([], { attachTo: document.body })
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    vi.useFakeTimers()
+    try {
+      grid.vm.$emit('grid-error', '悬停与焦点')
+      await nextTick()
+      const error = wrapper.find('.workspace-error')
+      const close = wrapper.find('.workspace-error-close')
+      await error.trigger('mouseenter')
+      ;(close.element as HTMLElement).focus()
+      await nextTick()
+
+      vi.advanceTimersByTime(5000)
+      await nextTick()
+      expect(records.error).toBe('悬停与焦点')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      await error.trigger('mouseleave')
+      await nextTick()
+      vi.advanceTimersByTime(5000)
+      await nextTick()
+      expect(records.error).toBe('悬停与焦点')
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+
+      error.element.dispatchEvent(
+        new FocusEvent('focusout', { bubbles: true, relatedTarget: document.body })
+      )
+      await nextTick()
+      vi.advanceTimersByTime(4499)
+      await nextTick()
+      expect(records.error).toBe('悬停与焦点')
+      vi.advanceTimersByTime(1)
+      await nextTick()
+      expect(records.error).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('renders error and transient notice together inside the toast stack', async () => {
+    const { wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    grid.vm.$emit('grid-error', '单元格值无效')
+    grid.vm.$emit('grid-notice', '已复制单元格内容')
+    await nextTick()
+
+    const stack = wrapper.find('.workspace-toast-stack')
+    expect(stack.findAll('.workspace-error')).toHaveLength(1)
+    expect(stack.findAll('.workspace-transient-notice')).toHaveLength(1)
+    expect(stack.find('.workspace-error').text()).toContain('单元格值无效')
+    expect(stack.find('.workspace-transient-notice').text()).toContain('已复制单元格内容')
+    wrapper.unmount()
+  })
+
+  it('clears the pending error timer on unmount', async () => {
+    const { wrapper } = await mountWorkspace([])
+    const grid = wrapper.findComponent({ name: 'DataGrid' })
+    vi.useFakeTimers()
+    try {
+      grid.vm.$emit('grid-error', '即将卸载')
+      await nextTick()
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(wrapper.find('.workspace-error').exists()).toBe(true)
+      expect(vi.getTimerCount()).toBe(1)
+
+      wrapper.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

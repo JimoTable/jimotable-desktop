@@ -83,9 +83,28 @@ export class RecordMutationGateway {
     tableId: string,
     request: RecordQueryRequest
   ): RecordQueryResponse {
+    return this.executeQuery(baseId, tableId, request)
+  }
+
+  /** Same query semantics as `queryRecords`, restricted to an explicit logical record-id subset. */
+  queryRecordsByRecordIds(
+    baseId: string,
+    tableId: string,
+    request: RecordQueryRequest,
+    recordIds: readonly string[]
+  ): RecordQueryResponse {
+    return this.executeQuery(baseId, tableId, request, recordIds)
+  }
+
+  private executeQuery(
+    baseId: string,
+    tableId: string,
+    request: RecordQueryRequest,
+    recordIds?: readonly string[]
+  ): RecordQueryResponse {
     this.catalog.getTable(baseId, tableId)
     const fields = this.catalog.listFields(tableId)
-    const compiled = compileRecordQuery(tableId, request, fields)
+    const compiled = compileRecordQuery(tableId, request, fields, { recordIds })
     const totalRow = this.db.get<{ total: number | bigint }>(
       compiled.countSql,
       ...compiled.countParams

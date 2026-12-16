@@ -1,5 +1,5 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { ErrorCode, McpError, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import {
   FIELD_TYPES,
   type NamedViewConfig,
@@ -57,6 +57,20 @@ async function execute(fn: () => Promise<unknown>): Promise<CallToolResult> {
   }
 }
 
+function throwResourceError(error: unknown): never {
+  if (error instanceof JimoError) {
+    const invalidRequest =
+      error.code === 'NOT_FOUND' ||
+      error.code === 'INVALID_IDENTIFIER' ||
+      error.code === 'INVALID_PAYLOAD'
+    if (invalidRequest) {
+      throw new McpError(ErrorCode.InvalidParams, error.message)
+    }
+  }
+  // Resource errors must not leak local paths or stacks to remote MCP clients.
+  throw new McpError(ErrorCode.InternalError, 'MCP resource read failed')
+}
+
 interface ToolConfig {
   description?: string
   inputSchema?: unknown
@@ -98,6 +112,47 @@ export function createJimoMcpServer(
     async (args) => {
       const { displayName } = args as { displayName: string }
       return execute(() => api.createBase({ displayName }))
+    }
+  )
+
+  registerTool(
+    'jimo_update_base',
+    {
+      description: 'Rename an existing base.',
+      inputSchema: {
+        baseId: z.string().min(1).describe('Base identifier'),
+        displayName: z.string().min(1).describe('New base display name')
+      }
+    },
+    async (args) => {
+      const { baseId, displayName } = args as { baseId: string; displayName: string }
+      return execute(() => api.updateBase({ baseId, displayName }))
+    }
+  )
+
+  registerTool(
+    'jimo_delete_base',
+    {
+      description: 'Permanently delete a base and every table inside it.',
+      inputSchema: {
+        baseId: z.string().min(1).describe('Base identifier'),
+        confirm: z
+          .literal(true)
+          .describe('Must be true to permanently delete the base and all its tables')
+      }
+    },
+    async (args) => {
+      const { baseId, confirm } = args as { baseId: string; confirm: boolean }
+      return execute(async () => {
+        if (confirm !== true) {
+          throw new JimoError(
+            'INVALID_PAYLOAD',
+            'confirm must be true to permanently delete the base and all its tables'
+          )
+        }
+        await api.deleteBase(baseId)
+        return { ok: true }
+      })
     }
   )
 
@@ -188,6 +243,21 @@ export function createJimoMcpServer(
         }
         return { ok: true, purged: purge === true }
       })
+    }
+  )
+
+  registerTool(
+    'jimo_restore_table',
+    {
+      description: 'Restore a soft-deleted table from the trash.',
+      inputSchema: {
+        baseId: z.string().min(1),
+        tableId: z.string().min(1)
+      }
+    },
+    async (args) => {
+      const { baseId, tableId } = args as { baseId: string; tableId: string }
+      return execute(() => api.restoreTable(baseId, tableId))
     }
   )
 
@@ -290,22 +360,37 @@ export function createJimoMcpServer(
   registerTool(
     'jimo_query_records',
     {
-      description: 'Query records with the JimoTable Query DSL v1.',
+      description: 'Query records with the JimoTable Query DSL v1, optionally through a named view.',
       inputSchema: {
         baseId: z.string().min(1),
         tableId: z.string().min(1),
+        viewId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Named view id; equivalent to query.viewId and must not conflict with it'),
         query: recordQuerySchema.optional()
       }
     },
     async (args) => {
-      const { baseId, tableId, query } = args as {
+      const { baseId, tableId, viewId, query } = args as {
         baseId: string
         tableId: string
+        viewId?: string
         query?: Record<string, unknown>
       }
-      return execute(() =>
-        api.queryRecords(baseId, tableId, (query ?? {}) as unknown as RecordQueryRequest)
-      )
+      return execute(() => {
+        const request = (query ?? {}) as RecordQueryRequest
+        if (viewId !== undefined && request.viewId !== undefined && request.viewId !== viewId) {
+          throw new JimoError(
+            'INVALID_PAYLOAD',
+            'viewId conflicts with query.viewId; provide the same value or only one of them'
+          )
+        }
+        const effectiveQuery: RecordQueryRequest =
+          viewId === undefined ? request : { ...request, viewId }
+        return api.queryRecords(baseId, tableId, effectiveQuery)
+      })
     }
   )
 
@@ -382,6 +467,29 @@ export function createJimoMcpServer(
     async (args) => {
       const { baseId } = args as { baseId: string }
       return execute(() => api.emptyBaseTrash(baseId))
+    }
+  )
+
+  registerTool(
+    'jimo_purge_record',
+    {
+      description: 'Permanently purge a trashed record.',
+      inputSchema: {
+        baseId: z.string().min(1),
+        tableId: z.string().min(1),
+        recordId: z.string().min(1)
+      }
+    },
+    async (args) => {
+      const { baseId, tableId, recordId } = args as {
+        baseId: string
+        tableId: string
+        recordId: string
+      }
+      return execute(async () => {
+        await api.purgeRecord(baseId, tableId, recordId)
+        return { ok: true }
+      })
     }
   )
 
@@ -479,17 +587,39 @@ export function createJimoMcpServer(
         format: tabularFormatSchema.optional(),
         query: recordQuerySchema.optional(),
         fieldIds: z.array(z.string().min(1)).optional(),
+        recordIds: z
+          .array(z.string().min(1))
+          .optional()
+          .describe('Optional explicit logical record ids to export; rows keep query ordering'),
+        valueMode: z
+          .enum(['raw', 'display'])
+          .optional()
+          .describe(
+            "Cell value mode: 'raw' (default) exports stored values; 'display' exports human-readable labels for select, relation, attachment and boolean fields"
+          ),
         overwrite: z.boolean().optional()
       }
     },
     async (args) => {
-      const { baseId, tableId, outputPath, format, query, fieldIds, overwrite } = args as {
+      const {
+        baseId,
+        tableId,
+        outputPath,
+        format,
+        query,
+        fieldIds,
+        recordIds,
+        valueMode,
+        overwrite
+      } = args as {
         baseId: string
         tableId: string
         outputPath: string
         format?: TabularFormat
         query?: RecordQueryRequest
         fieldIds?: string[]
+        recordIds?: string[]
+        valueMode?: 'raw' | 'display'
         overwrite?: boolean
       }
       return execute(async () => {
@@ -501,7 +631,9 @@ export function createJimoMcpServer(
           tableId,
           format: resolvedFormat,
           ...(query === undefined ? {} : { query }),
-          ...(fieldIds === undefined ? {} : { fieldIds })
+          ...(fieldIds === undefined ? {} : { fieldIds }),
+          ...(recordIds === undefined ? {} : { recordIds }),
+          ...(valueMode === undefined ? {} : { valueMode })
         })
         const written = writeLocalTabularFile(
           outputPath,
@@ -618,6 +750,84 @@ export function createJimoMcpServer(
     async (args) => {
       const { attachmentId } = args as { attachmentId: string }
       return execute(() => api.readAttachmentBytes(attachmentId))
+    }
+  )
+
+  server.registerResource(
+    'workspace-bases',
+    'jimotable://workspace/bases',
+    {
+      title: 'JimoTable Workspace Bases',
+      description: 'Read-only list of bases in the local JimoTable workspace.',
+      mimeType: 'application/json'
+    },
+    async (uri) => {
+      try {
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(await api.listBases(), null, 2)
+            }
+          ]
+        }
+      } catch (error) {
+        return throwResourceError(error)
+      }
+    }
+  )
+
+  const baseSchemaTemplate = new ResourceTemplate('jimotable://bases/{baseId}/schema', {
+    list: async () => {
+      try {
+        const bases = await api.listBases()
+        return {
+          resources: bases.map((base) => ({
+            uri: `jimotable://bases/${encodeURIComponent(base.baseId)}/schema`,
+            name: `${base.displayName} schema`,
+            mimeType: 'application/json'
+          }))
+        }
+      } catch (error) {
+        return throwResourceError(error)
+      }
+    }
+  })
+
+  server.registerResource(
+    'base-schema',
+    baseSchemaTemplate,
+    {
+      title: 'JimoTable Base Schema',
+      description: 'Read-only schema snapshot of one base.',
+      mimeType: 'application/json'
+    },
+    async (uri, variables) => {
+      try {
+        const rawBaseId = variables.baseId
+        if (typeof rawBaseId !== 'string' || rawBaseId.length === 0) {
+          throw new JimoError('INVALID_PAYLOAD', 'baseId is required for a schema resource')
+        }
+        let baseId: string
+        try {
+          baseId = decodeURIComponent(rawBaseId)
+        } catch {
+          throw new JimoError('INVALID_PAYLOAD', 'baseId is not valid percent-encoding')
+        }
+        const schema = await api.getBaseSchema(baseId)
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(schema, null, 2)
+            }
+          ]
+        }
+      } catch (error) {
+        return throwResourceError(error)
+      }
     }
   )
 

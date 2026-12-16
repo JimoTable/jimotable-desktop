@@ -151,7 +151,12 @@ export const recordQuerySchema = z
       .max(QUERY_DSL_LIMITS.maxPageSize)
       .optional()
       .describe(`Page size from ${QUERY_DSL_LIMITS.minPageSize} to ${QUERY_DSL_LIMITS.maxPageSize}`),
-    offset: z.number().int().min(0).optional().describe('Zero-based row offset')
+    offset: z.number().int().min(0).optional().describe('Zero-based row offset'),
+    viewId: z
+      .string()
+      .min(1)
+      .optional()
+      .describe('Named view id whose saved filter, sorts, groups and summaries seed the query')
   })
   .describe('JimoTable Query DSL v1 request')
 
@@ -332,7 +337,11 @@ export const namedViewConfigSchema = z.object({
   columnWidths: columnWidthsSchema,
   fieldOrder: viewFieldOrderSchema.optional(),
   density: z.enum(['compact', 'standard', 'comfortable']).optional(),
-  columnSummaries: columnSummariesSchema.optional()
+  columnSummaries: columnSummariesSchema.optional(),
+  frozenColumns: z
+    .union([z.literal(0), z.literal(1)])
+    .optional()
+    .describe('Number of leading columns pinned in this view; omitted or 0 means none')
 })
 
 export type TypedQueryValueInput = z.infer<typeof typedQueryValueSchema>

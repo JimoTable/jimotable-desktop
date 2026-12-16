@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount, type DOMWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
-import type { CatalogField } from '@shared/catalog/catalog-types'
+import type { BaseSchemaSnapshot, CatalogField } from '@shared/catalog/catalog-types'
 import TableTransferDrawer from './TableTransferDrawer.vue'
 import { useRecordsStore } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
@@ -56,7 +56,9 @@ const { fakeApi } = vi.hoisted(() => ({
     exportTabular: vi.fn(),
     queryRecords: vi.fn(),
     listViews: vi.fn(),
-    getBaseSchema: vi.fn()
+    getBaseSchema: vi.fn(),
+    createTable: vi.fn(),
+    purgeTable: vi.fn()
   }
 }))
 
@@ -132,9 +134,9 @@ const globalComponents = {
   ASelect: SelectStub
 }
 
-function mountDrawer() {
+function mountDrawer(props: Record<string, unknown> = {}) {
   return mount(TableTransferDrawer, {
-    props: { visible: true },
+    props: { visible: true, ...props },
     global: { components: globalComponents }
   })
 }
@@ -176,6 +178,29 @@ function attachFile(input: DOMWrapper<Element>, name: string): void {
   })
 }
 
+const schema = {
+  base: {
+    baseId: 'base_1',
+    displayName: '测试',
+    schemaVersion: 1,
+    createdAt: now,
+    updatedAt: now
+  },
+  tables: [
+    {
+      tableId: 'tbl_1',
+      baseId: 'base_1',
+      displayName: '表',
+      displayOrder: 0,
+      schemaVersion: 1,
+      deletedAt: null,
+      createdAt: now,
+      updatedAt: now
+    }
+  ],
+  fieldsByTableId: { tbl_1: fields }
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   localStorage.clear()
@@ -208,28 +233,6 @@ beforeEach(() => {
   })
   fakeApi.listViews.mockResolvedValue([])
 
-  const schema = {
-    base: {
-      baseId: 'base_1',
-      displayName: '测试',
-      schemaVersion: 1,
-      createdAt: now,
-      updatedAt: now
-    },
-    tables: [
-      {
-        tableId: 'tbl_1',
-        baseId: 'base_1',
-        displayName: '表',
-        displayOrder: 0,
-        schemaVersion: 1,
-        deletedAt: null,
-        createdAt: now,
-        updatedAt: now
-      }
-    ],
-    fieldsByTableId: { tbl_1: fields }
-  }
   fakeApi.getBaseSchema.mockResolvedValue(schema)
 
   const workspace = useWorkspaceStore()
@@ -270,6 +273,7 @@ describe('TableTransferDrawer export', () => {
       baseId: 'base_1',
       tableId: 'tbl_1',
       format: 'xlsx',
+      valueMode: 'display',
       query: {
         filter: {
           kind: 'predicate',
@@ -297,21 +301,113 @@ describe('TableTransferDrawer export', () => {
     const payload = fakeApi.exportTabular.mock.calls[0]?.[0] as Record<string, unknown>
     expect(payload).not.toHaveProperty('query')
     expect(payload.format).toBe('csv')
+    expect(payload.valueMode).toBe('display')
     expect(payload.fieldIds).toEqual(['fld_title', 'fld_count'])
     wrapper.unmount()
   })
 
-  it('omits fieldIds when no column is hidden', async () => {
+  it('always sends the current view visible columns in view order even without hidden columns', async () => {
     const records = useRecordsStore()
     records.hiddenFieldIds = []
+    records.fieldOrder = ['fld_count', 'fld_title', 'fld_hidden']
     const wrapper = mountDrawer()
+    expect(wrapper.find('.checkbox-row input').attributes('disabled')).toBeUndefined()
     await wrapper.find('[aria-label="导出当前表"]').trigger('click')
     await flushPromises()
 
     const payload = fakeApi.exportTabular.mock.calls[0]?.[0] as Record<string, unknown>
-    expect(payload).not.toHaveProperty('fieldIds')
-    expect(wrapper.find('.checkbox-row input').attributes('disabled')).toBeDefined()
+    expect(payload.fieldIds).toEqual(['fld_count', 'fld_title', 'fld_hidden'])
     wrapper.unmount()
+  })
+
+  it('exports selected records in display order with current sorts', async () => {
+    const records = useRecordsStore()
+    records.selectedRecordIds = ['rec_2', 'rec_1']
+    const wrapper = mountDrawer()
+    const selectedButton = buttonByText(wrapper, '已选记录（2 条）')
+    expect(selectedButton.attributes('disabled')).toBeUndefined()
+    await selectedButton.trigger('click')
+    await wrapper.find('[aria-label="导出当前表"]').trigger('click')
+    await flushPromises()
+
+    const payload = fakeApi.exportTabular.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(payload).toMatchObject({
+      baseId: 'base_1',
+      tableId: 'tbl_1',
+      format: 'xlsx',
+      valueMode: 'display',
+      recordIds: ['rec_2', 'rec_1'],
+      query: { sorts: [{ fieldId: 'fld_count', direction: 'DESC' }] },
+      fieldIds: ['fld_title', 'fld_count']
+    })
+    expect(payload).not.toHaveProperty('filter')
+    wrapper.unmount()
+  })
+
+  it('defaults to display values for every export scope and sends raw when unchecked', async () => {
+    const records = useRecordsStore()
+    records.selectedRecordIds = ['rec_1']
+    const wrapper = mountDrawer()
+    const displayCheckbox = wrapper.find('.export-display-values-input')
+    expect(displayCheckbox.exists()).toBe(true)
+    expect((displayCheckbox.element as HTMLInputElement).checked).toBe(true)
+    expect(wrapper.text()).toContain(
+      '按显示值导出（单选/多选/关联/附件导出可读名称，取消勾选导出原始库值）'
+    )
+
+    await wrapper.find('[aria-label="导出当前表"]').trigger('click')
+    await flushPromises()
+    expect(fakeApi.exportTabular.mock.calls.at(-1)?.[0]).toMatchObject({
+      valueMode: 'display'
+    })
+
+    await buttonByText(wrapper, '已选记录（1 条）').trigger('click')
+    await wrapper.find('[aria-label="导出当前表"]').trigger('click')
+    await flushPromises()
+    expect(fakeApi.exportTabular.mock.calls.at(-1)?.[0]).toMatchObject({
+      valueMode: 'display'
+    })
+
+    await buttonByText(wrapper, '全表所有记录').trigger('click')
+    await wrapper.find('[aria-label="导出当前表"]').trigger('click')
+    await flushPromises()
+    expect(fakeApi.exportTabular.mock.calls.at(-1)?.[0]).toMatchObject({
+      valueMode: 'display'
+    })
+
+    await displayCheckbox.setValue(false)
+    await wrapper.find('[aria-label="导出当前表"]').trigger('click')
+    await flushPromises()
+    expect(fakeApi.exportTabular.mock.calls.at(-1)?.[0]).toMatchObject({
+      valueMode: 'raw'
+    })
+    wrapper.unmount()
+  })
+
+  it('honours initialExportScope=selected and falls back to filtered when selection clears', async () => {
+    const records = useRecordsStore()
+    records.selectedRecordIds = ['rec_1']
+    const wrapper = mountDrawer({
+      initialTab: 'export',
+      initialExportScope: 'selected'
+    })
+    await nextTick()
+    expect(buttonByText(wrapper, '已选记录（1 条）').classes()).toContain('active')
+    expect(buttonByText(wrapper, '已选记录（1 条）').attributes('disabled')).toBeUndefined()
+
+    records.selectedRecordIds = []
+    await nextTick()
+    expect(buttonByText(wrapper, '已选记录（0 条）').attributes('disabled')).toBeDefined()
+    expect(buttonByText(wrapper, '当前筛选结果').classes()).toContain('active')
+    wrapper.unmount()
+
+    const emptyWrapper = mountDrawer({
+      initialTab: 'export',
+      initialExportScope: 'selected'
+    })
+    await nextTick()
+    expect(buttonByText(emptyWrapper, '当前筛选结果').classes()).toContain('active')
+    emptyWrapper.unmount()
   })
 
   it('blocks visible-only export when every column is hidden', async () => {
@@ -443,6 +539,439 @@ describe('TableTransferDrawer async races', () => {
     expect(rows).toHaveLength(1)
     expect(rows[0]?.text()).toContain('B列')
     expect(wrapper.text()).toContain('已解析 2 行')
+    wrapper.unmount()
+  })
+})
+
+describe('TableTransferDrawer import into new field types and new tables', () => {
+  it('infers types for unmatched columns, offers all creatable types and keeps manual overrides', async () => {
+    fakeApi.previewTabularImport.mockResolvedValue({
+      headers: ['标题', '库存', '日期'],
+      sampleRows: [{ 标题: 'A', 库存: '12', 日期: '2026-05-01' }],
+      totalRowsEstimate: 1
+    })
+    fakeApi.executeTabularImport.mockResolvedValue({
+      insertedCount: 1,
+      updatedCount: 0,
+      createdFieldIds: []
+    })
+    const wrapper = mountDrawer()
+    await buttonByText(wrapper, '导入').trigger('click')
+    const input = wrapper.find('input[type="file"]')
+    attachFile(input, 'data.csv')
+    await input.trigger('change')
+    await flushPromises()
+
+    await buttonByText(wrapper, '为未匹配列新建字段').trigger('click')
+    await nextTick()
+    const typeSelects = wrapper.findAll('.mapping-field-type')
+    expect(typeSelects).toHaveLength(2)
+    const firstTypeValue = (typeSelects[0]?.element as HTMLSelectElement | undefined)?.value
+    const secondTypeValue = (typeSelects[1]?.element as HTMLSelectElement | undefined)?.value
+    expect(firstTypeValue).toBe('integer')
+    expect(secondTypeValue).toBe('date')
+    expect(typeSelects[0]?.findAll('option')).toHaveLength(12)
+
+    await typeSelects[0]?.setValue('decimal')
+    const overriddenType = (
+      wrapper.findAll('.mapping-field-type')[0]?.element as HTMLSelectElement | undefined
+    )?.value
+    expect(overriddenType).toBe('decimal')
+    await buttonByText(wrapper, '导入 1 行').trigger('click')
+    await flushPromises()
+
+    const payload = fakeApi.executeTabularImport.mock.calls[0]?.[0] as {
+      mappings: Array<{
+        sourceHeader: string
+        targetFieldId?: string | null
+        createField?: { displayName: string; fieldType: string }
+      }>
+    }
+    expect(payload.mappings).toHaveLength(3)
+    expect(payload.mappings[0]?.targetFieldId).toBe('fld_title')
+    expect(payload.mappings[1]?.createField).toEqual({
+      displayName: '库存',
+      fieldType: 'decimal'
+    })
+    expect(payload.mappings[2]?.createField).toEqual({
+      displayName: '日期',
+      fieldType: 'date'
+    })
+    wrapper.unmount()
+  })
+
+  it('infers and populates createField when selecting new field from the mapping select', async () => {
+    fakeApi.previewTabularImport.mockResolvedValue({
+      headers: ['标题', '金额'],
+      sampleRows: [{ 标题: 'A', 金额: '12.5' }],
+      totalRowsEstimate: 1
+    })
+    const wrapper = mountDrawer()
+    await buttonByText(wrapper, '导入').trigger('click')
+    const input = wrapper.find('input[type="file"]')
+    attachFile(input, 'money.csv')
+    await input.trigger('change')
+    await flushPromises()
+
+    const rows = wrapper.findAll('.mapping-row')
+    expect(rows).toHaveLength(2)
+    const unmatchedSelect = rows[1]?.find('select')
+    expect(unmatchedSelect?.exists()).toBe(true)
+    await unmatchedSelect?.setValue('__create__')
+    await nextTick()
+    const typeSelect = wrapper.find('.mapping-field-type')
+    expect(typeSelect.exists()).toBe(true)
+    expect((typeSelect.element as HTMLSelectElement).value).toBe('decimal')
+    expect(
+      (wrapper.find('.mapping-field-name').element as HTMLInputElement).value
+    ).toBe('金额')
+    wrapper.unmount()
+  })
+
+  it('imports as a new table even when the base has no tables and maps created field ids', async () => {
+    const workspace = useWorkspaceStore()
+    const records = useRecordsStore()
+    workspace.activeTableId = null
+    workspace.schema = { ...schema, tables: [], fieldsByTableId: {} }
+    records.records = []
+
+    const newTable = {
+      ...schema.tables[0]!,
+      tableId: 'tbl_new',
+      displayName: '订单数据'
+    }
+    const newTitleField: CatalogField = {
+      ...fields[0]!,
+      fieldId: 'fld_new_title',
+      tableId: 'tbl_new',
+      displayName: '标题',
+      ordinal: 0
+    }
+    const newAmountField: CatalogField = {
+      ...fields[1]!,
+      fieldId: 'fld_new_amount',
+      tableId: 'tbl_new',
+      displayName: '金额',
+      fieldType: 'decimal',
+      ordinal: 1,
+      definition: { type: 'decimal', config: {}, nullable: true, defaultValue: null }
+    }
+    const createdSchema = {
+      ...schema,
+      tables: [newTable],
+      fieldsByTableId: { tbl_new: [newTitleField, newAmountField] }
+    }
+    fakeApi.getBaseSchema.mockResolvedValue(createdSchema)
+    fakeApi.createTable.mockResolvedValue(newTable)
+    fakeApi.purgeTable.mockResolvedValue(undefined)
+    fakeApi.previewTabularImport.mockResolvedValue({
+      headers: ['标题', '金额'],
+      sampleRows: [{ 标题: '订单 A', 金额: '12.5' }],
+      totalRowsEstimate: 1
+    })
+    fakeApi.executeTabularImport.mockResolvedValue({
+      insertedCount: 1,
+      updatedCount: 0,
+      createdFieldIds: []
+    })
+
+    const wrapper = mountDrawer()
+    await buttonByText(wrapper, '导入').trigger('click')
+    expect(buttonByText(wrapper, '导入到当前表').attributes('disabled')).toBeDefined()
+    await buttonByText(wrapper, '以此文件新建数据表').trigger('click')
+    await nextTick()
+
+    const input = wrapper.find('input[type="file"]')
+    attachFile(input, '订单数据.csv')
+    await input.trigger('change')
+    await flushPromises()
+
+    expect((wrapper.find('.new-table-input').element as HTMLInputElement).value).toBe('订单数据')
+    expect(wrapper.find('.upsert-row').exists()).toBe(false)
+    const typeSelects = wrapper.findAll('.mapping-field-type')
+    expect(typeSelects).toHaveLength(2)
+    const firstType = (typeSelects[0]?.element as HTMLSelectElement | undefined)?.value
+    const secondType = (typeSelects[1]?.element as HTMLSelectElement | undefined)?.value
+    expect(firstType).toBe('short_text')
+    expect(secondType).toBe('decimal')
+
+    await buttonByText(wrapper, '新建数据表并导入 1 行').trigger('click')
+    await flushPromises()
+
+    expect(fakeApi.createTable).toHaveBeenCalledWith({
+      baseId: 'base_1',
+      displayName: '订单数据',
+      initialFields: []
+    })
+    expect(fakeApi.executeTabularImport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        baseId: 'base_1',
+        tableId: 'tbl_new',
+        format: 'csv',
+        mappings: [
+          {
+            sourceHeader: '标题',
+            targetFieldId: null,
+            createField: { displayName: '标题', fieldType: 'short_text' }
+          },
+          {
+            sourceHeader: '金额',
+            targetFieldId: null,
+            createField: { displayName: '金额', fieldType: 'decimal' }
+          }
+        ]
+      })
+    )
+    const importPayload = fakeApi.executeTabularImport.mock.calls[0]?.[0] as Record<
+      string,
+      unknown
+    >
+    expect(importPayload).not.toHaveProperty('upsertUniqueFieldId')
+    expect(workspace.activeTableId).toBe('tbl_new')
+    expect(wrapper.text()).toContain('新建数据表「订单数据」')
+    expect(wrapper.text()).toContain('导入完成')
+    wrapper.unmount()
+  })
+
+
+
+  it('selects and announces the created table when the Base already has another active table', async () => {
+    const workspace = useWorkspaceStore()
+    const newTable = {
+      ...schema.tables[0]!,
+      tableId: 'tbl_new_existing_base',
+      displayName: '新表'
+    }
+    const newField: CatalogField = {
+      ...fields[0]!,
+      fieldId: 'fld_new_title',
+      tableId: newTable.tableId,
+      displayName: '标题'
+    }
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      tables: [schema.tables[0]!, newTable],
+      fieldsByTableId: {
+        tbl_1: fields,
+        [newTable.tableId]: [newField]
+      }
+    })
+    fakeApi.createTable.mockResolvedValue(newTable)
+    fakeApi.previewTabularImport.mockResolvedValue({
+      headers: ['标题'],
+      sampleRows: [{ 标题: '订单 A' }],
+      totalRowsEstimate: 1
+    })
+    fakeApi.executeTabularImport.mockResolvedValue({
+      insertedCount: 1,
+      updatedCount: 0,
+      createdFieldIds: []
+    })
+
+    const wrapper = mountDrawer()
+    await buttonByText(wrapper, '导入').trigger('click')
+    await buttonByText(wrapper, '以此文件新建数据表').trigger('click')
+    await nextTick()
+    const input = wrapper.find('input[type="file"]')
+    attachFile(input, '新表.csv')
+    await input.trigger('change')
+    await flushPromises()
+    await buttonByText(wrapper, '新建数据表并导入 1 行').trigger('click')
+    await flushPromises()
+
+    expect(workspace.activeBaseId).toBe('base_1')
+    expect(workspace.activeTableId).toBe('tbl_new_existing_base')
+    expect(wrapper.text()).toContain('新建数据表「新表」')
+    expect(wrapper.text()).toContain('导入完成')
+    wrapper.unmount()
+  })
+
+  it('does not select the created table when Base navigation happens during the final schema refresh', async () => {
+    const workspace = useWorkspaceStore()
+    workspace.activeTableId = null
+    workspace.schema = { ...schema, tables: [], fieldsByTableId: {} }
+
+    const newTable = {
+      ...schema.tables[0]!,
+      tableId: 'tbl_new',
+      displayName: '订单数据'
+    }
+    const newField: CatalogField = {
+      ...fields[0]!,
+      fieldId: 'fld_new_title',
+      tableId: 'tbl_new',
+      displayName: '标题'
+    }
+    const createdSchema = {
+      ...schema,
+      tables: [newTable],
+      fieldsByTableId: { tbl_new: [newField] }
+    }
+    const finalRefresh = deferred<BaseSchemaSnapshot>()
+    const base2Schema = {
+      ...schema,
+      base: { ...schema.base, baseId: 'base_2' },
+      tables: [
+        {
+          ...schema.tables[0]!,
+          tableId: 'tbl_b2',
+          baseId: 'base_2',
+          displayName: '表 B'
+        }
+      ],
+      fieldsByTableId: {
+        tbl_b2: fields.map((field) => ({ ...field, baseId: 'base_2', tableId: 'tbl_b2' }))
+      }
+    }
+    fakeApi.getBaseSchema
+      .mockReturnValueOnce(finalRefresh.promise)
+      .mockResolvedValue(base2Schema)
+    fakeApi.createTable.mockResolvedValue(newTable)
+    fakeApi.purgeTable.mockResolvedValue(undefined)
+    fakeApi.previewTabularImport.mockResolvedValue({
+      headers: ['标题'],
+      sampleRows: [{ 标题: '订单 A' }],
+      totalRowsEstimate: 1
+    })
+    fakeApi.executeTabularImport.mockResolvedValue({
+      insertedCount: 1,
+      updatedCount: 0,
+      createdFieldIds: []
+    })
+
+    const wrapper = mountDrawer()
+    await buttonByText(wrapper, '导入').trigger('click')
+    await buttonByText(wrapper, '以此文件新建数据表').trigger('click')
+    await nextTick()
+    const input = wrapper.find('input[type="file"]')
+    attachFile(input, '订单数据.csv')
+    await input.trigger('change')
+    await flushPromises()
+    await buttonByText(wrapper, '新建数据表并导入 1 行').trigger('click')
+    await flushPromises()
+    expect(fakeApi.getBaseSchema).toHaveBeenCalledTimes(1)
+
+    await workspace.selectBase('base_2')
+    await nextTick()
+    expect(workspace.activeBaseId).toBe('base_2')
+
+    finalRefresh.resolve(createdSchema)
+    await flushPromises()
+
+    expect(workspace.activeBaseId).toBe('base_2')
+    expect(workspace.activeTableId).toBe('tbl_b2')
+    expect(workspace.schema?.base.baseId).toBe('base_2')
+    expect(wrapper.text()).not.toContain('新建数据表「订单数据」')
+    expect(fakeApi.queryRecords).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not restore the original table when Base navigation happens during rollback refresh', async () => {
+    const workspace = useWorkspaceStore()
+    const newTable = {
+      ...schema.tables[0]!,
+      tableId: 'tbl_new_fail',
+      displayName: '失败表'
+    }
+    const rollbackRefresh = deferred<BaseSchemaSnapshot>()
+    const base2Schema = {
+      ...schema,
+      base: { ...schema.base, baseId: 'base_2' },
+      tables: [
+        {
+          ...schema.tables[0]!,
+          tableId: 'tbl_b2',
+          baseId: 'base_2',
+          displayName: '表 B'
+        }
+      ],
+      fieldsByTableId: {
+        tbl_b2: fields.map((field) => ({ ...field, baseId: 'base_2', tableId: 'tbl_b2' }))
+      }
+    }
+    fakeApi.getBaseSchema
+      .mockReturnValueOnce(rollbackRefresh.promise)
+      .mockResolvedValue(base2Schema)
+    fakeApi.createTable.mockResolvedValue(newTable)
+    fakeApi.purgeTable.mockResolvedValue(undefined)
+    fakeApi.previewTabularImport.mockResolvedValue({
+      headers: ['标题'],
+      sampleRows: [{ 标题: 'A' }],
+      totalRowsEstimate: 1
+    })
+    fakeApi.executeTabularImport.mockRejectedValue(new Error('导入失败'))
+
+    const wrapper = mountDrawer()
+    await buttonByText(wrapper, '导入').trigger('click')
+    await buttonByText(wrapper, '以此文件新建数据表').trigger('click')
+    await nextTick()
+    const input = wrapper.find('input[type="file"]')
+    attachFile(input, '失败.csv')
+    await input.trigger('change')
+    await flushPromises()
+    await buttonByText(wrapper, '新建数据表并导入 1 行').trigger('click')
+    await flushPromises()
+    expect(fakeApi.purgeTable).toHaveBeenCalledWith('base_1', 'tbl_new_fail')
+    expect(fakeApi.getBaseSchema).toHaveBeenCalledTimes(1)
+
+    await workspace.selectBase('base_2')
+    await nextTick()
+    expect(workspace.activeBaseId).toBe('base_2')
+
+    rollbackRefresh.resolve(schema)
+    await flushPromises()
+
+    expect(workspace.activeBaseId).toBe('base_2')
+    expect(workspace.activeTableId).toBe('tbl_b2')
+    expect(workspace.schema?.base.baseId).toBe('base_2')
+    expect(wrapper.text()).not.toContain('导入失败')
+    wrapper.unmount()
+  })
+
+  it('rolls back a newly created table when the import fails', async () => {
+    const workspace = useWorkspaceStore()
+    workspace.activeTableId = null
+    workspace.schema = { ...schema, tables: [], fieldsByTableId: {} }
+    const newTable = {
+      ...schema.tables[0]!,
+      tableId: 'tbl_new_fail',
+      displayName: '失败表'
+    }
+    const createdSchema = {
+      ...schema,
+      tables: [newTable],
+      fieldsByTableId: {
+        tbl_new_fail: [
+          { ...fields[0]!, fieldId: 'fld_new_title', tableId: 'tbl_new_fail' }
+        ]
+      }
+    }
+    fakeApi.getBaseSchema.mockResolvedValue(createdSchema)
+    fakeApi.createTable.mockResolvedValue(newTable)
+    fakeApi.purgeTable.mockResolvedValue(undefined)
+    fakeApi.previewTabularImport.mockResolvedValue({
+      headers: ['标题'],
+      sampleRows: [{ 标题: 'A' }],
+      totalRowsEstimate: 1
+    })
+    fakeApi.executeTabularImport.mockRejectedValue(new Error('导入失败'))
+
+    const wrapper = mountDrawer()
+    await buttonByText(wrapper, '导入').trigger('click')
+    await buttonByText(wrapper, '以此文件新建数据表').trigger('click')
+    await nextTick()
+    const input = wrapper.find('input[type="file"]')
+    attachFile(input, '失败.csv')
+    await input.trigger('change')
+    await flushPromises()
+    expect((wrapper.find('.new-table-input').element as HTMLInputElement).value).toBe('失败')
+
+    await buttonByText(wrapper, '新建数据表并导入 1 行').trigger('click')
+    await flushPromises()
+
+    expect(fakeApi.purgeTable).toHaveBeenCalledWith('base_1', 'tbl_new_fail')
+    expect(wrapper.text()).toContain('导入失败')
+    expect(workspace.activeTableId).toBeNull()
     wrapper.unmount()
   })
 })

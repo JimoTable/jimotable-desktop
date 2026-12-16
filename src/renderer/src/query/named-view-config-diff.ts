@@ -23,6 +23,8 @@ export interface NamedViewWorkingState {
   columnSummaries?: Record<string, ColumnSummaryOp>
   /** Custom column order for the active view; an empty list means the table `ordinal` order. */
   fieldOrder: string[]
+  /** Leading data columns pinned in this view; omitted/0 means no frozen columns. */
+  frozenColumns?: 0 | 1
 }
 
 function existingFieldIds(fields: CatalogField[]): Set<string> {
@@ -146,6 +148,10 @@ export function buildNamedViewConfigFromWorkingState(
   if (summaries) {
     config.columnSummaries = summaries
   }
+  // Omit 0 so untouched views stay minimal and backward-compatible with older configs.
+  if (state.frozenColumns === 1) {
+    config.frozenColumns = 1
+  }
   return config
 }
 
@@ -200,7 +206,8 @@ export function reconcileNamedViewConfig(
       hiddenFieldIds: Array.isArray(config.hiddenFieldIds) ? config.hiddenFieldIds : [],
       columnWidths: config.columnWidths ?? {},
       columnSummaries: config.columnSummaries,
-      fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : []
+      fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : [],
+      frozenColumns: config.frozenColumns === 1 ? 1 : 0
     },
     fields
   )
@@ -247,7 +254,8 @@ function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): un
       hiddenFieldIds: Array.isArray(config.hiddenFieldIds) ? config.hiddenFieldIds : [],
       columnWidths: config.columnWidths ?? {},
       columnSummaries: config.columnSummaries,
-      fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : []
+      fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : [],
+      frozenColumns: config.frozenColumns === 1 ? 1 : 0
     },
     fields
   )
@@ -257,6 +265,8 @@ function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): un
     // Key order never matters for hidden columns or summary preferences.
     hiddenFieldIds: [...normalized.hiddenFieldIds].sort(),
     columnWidths: normalized.columnWidths,
+    // Explicit 0 and absent are equivalent: both mean no frozen columns.
+    frozenColumns: normalized.frozenColumns === 1 ? 1 : 0,
     // Compare the *effective* order, never the raw stored list: a view saved with an explicit
     // prefix and one whose order is completed by newly added fields are the same visual order.
     ...(normalized.fieldOrder
