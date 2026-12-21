@@ -1,9 +1,18 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import type { CatalogField } from '@shared/catalog/catalog-types'
+import { JimoError } from '@shared/errors/jimo-error'
+import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
+import { runtimeApi } from '../api/runtime-transport'
+import { readableJimoErrorMessage } from '../api/jimo-error-message'
+import { displayFieldValue } from '../query/field-query-value'
 import FieldDrawer from './FieldDrawer.vue'
 import RecordDrawer from './RecordDrawer.vue'
-import { useInspectorStore, type InspectorTab } from '../stores/inspector-store'
+import {
+  useInspectorStore,
+  type InspectorTab,
+  type RecordNavigationEntry
+} from '../stores/inspector-store'
 import { useRecordsStore } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
 
@@ -99,11 +108,202 @@ const selectedRecord = computed(
   () => recordsStore.records.find((record) => record.id === inspector.selectedRecordId) ?? null
 )
 
+const fallbackRecord = ref<DataRecord | null>(null)
+const fallbackMissing = ref(false)
+const fallbackError = ref<string | null>(null)
+const fallbackLoading = ref(false)
+let fallbackRequestSeq = 0
+let lastFallbackContextKey = ''
+
+const displayedRecord = computed<DataRecord | null>(
+  () => selectedRecord.value ?? fallbackRecord.value
+)
+
 const recordOpen = computed(
   // Keep the drawer mounted when the selected row disappears externally so it can keep the
   // dirty draft and show the deleted-record notice instead of silently unmounting.
   () => inspector.creatingRecord || inspector.selectedRecordId !== null
 )
+
+const navigationTop = computed<RecordNavigationEntry | null>(
+  () => inspector.navigationStack[inspector.navigationStack.length - 1] ?? null
+)
+
+const hideRecordForm = computed(
+  () =>
+    !inspector.creatingRecord &&
+    (fallbackMissing.value || fallbackError.value !== null) &&
+    !inspector.recordDirty
+)
+
+function clearFallback(): void {
+  fallbackRequestSeq += 1
+  fallbackRecord.value = null
+  fallbackMissing.value = false
+  fallbackError.value = null
+  fallbackLoading.value = false
+}
+
+async function fetchFallbackRecord(options: { silent?: boolean } = {}): Promise<void> {
+  const baseId = workspace.activeBaseId
+  const tableId = workspace.activeTableId
+  const recordId = inspector.selectedRecordId
+  const creating = inspector.creatingRecord
+  if (!baseId || !tableId || !recordId || creating) {
+    return
+  }
+  const requestSeq = (fallbackRequestSeq += 1)
+  if (options.silent !== true) {
+    fallbackLoading.value = true
+    fallbackError.value = null
+  }
+  try {
+    const record = await runtimeApi.getRecord(baseId, tableId, recordId)
+    if (
+      requestSeq !== fallbackRequestSeq ||
+      workspace.activeBaseId !== baseId ||
+      workspace.activeTableId !== tableId ||
+      inspector.selectedRecordId !== recordId ||
+      inspector.creatingRecord
+    ) {
+      return
+    }
+    fallbackMissing.value = false
+    fallbackError.value = null
+    if (options.silent === true) {
+      const current = fallbackRecord.value
+      if (
+        !current ||
+        current.id !== record.id ||
+        current.version !== record.version ||
+        current.updatedAt !== record.updatedAt
+      ) {
+        fallbackRecord.value = record
+      }
+    } else {
+      fallbackRecord.value = record
+    }
+  } catch (cause) {
+    if (
+      requestSeq !== fallbackRequestSeq ||
+      workspace.activeBaseId !== baseId ||
+      workspace.activeTableId !== tableId ||
+      inspector.selectedRecordId !== recordId ||
+      inspector.creatingRecord
+    ) {
+      return
+    }
+    if (cause instanceof JimoError && cause.code === 'NOT_FOUND') {
+      fallbackRecord.value = null
+      fallbackMissing.value = true
+      fallbackError.value = null
+    } else if (options.silent !== true) {
+      fallbackError.value = readableJimoErrorMessage(cause)
+    }
+  } finally {
+    if (requestSeq === fallbackRequestSeq) {
+      fallbackLoading.value = false
+    }
+  }
+}
+
+watch(
+  () =>
+    [
+      workspace.activeBaseId,
+      workspace.activeTableId,
+      inspector.selectedRecordId,
+      inspector.creatingRecord,
+      selectedRecord.value
+    ] as const,
+  ([baseId, tableId, recordId, creating, pageRecord]) => {
+    const contextKey = `${baseId ?? ''}|${tableId ?? ''}|${recordId ?? ''}|${String(creating)}`
+    const contextChanged = contextKey !== lastFallbackContextKey
+    lastFallbackContextKey = contextKey
+    if (contextChanged) {
+      clearFallback()
+    }
+    if (!baseId || !tableId || !recordId || creating) {
+      return
+    }
+    if (pageRecord) {
+      if (
+        fallbackRecord.value !== null ||
+        fallbackMissing.value ||
+        fallbackError.value !== null ||
+        fallbackLoading.value
+      ) {
+        clearFallback()
+      }
+      return
+    }
+    if (
+      contextChanged ||
+      (!fallbackRecord.value && !fallbackLoading.value && !fallbackMissing.value && !fallbackError.value)
+    ) {
+      void fetchFallbackRecord()
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => recordsStore.lastSyncedAt,
+  (next, previous) => {
+    if (next === previous) {
+      return
+    }
+    if (
+      workspace.activeBaseId &&
+      workspace.activeTableId &&
+      inspector.selectedRecordId &&
+      !inspector.creatingRecord &&
+      !selectedRecord.value
+    ) {
+      void fetchFallbackRecord({ silent: true })
+    }
+  }
+)
+
+function currentRecordLabel(): string {
+  const record = displayedRecord.value
+  if (!record) {
+    return inspector.selectedRecordId ?? ''
+  }
+  const labelField =
+    workspace.fields.find(
+      (field) =>
+        field.fieldType !== 'relation' &&
+        field.fieldType !== 'attachment' &&
+        field.fieldType !== 'json'
+    ) ?? workspace.fields[0]
+  if (!labelField) {
+    return record.id
+  }
+  const label = displayFieldValue(labelField, record.fields[labelField.fieldId]).trim()
+  return label.length > 0 ? label : record.id
+}
+
+function onNavigateRelation(payload: { targetTableId: string; targetRecordId: string }): void {
+  const origin: RecordNavigationEntry = {
+    baseId: workspace.activeBaseId ?? '',
+    tableId: workspace.activeTableId ?? '',
+    tableName: workspace.activeTable?.displayName ?? workspace.activeTableId ?? '',
+    recordId: displayedRecord.value?.id ?? inspector.selectedRecordId ?? '',
+    recordLabel: currentRecordLabel()
+  }
+  inspector.navigateToLinkedRecord(payload.targetTableId, payload.targetRecordId, origin)
+}
+
+function handleNavigateBack(): void {
+  inspector.navigateBack()
+}
+
+function retryFallback(): void {
+  fallbackError.value = null
+  fallbackMissing.value = false
+  void fetchFallbackRecord()
+}
 
 watch(
   () => workspace.activeTableId,
@@ -159,9 +359,53 @@ async function saveRecord(
     }
     return
   }
-  if (selectedRecord.value) {
-    await recordsStore.updateRecordFields(selectedRecord.value.id, fields, options)
+  const record = displayedRecord.value
+  if (!record) {
+    return
   }
+  const usingFallback = selectedRecord.value === null
+  const saveBaseId = workspace.activeBaseId
+  const saveTableId = workspace.activeTableId
+  const saveGeneration = inspector.contextGeneration
+  const saveRecordId = record.id
+  await recordsStore.updateRecordFields(record.id, fields, {
+    ...options,
+    ...(usingFallback
+      ? {
+          fallbackRecord: record,
+          onCommitted: (updated: DataRecord) => {
+            // A save for record A may resolve after the inspector moved to record B (same
+            // table) or after another context switch; never let it replace the current row.
+            if (
+              workspace.activeBaseId !== saveBaseId ||
+              workspace.activeTableId !== saveTableId ||
+              inspector.selectedRecordId !== saveRecordId ||
+              inspector.creatingRecord ||
+              inspector.contextGeneration !== saveGeneration
+            ) {
+              return
+            }
+            const currentFallback = fallbackRecord.value
+            if (
+              currentFallback &&
+              currentFallback.id === updated.id &&
+              currentFallback.version > updated.version
+            ) {
+              // A live-sync fallback fetch already loaded a newer external snapshot; keep it
+              // instead of letting this delayed commit response roll the record backwards.
+              return
+            }
+            // Invalidate a fallback fetch started before this save so its older snapshot
+            // cannot overwrite the committed record.
+            fallbackRequestSeq += 1
+            fallbackRecord.value = updated
+            fallbackMissing.value = false
+            fallbackError.value = null
+            fallbackLoading.value = false
+          }
+        }
+      : {})
+  })
 }
 
 async function deleteField(field: CatalogField): Promise<void> {
@@ -229,22 +473,72 @@ function closeFieldForm(): void {
 
     <div class="inspector-content scrollbar-sleek">
       <template v-if="inspector.activeTab === 'record'">
+        <div v-if="inspector.navigationStack.length > 0 && navigationTop" class="record-breadcrumb">
+          <button
+            type="button"
+            class="record-back-button"
+            :aria-label="`返回 ${navigationTop.tableName}`"
+            @click="handleNavigateBack"
+          >
+            ← 返回 {{ navigationTop.tableName }} · {{ navigationTop.recordLabel }}
+          </button>
+          <span
+            v-if="inspector.navigationStack.length > 1"
+            class="record-breadcrumb-depth"
+          >
+            深度 {{ inspector.navigationStack.length }}
+          </span>
+        </div>
         <div v-if="recordOpen" class="record-context">
-          <span>{{ inspector.creatingRecord ? '新建记录' : `记录 · v${selectedRecord?.version ?? 1}` }}</span>
+          <span>
+            {{
+              inspector.creatingRecord
+                ? '新建记录'
+                : `记录 · v${displayedRecord?.version ?? 1}`
+            }}
+          </span>
+        </div>
+        <div
+          v-if="!inspector.creatingRecord && fallbackMissing"
+          class="record-missing-notice"
+          role="alert"
+        >
+          <span>该记录已删除或不存在，无法打开。</span>
+          <button
+            v-if="inspector.navigationStack.length > 0"
+            type="button"
+            class="record-notice-back"
+            @click="handleNavigateBack"
+          >
+            ← 返回
+          </button>
+        </div>
+        <div
+          v-else-if="!inspector.creatingRecord && fallbackError"
+          class="record-missing-notice"
+          role="alert"
+        >
+          <span>加载记录失败：{{ fallbackError }}</span>
+          <button type="button" class="record-notice-back" @click="retryFallback">重试</button>
         </div>
         <RecordDrawer
           v-if="recordOpen"
+          v-show="!hideRecordForm"
           embedded
           :visible="true"
-          :record="selectedRecord"
+          :record="displayedRecord"
           :fields="workspace.fields"
           :saving="recordsStore.saving"
           :creating="inspector.creatingRecord"
           :error="recordsStore.error"
           :base-id="workspace.activeBaseId ?? ''"
+          :table-id="workspace.activeTableId ?? ''"
+          :backlink-refresh-token="recordsStore.recordChangeGeneration"
           :tables="workspace.tables"
           :fields-by-table-id="workspace.fieldsByTableId"
           @save="saveRecord"
+          @dirty-change="(dirty: boolean) => inspector.setRecordDirty(dirty)"
+          @navigate-relation="onNavigateRelation"
           @update:visible="inspector.clearRecord()"
         />
         <div v-else class="inspector-empty">
@@ -314,6 +608,38 @@ function closeFieldForm(): void {
           @update:visible="closeFieldForm"
         />
       </template>
+    </div>
+    <div
+      v-if="inspector.pendingNavigation"
+      class="navigation-confirm-backdrop"
+      @click.self="inspector.cancelPendingNavigation()"
+    >
+      <div
+        class="navigation-confirm-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="放弃未保存修改"
+      >
+        <p class="navigation-confirm-message">
+          当前记录有未保存修改，确定放弃修改并跳转至目标记录吗？
+        </p>
+        <div class="navigation-confirm-actions">
+          <button
+            type="button"
+            class="confirm-cancel"
+            @click="inspector.cancelPendingNavigation()"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="confirm-discard"
+            @click="inspector.confirmPendingNavigation()"
+          >
+            放弃并跳转
+          </button>
+        </div>
+      </div>
     </div>
   </aside>
 </template>
@@ -574,5 +900,123 @@ function closeFieldForm(): void {
     height: calc(100vh - var(--jt-titlebar-height, 38px));
     box-shadow: var(--jt-shadow-high);
   }
+}
+
+.record-breadcrumb {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: var(--jt-space-2);
+}
+
+.record-back-button,
+.record-notice-back {
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--jt-border);
+  border-radius: var(--jt-radius-sm);
+  background: var(--jt-surface-subtle);
+  color: var(--jt-text-secondary);
+  font-family: var(--jt-font-ui);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.record-back-button:hover,
+.record-notice-back:hover {
+  border-color: var(--ring);
+  color: var(--foreground);
+}
+
+.record-back-button:focus-visible,
+.record-notice-back:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
+.record-breadcrumb-depth {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--muted-foreground);
+  font-size: 10px;
+  line-height: 18px;
+}
+
+.record-missing-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: var(--jt-space-2);
+  padding: 7px 9px;
+  border: 1px solid var(--jt-danger-border);
+  border-radius: var(--jt-radius-sm);
+  background: var(--jt-danger-bg);
+  color: var(--jt-danger);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.navigation-confirm-backdrop {
+  position: fixed;
+  z-index: 2000;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--foreground) 30%, transparent);
+}
+
+.navigation-confirm-dialog {
+  display: flex;
+  width: min(360px, 90vw);
+  flex-direction: column;
+  gap: var(--jt-space-3);
+  padding: var(--jt-space-4);
+  border: 1px solid var(--jt-border);
+  border-radius: var(--jt-radius-md);
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: 0 12px 32px color-mix(in srgb, var(--foreground) 18%, transparent);
+}
+
+.navigation-confirm-message {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.navigation-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.confirm-cancel,
+.confirm-discard {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--jt-border);
+  border-radius: var(--jt-radius-sm);
+  background: var(--jt-surface-subtle);
+  color: var(--foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.confirm-discard {
+  border-color: var(--jt-danger-border);
+  background: var(--jt-danger-bg);
+  color: var(--jt-danger);
+}
+
+.confirm-cancel:focus-visible,
+.confirm-discard:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
 }
 </style>

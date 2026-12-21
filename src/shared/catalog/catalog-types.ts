@@ -207,6 +207,22 @@ export interface NamedView {
   updatedAt: string
 }
 
+
+export interface RecordBacklinkItem {
+  recordId: string
+  label: string
+  updatedAt: string
+}
+
+export interface RecordBacklinkGroup {
+  sourceTableId: string
+  sourceTableName: string
+  sourceFieldId: string
+  sourceFieldName: string
+  totalCount: number
+  records: RecordBacklinkItem[]
+}
+
 export interface TrashRecordItem {
   recordId: string
   baseId: string

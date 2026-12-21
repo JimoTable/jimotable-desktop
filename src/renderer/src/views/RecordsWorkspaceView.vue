@@ -9,6 +9,7 @@ import StatusBar from '../components/StatusBar.vue'
 import TableTransferDrawer from '../components/TableTransferDrawer.vue'
 import WorkspaceHeader from '../components/WorkspaceHeader.vue'
 import WorkspaceToolbar from '../components/WorkspaceToolbar.vue'
+import { displayFieldValue } from '../query/field-query-value'
 import { useInspectorStore } from '../stores/inspector-store'
 import { useRecordsStore, type BatchFieldPatch } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
@@ -56,6 +57,35 @@ function openAddRecord(): void {
 
 function openRecord(record: DataRecord): void {
   inspector.openRecord(record.id)
+}
+
+function openLinkedRecord(payload: {
+  targetTableId: string
+  targetRecordId: string
+  sourceRecord: DataRecord
+}): void {
+  const fields = workspace.fields
+  const labelField =
+    fields.find(
+      (field) =>
+        field.fieldType !== 'relation' &&
+        field.fieldType !== 'attachment' &&
+        field.fieldType !== 'json'
+    ) ?? fields[0]
+  const rawLabel = labelField
+    ? displayFieldValue(labelField, payload.sourceRecord.fields[labelField.fieldId]).trim()
+    : ''
+  inspector.requestNavigateToLinkedRecord(
+    payload.targetTableId,
+    payload.targetRecordId,
+    {
+      baseId: workspace.activeBaseId ?? '',
+      tableId: workspace.activeTableId ?? '',
+      tableName: workspace.activeTable?.displayName ?? workspace.activeTableId ?? '',
+      recordId: payload.sourceRecord.id,
+      recordLabel: rawLabel.length > 0 ? rawLabel : payload.sourceRecord.id
+    }
+  )
 }
 
 function openTransfer(): void {
@@ -471,6 +501,7 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       @update-cell="updateCell"
       @open-record="openRecord"
       @select-record="(record) => inspector.syncRecord(record.id)"
+      @open-linked-record="openLinkedRecord"
       @add-record="openAddRecord"
       @edit-field="openEditField"
       @delete-field="askDeleteField"

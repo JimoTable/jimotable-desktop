@@ -499,6 +499,32 @@ export class RuntimeTransport implements JimoBackendApi {
           { displayName }
         )
       }
+      case 'reorderTable': {
+        const [baseId, tableId, targetOrder] = args as [string, string, number]
+        return this.request<T>(
+          'PATCH',
+          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/order`,
+          { targetOrder }
+        )
+      }
+      case 'duplicateTable': {
+        const input = args[0] as {
+          baseId: string
+          sourceTableId: string
+          displayName: string
+          includeRecords?: boolean
+        }
+        return this.request<T>(
+          'POST',
+          `/api/v1/bases/${encodeSegment(input.baseId)}/tables/${encodeSegment(input.sourceTableId)}/duplicate`,
+          {
+            displayName: input.displayName,
+            ...(input.includeRecords === undefined
+              ? {}
+              : { includeRecords: input.includeRecords })
+          }
+        )
+      }
       case 'softDeleteTable': {
         const [baseId, tableId] = args as [string, string]
         return this.request<T>(
@@ -578,6 +604,22 @@ export class RuntimeTransport implements JimoBackendApi {
         return this.request<T>(
           'GET',
           `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/records/${encodeSegment(recordId)}`
+        )
+      }
+      case 'listRecordBacklinks': {
+        const [baseId, tableId, recordId, options] = args as [
+          string,
+          string,
+          string,
+          { limitPerField?: number } | undefined
+        ]
+        const query =
+          options?.limitPerField === undefined
+            ? ''
+            : `?limitPerField=${encodeURIComponent(String(options.limitPerField))}`
+        return this.request<T>(
+          'GET',
+          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/records/${encodeSegment(recordId)}/backlinks${query}`
         )
       }
       case 'commitChangeSet': {
@@ -763,6 +805,18 @@ export class RuntimeTransport implements JimoBackendApi {
   ): ReturnType<JimoBackendApi['renameTable']> {
     return this.call('renameTable', [baseId, tableId, displayName])
   }
+  async reorderTable(
+    baseId: string,
+    tableId: string,
+    targetOrder: number
+  ): ReturnType<JimoBackendApi['reorderTable']> {
+    return this.call('reorderTable', [baseId, tableId, targetOrder])
+  }
+  async duplicateTable(
+    input: Parameters<JimoBackendApi['duplicateTable']>[0]
+  ): ReturnType<JimoBackendApi['duplicateTable']> {
+    return this.call('duplicateTable', [input])
+  }
   async softDeleteTable(baseId: string, tableId: string): ReturnType<JimoBackendApi['softDeleteTable']> {
     return this.call('softDeleteTable', [baseId, tableId])
   }
@@ -813,6 +867,15 @@ export class RuntimeTransport implements JimoBackendApi {
   ): ReturnType<JimoBackendApi['commitChangeSet']> {
     return this.call('commitChangeSet', [baseId, tableId, request])
   }
+  async listRecordBacklinks(
+    baseId: string,
+    tableId: string,
+    recordId: string,
+    options?: Parameters<JimoBackendApi['listRecordBacklinks']>[3]
+  ): ReturnType<JimoBackendApi['listRecordBacklinks']> {
+    return this.call('listRecordBacklinks', [baseId, tableId, recordId, options])
+  }
+
   async listTrashTables(baseId: string): ReturnType<JimoBackendApi['listTrashTables']> {
     return this.call('listTrashTables', [baseId])
   }

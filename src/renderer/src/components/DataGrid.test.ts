@@ -2965,3 +2965,54 @@ describe('DataGrid inline quick-add row', () => {
     wrapper.unmount()
   })
 })
+
+
+describe('DataGrid clickable relation chips', () => {
+  it('emits open-linked-record without selecting the row', async () => {
+    const relationField: CatalogField = {
+      ...field('fld_owner', '负责人'),
+      fieldType: 'relation',
+      definition: {
+        type: 'relation',
+        config: {
+          targetTableId: 'tbl_people',
+          labelFieldId: 'fld_name',
+          cardinality: 'SINGLE',
+          onDelete: 'SET_NULL'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    }
+    const record: DataRecord = {
+      id: 'rec_task',
+      version: 1,
+      fields: { fld_owner: 'rec_person' },
+      expandedRelations: {
+        fld_owner: [{ recordId: 'rec_person', label: '陈敏', deleted: false }]
+      },
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null
+    }
+    const onOpenLinkedRecord = vi.fn()
+    const onSelectRecord = vi.fn()
+    const wrapper = mountGrid(
+      { onOpenLinkedRecord, onSelectRecord },
+      { fields: [relationField], records: [record] }
+    )
+    const chip = wrapper.find('button.relation-entity-chip')
+    expect(chip.exists()).toBe(true)
+    expect(chip.attributes('type')).toBe('button')
+    expect(chip.attributes('aria-label')).toContain('跳转到关联记录 陈敏')
+    await chip.trigger('click')
+    expect(onOpenLinkedRecord).toHaveBeenCalledWith({
+      targetTableId: 'tbl_people',
+      targetRecordId: 'rec_person',
+      sourceRecord: expect.objectContaining({ id: 'rec_task' })
+    })
+    expect(onSelectRecord).not.toHaveBeenCalled()
+    expect(wrapper.emitted('select-record')).toBeUndefined()
+    wrapper.unmount()
+  })
+})

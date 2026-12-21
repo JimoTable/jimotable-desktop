@@ -358,6 +358,34 @@ export function registerV1ApiRoutes(
     const displayName = requiredString(bodyObject(request), 'displayName', 'Table display name')
     return api.renameTable(baseId, tableId, displayName)
   }))
+  app.patch('/api/v1/bases/:baseId/tables/:tableId/order', mutation(async (request) => {
+    const body = bodyObject(request)
+    if (typeof body.targetOrder !== 'number') {
+      throw new JimoError('INVALID_PAYLOAD', 'targetOrder must be a number')
+    }
+    return api.reorderTable(
+      pathParam(request, 'baseId'),
+      pathParam(request, 'tableId'),
+      body.targetOrder
+    )
+  }))
+  app.post('/api/v1/bases/:baseId/tables/:tableId/duplicate', mutation(async (request) => {
+    const baseId = pathParam(request, 'baseId')
+    const sourceTableId = pathParam(request, 'tableId')
+    const body = bodyObject(request)
+    const displayName = requiredString(body, 'displayName', 'Table display name')
+    if (body.includeRecords !== undefined && typeof body.includeRecords !== 'boolean') {
+      throw new JimoError('INVALID_PAYLOAD', 'includeRecords must be a boolean')
+    }
+    return api.duplicateTable({
+      baseId,
+      sourceTableId,
+      displayName,
+      ...(body.includeRecords === undefined
+        ? {}
+        : { includeRecords: body.includeRecords as boolean })
+    })
+  }))
   app.delete('/api/v1/bases/:baseId/tables/:tableId', mutation(async (request) => {
     await api.softDeleteTable(pathParam(request, 'baseId'), pathParam(request, 'tableId'))
     return ok
@@ -441,6 +469,30 @@ export function registerV1ApiRoutes(
         pathParam(request, 'tableId'),
         pathParam(request, 'recordId')
       )
+  )
+  app.get(
+    '/api/v1/bases/:baseId/tables/:tableId/records/:recordId/backlinks',
+    async (request) => {
+      const query = isRecord(request.query) ? request.query : {}
+      const rawLimit = query.limitPerField
+      let options: { limitPerField?: number } | undefined
+      if (rawLimit !== undefined) {
+        if (typeof rawLimit !== 'string' || !/^\d+$/.test(rawLimit)) {
+          throw new JimoError('INVALID_PAYLOAD', 'limitPerField must be a positive integer')
+        }
+        const limitPerField = Number(rawLimit)
+        if (!Number.isSafeInteger(limitPerField)) {
+          throw new JimoError('INVALID_PAYLOAD', 'limitPerField must be a positive integer')
+        }
+        options = { limitPerField }
+      }
+      return api.listRecordBacklinks(
+        pathParam(request, 'baseId'),
+        pathParam(request, 'tableId'),
+        pathParam(request, 'recordId'),
+        options
+      )
+    }
   )
   app.post(
     '/api/v1/bases/:baseId/tables/:tableId/records/change-sets:commit',

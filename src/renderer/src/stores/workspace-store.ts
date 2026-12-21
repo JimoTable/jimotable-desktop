@@ -92,6 +92,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let tableSelectionSeq = 0
   // Every schema replacement/mutation bumps this; stale rollbacks must never clobber a newer one.
   let schemaGeneration = 0
+  let tableReorderInFlight = false
 
   const activeBase = computed(
     () => bases.value.find((base) => base.baseId === activeBaseId.value) ?? null
@@ -320,6 +321,96 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  async function reorderTable(tableId: string, targetOrder: number): Promise<boolean> {
+    const baseId = activeBaseId.value
+    const currentSchema = schema.value
+    if (!baseId || !currentSchema || tableReorderInFlight) {
+      return false
+    }
+    if (
+      typeof targetOrder !== 'number' ||
+      !Number.isInteger(targetOrder) ||
+      targetOrder < 0
+    ) {
+      error.value = '数据表排序位置无效'
+      return false
+    }
+    const currentTables = currentSchema.tables
+    const fromIndex = currentTables.findIndex((table) => table.tableId === tableId)
+    if (fromIndex < 0) {
+      return false
+    }
+    const clamped = Math.min(targetOrder, currentTables.length - 1)
+    if (clamped === fromIndex) {
+      return true
+    }
+    const previousTables = currentTables
+    const reordered = currentTables.map((table) => ({ ...table }))
+    const [moving] = reordered.splice(fromIndex, 1)
+    if (!moving) {
+      return false
+    }
+    reordered.splice(clamped, 0, moving)
+    const mutationGeneration = (schemaGeneration += 1)
+    schema.value = {
+      ...currentSchema,
+      tables: reordered.map((table, index) => ({ ...table, displayOrder: index }))
+    }
+    tableReorderInFlight = true
+    try {
+      const serverTables = await runtimeApi.reorderTable(baseId, tableId, clamped)
+      if (activeBaseId.value === baseId && schema.value) {
+        if (schemaGeneration === mutationGeneration && Array.isArray(serverTables)) {
+          schema.value = { ...schema.value, tables: serverTables }
+        } else if (schemaGeneration !== mutationGeneration) {
+          await refreshActiveSchema({ silent: true })
+        }
+      }
+      return true
+    } catch (cause) {
+      if (activeBaseId.value === baseId) {
+        if (schemaGeneration === mutationGeneration && schema.value) {
+          schema.value = { ...schema.value, tables: previousTables }
+        } else {
+          await refreshActiveSchema({ silent: true })
+        }
+        error.value = readableJimoErrorMessage(cause)
+      }
+      return false
+    } finally {
+      tableReorderInFlight = false
+    }
+  }
+
+  async function duplicateTable(
+    sourceTableId: string,
+    displayName: string,
+    includeRecords = true
+  ): Promise<CatalogTable | null> {
+    const baseId = activeBaseId.value
+    if (!baseId) {
+      return null
+    }
+    try {
+      const table = await runtimeApi.duplicateTable({
+        baseId,
+        sourceTableId,
+        displayName,
+        includeRecords
+      })
+      if (activeBaseId.value === baseId) {
+        await selectBase(baseId, { preserveActiveTable: true })
+        if (activeBaseId.value === baseId) {
+          selectTable(table.tableId)
+        }
+      }
+      return table
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+      return null
+    }
+  }
+
   async function renameTable(tableId: string, displayName: string): Promise<void> {
     if (!activeBaseId.value) {
       return
@@ -531,6 +622,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     refreshActiveSchema,
     createTable,
     renameTable,
+    reorderTable,
+    duplicateTable,
     softDeleteTable,
     createField,
     updateField,

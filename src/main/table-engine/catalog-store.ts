@@ -4,6 +4,7 @@ import {
   type CatalogField,
   type CatalogTable,
   type FieldDefinition,
+  type NamedViewConfig,
   type FieldType
 } from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
@@ -17,6 +18,7 @@ import {
 import type {
   CreateFieldInput,
   CreateTableInput,
+  DuplicateTableInput,
   UpdateFieldInput
 } from '@shared/rpc/backend-rpc-contract'
 import type { SyncDatabase, SyncDatabaseValue } from '../sqlite/sync-database'
@@ -26,6 +28,7 @@ import {
   encodeFieldDefaultValue,
   getRelationConfig
 } from './field-value-codec'
+import { remapNamedViewConfigFieldIds } from './named-view-store'
 import {
   addPhysicalFieldColumn,
   createPhysicalTable,
@@ -278,6 +281,303 @@ export class CatalogStore {
       this.bumpBaseVersion(baseId)
     })
     return this.getTable(baseId, tableId)
+  }
+
+  reorderTable(baseId: string, tableId: string, targetOrder: number): CatalogTable[] {
+    this.getTable(baseId, tableId)
+    if (typeof targetOrder !== 'number' || !Number.isInteger(targetOrder) || targetOrder < 0) {
+      throw new JimoError('INVALID_PAYLOAD', 'targetOrder must be a non-negative integer')
+    }
+    this.db.transaction(() => {
+      this.getTable(baseId, tableId)
+      const active = this.listTables(baseId)
+      const moving = active.find((table) => table.tableId === tableId)
+      if (!moving) {
+        throw new JimoError('NOT_FOUND', `Table not found: ${tableId}`)
+      }
+      const remaining = active.filter((table) => table.tableId !== tableId)
+      const targetIndex = Math.min(targetOrder, remaining.length)
+      remaining.splice(targetIndex, 0, moving)
+      for (const [index, table] of remaining.entries()) {
+        if (table.tableId === tableId) {
+          this.db.run(
+            'UPDATE jt_tables SET display_order = ?, updated_at = ? WHERE table_id = ?',
+            index,
+            nowIso(),
+            tableId
+          )
+        } else {
+          this.db.run(
+            'UPDATE jt_tables SET display_order = ? WHERE table_id = ?',
+            index,
+            table.tableId
+          )
+        }
+      }
+      this.bumpBaseVersion(baseId)
+    })
+    return this.listTables(baseId)
+  }
+
+  duplicateTable(input: DuplicateTableInput): CatalogTable {
+    this.getBase(input.baseId)
+    const sourceTable = this.getTable(input.baseId, input.sourceTableId)
+    const displayName = assertDisplayName(input.displayName, 'Table display name')
+    if (input.includeRecords !== undefined && typeof input.includeRecords !== 'boolean') {
+      throw new JimoError('INVALID_PAYLOAD', 'includeRecords must be a boolean')
+    }
+    const includeRecords = input.includeRecords === true
+    const newTableId = generateEntityId('tbl')
+    this.db.transaction(() => {
+      const activeTables = this.listTables(input.baseId)
+      const sourceIndex = activeTables.findIndex((table) => table.tableId === sourceTable.tableId)
+      if (sourceIndex < 0) {
+        throw new JimoError('NOT_FOUND', `Table not found: ${input.sourceTableId}`)
+      }
+      const sourceFields = this.listFields(sourceTable.tableId)
+      const fieldIdMap = new Map(
+        sourceFields.map((field) => [field.fieldId, generateEntityId('fld')])
+      )
+      // Validate cross-table relation targets before creating any physical structure so a
+      // trashed target fails cleanly inside this transaction.
+      for (const field of sourceFields) {
+        const config = getRelationConfig(field)
+        if (!config || config.targetTableId === sourceTable.tableId) {
+          continue
+        }
+        let targetTable: CatalogTable
+        try {
+          targetTable = this.getTable(input.baseId, config.targetTableId, {
+            includeDeleted: true
+          })
+        } catch {
+          throw new JimoError(
+            'INVALID_SCHEMA',
+            `Relation target table does not exist: ${config.targetTableId}`,
+            { sourceFieldId: field.fieldId, targetTableId: config.targetTableId }
+          )
+        }
+        if (targetTable.deletedAt !== null) {
+          throw new JimoError(
+            'INVALID_SCHEMA',
+            `Relation target table is in the trash: ${config.targetTableId}`,
+            { sourceFieldId: field.fieldId, targetTableId: config.targetTableId }
+          )
+        }
+      }
+
+      const now = nowIso()
+      const finalOrder = activeTables.map((table) => table.tableId)
+      finalOrder.splice(sourceIndex + 1, 0, newTableId)
+      this.db.run(
+        `INSERT INTO jt_tables
+          (table_id, base_id, display_name, display_order, schema_version, deleted_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, NULL, ?, ?)`,
+        newTableId,
+        input.baseId,
+        displayName,
+        sourceIndex + 1,
+        now,
+        now
+      )
+      createPhysicalTable(this.db, newTableId)
+      for (const [index, tableId] of finalOrder.entries()) {
+        this.db.run(
+          'UPDATE jt_tables SET display_order = ? WHERE table_id = ?',
+          index,
+          tableId
+        )
+      }
+
+      // Stage A/B share pre-generated ids so self-relations can reference fields regardless of
+      // source ordinal. Columns are added before catalog rows; all rows exist before commit.
+      for (const field of sourceFields) {
+        const newFieldId = fieldIdMap.get(field.fieldId)!
+        let definition: FieldDefinition = field.definition
+        const config = getRelationConfig(field)
+        if (config) {
+          const selfRelation = config.targetTableId === sourceTable.tableId
+          const targetTableId = selfRelation ? newTableId : config.targetTableId
+          const labelFieldId = selfRelation
+            ? (fieldIdMap.get(config.labelFieldId) ?? config.labelFieldId)
+            : config.labelFieldId
+          if (selfRelation && !fieldIdMap.has(config.labelFieldId)) {
+            throw new JimoError(
+              'INVALID_SCHEMA',
+              `Relation label field does not exist on source table: ${config.labelFieldId}`,
+              { sourceFieldId: field.fieldId, labelFieldId: config.labelFieldId }
+            )
+          }
+          definition = buildFieldDefinition('relation', {
+            type: 'relation',
+            config: {
+              ...config,
+              targetTableId,
+              labelFieldId
+            },
+            nullable: field.definition.type === 'relation' ? field.definition.nullable : true,
+            defaultValue: null
+          })
+        }
+        addPhysicalFieldColumn(this.db, newTableId, newFieldId, field.fieldType)
+        this.db.run(
+          `INSERT INTO jt_fields
+            (field_id, table_id, base_id, display_name, field_type, ordinal, is_unique, definition_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          newFieldId,
+          newTableId,
+          input.baseId,
+          field.displayName,
+          field.fieldType,
+          field.ordinal,
+          field.unique ? 1 : 0,
+          serializeFieldDefinition(definition),
+          now,
+          now
+        )
+        if (field.unique) {
+          createUniqueFieldIndex(this.db, newTableId, newFieldId)
+        }
+      }
+
+      const sourceViews = this.db.all<{
+        view_id: string
+        display_name: string
+        display_order: number | bigint
+        is_default: number | bigint
+        config_json: string
+      }>(
+        `SELECT view_id, display_name, display_order, is_default, config_json
+         FROM jt_views
+         WHERE base_id = ? AND table_id = ?
+         ORDER BY display_order ASC, created_at ASC`,
+        input.baseId,
+        sourceTable.tableId
+      )
+      for (const view of sourceViews) {
+        let parsedConfig: unknown
+        try {
+          parsedConfig = JSON.parse(view.config_json)
+        } catch {
+          throw new JimoError('INVALID_SCHEMA', `Stored view config is corrupt: ${view.view_id}`)
+        }
+        if (parsedConfig === null || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) {
+          throw new JimoError('INVALID_SCHEMA', `Stored view config is corrupt: ${view.view_id}`)
+        }
+        const remapped = remapNamedViewConfigFieldIds(
+          parsedConfig as NamedViewConfig,
+          fieldIdMap
+        )
+        this.db.run(
+          `INSERT INTO jt_views
+            (view_id, base_id, table_id, display_name, display_order, is_default, config_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          generateEntityId('view'),
+          input.baseId,
+          newTableId,
+          view.display_name,
+          Number(view.display_order),
+          Number(view.is_default) === 1 ? 1 : 0,
+          JSON.stringify(remapped),
+          now,
+          now
+        )
+      }
+
+      if (includeRecords) {
+        const sourcePhysical = quoteSqliteIdentifier(toPhysicalTableName(sourceTable.tableId))
+        const rows = this.db.all<Record<string, SyncDatabaseValue>>(
+          `SELECT * FROM ${sourcePhysical}
+           WHERE "_deleted_at" IS NULL
+           ORDER BY "_created_at" ASC, "_id" ASC`
+        )
+        const recordIdMap = new Map(
+          rows.map((row) => [String(row._id), generateEntityId('rec')])
+        )
+        const newPhysical = quoteSqliteIdentifier(toPhysicalTableName(newTableId))
+        const sourceColumns = sourceFields.map((field) =>
+          toPhysicalColumnName(field.fieldId)
+        )
+        const targetColumns = sourceFields.map((field) =>
+          toPhysicalColumnName(fieldIdMap.get(field.fieldId)!)
+        )
+        const insertColumns = [
+          '"_id"',
+          '"_version"',
+          '"_created_at"',
+          '"_updated_at"',
+          '"_deleted_at"',
+          ...targetColumns.map((column) => quoteSqliteIdentifier(column))
+        ]
+        const placeholders = insertColumns.map(() => '?').join(', ')
+        const selfRelationFields = sourceFields
+          .map((field, index) => ({ field, index }))
+          .filter(({ field }) => {
+            const config = getRelationConfig(field)
+            return config?.targetTableId === sourceTable.tableId
+          })
+        for (const row of rows) {
+          const oldId = String(row._id)
+          const newId = recordIdMap.get(oldId)
+          if (!newId) {
+            throw new JimoError('STORAGE_ERROR', `Missing copied record id for ${oldId}`)
+          }
+          const values: SyncDatabaseValue[] = [newId, 1, now, now, null]
+          for (const sourceColumn of sourceColumns) {
+            values.push(row[sourceColumn] ?? null)
+          }
+          for (const { field, index } of selfRelationFields) {
+            const config = getRelationConfig(field)
+            if (!config) {
+              continue
+            }
+            const columnIndex = index
+            const raw = values[5 + columnIndex]
+            if (raw === null || raw === undefined) {
+              values[5 + columnIndex] = null
+              continue
+            }
+            if (config.cardinality === 'SINGLE') {
+              values[5 + columnIndex] = recordIdMap.get(String(raw)) ?? null
+              continue
+            }
+            let parsed: unknown
+            try {
+              parsed = JSON.parse(String(raw))
+            } catch {
+              values[5 + columnIndex] = null
+              continue
+            }
+            if (!Array.isArray(parsed)) {
+              values[5 + columnIndex] = null
+              continue
+            }
+            const mapped: string[] = []
+            for (const item of parsed) {
+              if (typeof item !== 'string') {
+                continue
+              }
+              const mappedId = recordIdMap.get(item)
+              if (mappedId && !mapped.includes(mappedId)) {
+                mapped.push(mappedId)
+              }
+            }
+            values[5 + columnIndex] = JSON.stringify(mapped)
+          }
+          try {
+            this.db.run(
+              `INSERT INTO ${newPhysical} (${insertColumns.join(', ')}) VALUES (${placeholders})`,
+              ...values
+            )
+          } catch (error) {
+            mapSqliteConstraintError(error, `Duplicate record ${oldId}`)
+          }
+        }
+      }
+
+      this.bumpBaseVersion(input.baseId)
+    })
+    return this.getTable(input.baseId, newTableId)
   }
 
   softDeleteTable(baseId: string, tableId: string): void {

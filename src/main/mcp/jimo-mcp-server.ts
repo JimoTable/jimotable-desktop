@@ -220,6 +220,55 @@ export function createJimoMcpServer(
   )
 
   registerTool(
+    'jimo_reorder_table',
+    {
+      description: 'Move a table to a new position among active tables in a base.',
+      inputSchema: {
+        baseId: z.string().min(1),
+        tableId: z.string().min(1),
+        targetOrder: z.number().int().min(0).describe('Zero-based target position (clamped to the end)')
+      }
+    },
+    async (args) => {
+      const { baseId, tableId, targetOrder } = args as {
+        baseId: string
+        tableId: string
+        targetOrder: number
+      }
+      return execute(() => api.reorderTable(baseId, tableId, targetOrder))
+    }
+  )
+
+  registerTool(
+    'jimo_duplicate_table',
+    {
+      description: 'Duplicate a table, its fields, named views, and optionally its records.',
+      inputSchema: {
+        baseId: z.string().min(1),
+        sourceTableId: z.string().min(1),
+        displayName: z.string().min(1).max(120),
+        includeRecords: z.boolean().optional().describe('Also copy existing non-deleted records')
+      }
+    },
+    async (args) => {
+      const { baseId, sourceTableId, displayName, includeRecords } = args as {
+        baseId: string
+        sourceTableId: string
+        displayName: string
+        includeRecords?: boolean
+      }
+      return execute(() =>
+        api.duplicateTable({
+          baseId,
+          sourceTableId,
+          displayName,
+          ...(includeRecords === undefined ? {} : { includeRecords })
+        })
+      )
+    }
+  )
+
+  registerTool(
     'jimo_delete_table',
     {
       description: 'Soft delete a table, or permanently purge it with purge=true.',
@@ -411,6 +460,35 @@ export function createJimoMcpServer(
         recordId: string
       }
       return execute(() => api.getRecord(baseId, tableId, recordId))
+    }
+  )
+
+  registerTool(
+    'jimo_list_record_backlinks',
+    {
+      description: 'List records in other fields or tables that reference this record.',
+      inputSchema: {
+        baseId: z.string().min(1),
+        tableId: z.string().min(1),
+        recordId: z.string().min(1),
+        limitPerField: z.number().int().min(1).max(100).optional().describe('Maximum source records per relation field')
+      }
+    },
+    async (args) => {
+      const { baseId, tableId, recordId, limitPerField } = args as {
+        baseId: string
+        tableId: string
+        recordId: string
+        limitPerField?: number
+      }
+      return execute(() =>
+        api.listRecordBacklinks(
+          baseId,
+          tableId,
+          recordId,
+          limitPerField === undefined ? undefined : { limitPerField }
+        )
+      )
     }
   )
 

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
 import type { CatalogTable } from '@shared/catalog/catalog-types'
 import type { WorkspaceModule } from '../stores/workspace-store'
@@ -48,9 +48,54 @@ function statusSnapshot(overrides: Partial<RuntimeStatusSnapshot> = {}): Runtime
   }
 }
 
+const DropdownStub = defineComponent({
+  name: 'ADropdown',
+  emits: ['select'],
+  setup(_, { slots }) {
+    return () =>
+      h('div', { class: 'dropdown-stub' }, [slots.default?.(), slots.content?.()])
+  },
+})
+
+const DoptionStub = defineComponent({
+  name: 'ADoption',
+  props: { value: { type: String, default: '' }, disabled: Boolean },
+  setup(props, { slots }) {
+    return () =>
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'doption-stub',
+          'data-value': props.value,
+          disabled: props.disabled,
+        },
+        slots.default?.()
+      )
+  },
+})
+
+const InputStub = defineComponent({
+  name: 'AInput',
+  props: { modelValue: { type: String, default: '' } },
+  emits: ['update:modelValue'],
+  setup(props, { emit }) {
+    return () =>
+      h('input', {
+        class: 'stub-input',
+        value: props.modelValue,
+        onInput: (event: Event) =>
+          emit('update:modelValue', (event.target as HTMLInputElement).value),
+      })
+  },
+})
+
 const components = {
   'a-tooltip': SlotStub,
   'a-popover': SlotStub,
+  'a-dropdown': DropdownStub,
+  'a-doption': DoptionStub,
+  'a-input': InputStub,
 }
 
 function mountSidebar(
@@ -356,6 +401,122 @@ describe('BaseSidebar single active indicator', () => {
     const row = wrapper.find('.table-row')
     expect(row.attributes('data-current')).toBe('true')
     expect(row.attributes('aria-current')).toBe('page')
+    wrapper.unmount()
+  })
+})
+
+
+describe('BaseSidebar table drag reorder and menu actions', () => {
+  const now = '2026-01-01T00:00:00.000Z'
+  function makeTables(): CatalogTable[] {
+    return ['A', 'B', 'C'].map((name, index) => ({
+      tableId: `tbl_${name.toLowerCase()}`,
+      baseId: 'base_1',
+      displayName: name,
+      displayOrder: index,
+      schemaVersion: 1,
+      deletedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    }))
+  }
+
+  it('drags tables above or below siblings with drop indicators', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 30,
+      top: 0,
+      left: 0,
+      right: 200,
+      bottom: 30,
+      toJSON: () => ({}),
+    } as DOMRect)
+    const reorderTable = vi.fn()
+    const tables = makeTables()
+    const wrapper = mountSidebar(
+      { tables, activeTableId: tables[0]?.tableId },
+      { onReorderTable: reorderTable }
+    )
+    const rows = wrapper.findAll('.table-row')
+    expect(rows[0]?.attributes('draggable')).toBe('true')
+
+    await rows[0]?.trigger('dragstart')
+    expect(rows[0]?.classes()).toContain('dragging')
+    await rows[2]?.trigger('dragover', { clientY: 25 })
+    expect(rows[2]?.classes()).toContain('drop-after')
+    await rows[2]?.trigger('drop')
+    expect(reorderTable).toHaveBeenCalledWith({
+      tableId: 'tbl_a',
+      targetOrder: 2,
+    })
+
+    await rows[2]?.trigger('dragstart')
+    await rows[0]?.trigger('dragover', { clientY: 5 })
+    expect(rows[0]?.classes()).toContain('drop-before')
+    await rows[0]?.trigger('drop')
+    expect(reorderTable).toHaveBeenLastCalledWith({
+      tableId: 'tbl_c',
+      targetOrder: 0,
+    })
+    vi.restoreAllMocks()
+    wrapper.unmount()
+  })
+
+  it('disables dragging while the table search filter is active', async () => {
+    const reorderTable = vi.fn()
+    const tables = makeTables()
+    const wrapper = mountSidebar(
+      { tables, activeTableId: tables[0]?.tableId },
+      { onReorderTable: reorderTable }
+    )
+    const input = wrapper.find('.table-search')
+    await input.setValue('B')
+    await nextTick()
+    const rows = wrapper.findAll('.table-row')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.attributes('draggable')).toBe('false')
+    await rows[0]?.trigger('dragstart')
+    await rows[0]?.trigger('dragover', { clientY: 10 })
+    await rows[0]?.trigger('drop')
+    expect(reorderTable).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('offers move up, move down and duplicate actions with boundary guards', async () => {
+    const reorderTable = vi.fn()
+    const duplicateTable = vi.fn()
+    const tables = makeTables()
+    const wrapper = mountSidebar(
+      { tables, activeTableId: tables[0]?.tableId },
+      { onReorderTable: reorderTable, onDuplicateTable: duplicateTable }
+    )
+    const rows = wrapper.findAll('.table-row')
+    const dropdowns = wrapper.findAllComponents({ name: 'ADropdown' })
+    const firstMenu = dropdowns[1]!
+    expect(rows[0]!.find('[data-value="move-up"]').attributes('disabled')).toBeDefined()
+    expect(rows[0]!.find('[data-value="move-down"]').attributes('disabled')).toBeUndefined()
+
+    firstMenu.vm.$emit('select', 'move-down')
+    await nextTick()
+    expect(reorderTable).toHaveBeenLastCalledWith({
+      tableId: 'tbl_a',
+      targetOrder: 1,
+    })
+    firstMenu.vm.$emit('select', 'duplicate')
+    await nextTick()
+    expect(duplicateTable).toHaveBeenCalledWith(tables[0])
+
+    const lastMenu = dropdowns[3]!
+    expect(rows[2]!.find('[data-value="move-up"]').attributes('disabled')).toBeUndefined()
+    expect(rows[2]!.find('[data-value="move-down"]').attributes('disabled')).toBeDefined()
+    lastMenu.vm.$emit('select', 'move-up')
+    await nextTick()
+    expect(reorderTable).toHaveBeenLastCalledWith({
+      tableId: 'tbl_c',
+      targetOrder: 1,
+    })
     wrapper.unmount()
   })
 })

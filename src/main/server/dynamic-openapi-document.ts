@@ -260,6 +260,59 @@ export async function buildDynamicOpenApiDocument(
       const fieldList = snapshot.fieldsByTableId[table.tableId] ?? []
       tableSchemas[table.tableId] = tableRecordSchema(fieldList, table.displayName)
       const tableBasePath = `/api/v1/bases/${base.baseId}/tables/${table.tableId}`
+      paths[`${tableBasePath}/order`] = {
+        patch: {
+          operationId: `reorderTable_${table.tableId}`,
+          summary: `Move ${table.displayName} to a new table position`,
+          parameters: [{ name: 'targetOrder', in: 'query', required: false, schema: { type: 'integer', minimum: 0 } }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['targetOrder'],
+                  properties: { targetOrder: { type: 'integer', minimum: 0 } }
+                }
+              }
+            }
+          },
+          responses: {
+            '200': {
+              description: 'Reordered tables',
+              content: {
+                'application/json': {
+                  schema: { type: 'array', items: { $ref: '#/components/schemas/CatalogTable' } }
+                }
+              }
+            }
+          }
+        }
+      }
+      paths[`${tableBasePath}/duplicate`] = {
+        post: {
+          operationId: `duplicateTable_${table.tableId}`,
+          summary: `Duplicate ${table.displayName}`,
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['displayName'],
+                  properties: {
+                    displayName: { type: 'string', minLength: 1, maxLength: 120 },
+                    includeRecords: { type: 'boolean' }
+                  }
+                }
+              }
+            }
+          },
+          responses: {
+            '200': jsonResponse('Created table', '#/components/schemas/CatalogTable')
+          }
+        }
+      }
       paths[`${tableBasePath}/tabular/import`] = {
         post: {
           operationId: `importTabular_${table.tableId}`,
@@ -411,6 +464,27 @@ export async function buildDynamicOpenApiDocument(
               `${table.displayName} record`,
               `#/components/schemas/${table.tableId}`
             )
+          }
+        }
+      }
+      paths[`${tableBasePath}/records/{recordId}/backlinks`] = {
+        get: {
+          operationId: `listRecordBacklinks_${table.tableId}`,
+          summary: `List records referencing a ${table.displayName} record`,
+          parameters: [
+            { name: 'recordId', in: 'path', required: true, schema: { type: 'string' } },
+            {
+              name: 'limitPerField',
+              in: 'query',
+              required: false,
+              schema: { type: 'integer', minimum: 1, maximum: 100 }
+            }
+          ],
+          responses: {
+            '200': {
+              description: 'Backlink groups',
+              content: { 'application/json': { schema: { type: 'array', items: { type: 'object' } } } }
+            }
           }
         }
       }

@@ -140,7 +140,9 @@ const { fakeApi } = vi.hoisted(() => ({
     emptyBaseTrash: vi.fn(),
     createField: vi.fn(),
     updateField: vi.fn(),
-    deleteField: vi.fn()
+    deleteField: vi.fn(),
+    reorderTable: vi.fn(),
+    duplicateTable: vi.fn()
   }
 }))
 
@@ -3974,4 +3976,83 @@ describe('records store batch operations and selection UX', () => {
     })
   })
 
+})
+
+
+describe('workspace table reorder and duplicate store flows', () => {
+  function makeTables(): CatalogTable[] {
+    return ['A', 'B', 'C'].map((name, index) => ({
+      ...table,
+      tableId: `tbl_${name.toLowerCase()}`,
+      displayName: name,
+      displayOrder: index
+    }))
+  }
+
+  it('optimistically reorders tables, guards single-flight and rolls back on failure', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.initialize()
+    const tables = makeTables()
+    workspace.schema = { ...schema, tables, fieldsByTableId: {} }
+    workspace.activeTableId = tables[0]!.tableId
+    const pending = deferred<CatalogTable[]>()
+    fakeApi.reorderTable.mockReturnValueOnce(pending.promise)
+
+    const reorderPromise = workspace.reorderTable(tables[0]!.tableId, 2)
+    expect(workspace.tables.map((candidate) => candidate.tableId)).toEqual([
+      tables[1]!.tableId,
+      tables[2]!.tableId,
+      tables[0]!.tableId
+    ])
+    expect(workspace.tables.map((candidate) => candidate.displayOrder)).toEqual([0, 1, 2])
+    expect(await workspace.reorderTable(tables[1]!.tableId, 0)).toBe(false)
+    expect(fakeApi.reorderTable).toHaveBeenCalledTimes(1)
+
+    pending.reject(new Error('reorder failed'))
+    expect(await reorderPromise).toBe(false)
+    expect(workspace.tables.map((candidate) => candidate.tableId)).toEqual([
+      tables[0]!.tableId,
+      tables[1]!.tableId,
+      tables[2]!.tableId
+    ])
+    expect(workspace.error).toContain('reorder failed')
+
+    fakeApi.reorderTable.mockResolvedValue([
+      { ...tables[1]!, displayOrder: 0 },
+      { ...tables[0]!, displayOrder: 1 },
+      { ...tables[2]!, displayOrder: 2 }
+    ])
+    expect(await workspace.reorderTable(tables[0]!.tableId, 1)).toBe(true)
+    expect(workspace.tables.map((candidate) => candidate.tableId)).toEqual([
+      tables[1]!.tableId,
+      tables[0]!.tableId,
+      tables[2]!.tableId
+    ])
+    expect(await workspace.reorderTable(tables[0]!.tableId, -1)).toBe(false)
+  })
+
+  it('duplicates a table, reloads the schema and selects the copy', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.initialize()
+    const copy = { ...table, tableId: 'tbl_copy', displayName: '任务 副本', displayOrder: 1 }
+    fakeApi.duplicateTable.mockResolvedValue(copy)
+    fakeApi.getBaseSchema.mockResolvedValue({ ...schema, tables: [table, copy] })
+    const result = await workspace.duplicateTable(table.tableId, '任务 副本', false)
+    expect(result).toMatchObject({ tableId: 'tbl_copy', displayName: '任务 副本' })
+    expect(fakeApi.duplicateTable).toHaveBeenCalledWith({
+      baseId: base.baseId,
+      sourceTableId: table.tableId,
+      displayName: '任务 副本',
+      includeRecords: false
+    })
+    expect(workspace.activeTableId).toBe('tbl_copy')
+    expect(workspace.tables.map((candidate) => candidate.tableId)).toEqual([
+      table.tableId,
+      'tbl_copy'
+    ])
+
+    fakeApi.duplicateTable.mockRejectedValueOnce(new Error('duplicate failed'))
+    expect(await workspace.duplicateTable(table.tableId, '失败副本')).toBeNull()
+    expect(workspace.error).toContain('duplicate failed')
+  })
 })

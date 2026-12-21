@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-16
+
+### Added
+- Cross-table relation navigation and backlinks: `listRecordBacklinks` across the shared contract, table engine, core runtime, RPC bridge, REST (`GET .../records/:recordId/backlinks`), MCP (`jimo_list_record_backlinks`), HTTP transport, and renderer. Inbound SINGLE/MULTIPLE and self relations are grouped by source table and field with readable labels, truncation counts, soft-deleted exclusion, and `limitPerField` (1–100, default 20).
+- Relational inspector navigation: DataGrid relation chips and RecordDrawer relation chips now navigate to linked records; the inspector keeps a 20-entry breadcrumb navigation stack with `← 返回` and clears it on Base switch, while dirty drafts are guarded by a discard confirmation dialog. Cross-page or filtered target records load through a fallback `getRecord` path with silent sync/save support and a clear deleted-record notice with back action.
+- RecordDrawer bottom "被引用记录（Backlinks）" section with grouped source labels, counts, truncation hints, clickable source records, and silent refresh after save or external sync.
+- Table reorder and duplicate: `reorderTable` / `duplicateTable` across the engine, runtime, RPC bridge, REST (`PATCH .../tables/:tableId/order`, `POST .../tables/:tableId/duplicate`), MCP (`jimo_reorder_table`, `jimo_duplicate_table`), and renderer transport. Duplication copies all 14 field families, unique indexes, self-relations, named views (recursively remapped field ids without writing legacy density), and optionally records with fresh ids and remapped self-relation values inside one atomic transaction.
+- Sidebar table management: drag-and-drop reordering with before/after drop indicators (disabled while searching), move-up/move-down/duplicate table menu actions with boundary guards, and a prefilled duplicate-table dialog with inline validation and optional record copying that switches to the new table.
+
+### Fixed
+- Relation field nullability and labels are preserved through duplicates, and cross-table duplication rejects relation targets in the trash (`INVALID_SCHEMA`) with full catalog/physical rollback.
+- Named view filter trees, sorts, groups, hidden columns, widths, summaries, explicit field order, and frozen-column settings are safely remapped when duplicating tables.
+
 ## [0.1.4] - 2026-12-16
 
 ### Added

@@ -10,6 +10,7 @@ import {
   type CatalogField,
   type CatalogTable,
   type NamedView,
+  type RecordBacklinkGroup,
   type TabularFormat,
   type TabularImportPreview,
   type TabularImportRequest,
@@ -29,7 +30,9 @@ import type {
   CreateBaseInput,
   CreateFieldInput,
   CreateTableInput,
+  DuplicateTableInput,
   ExportTabularInput,
+  ListRecordBacklinksOptions,
   ExportTabularOutput,
   JimoBackendApi,
   SaveViewInput,
@@ -597,6 +600,26 @@ export class BackendCore implements JimoBackendApi {
     return table
   }
 
+  async reorderTable(
+    baseId: string,
+    tableId: string,
+    targetOrder: number
+  ): Promise<CatalogTable[]> {
+    const tables = await this.engine.reorderTable(baseId, tableId, targetOrder)
+    this.workspaceChanges.emit({ scope: 'catalog', baseId })
+    return tables
+  }
+
+  async duplicateTable(input: DuplicateTableInput): Promise<CatalogTable> {
+    const table = await this.engine.duplicateTable(input)
+    this.workspaceChanges.emit({
+      scope: 'catalog',
+      baseId: input.baseId,
+      tableId: table.tableId
+    })
+    return table
+  }
+
   async softDeleteTable(baseId: string, tableId: string): Promise<void> {
     await this.engine.softDeleteTable(baseId, tableId)
     this.workspaceChanges.emit({ scope: 'catalog', baseId, tableId })
@@ -670,6 +693,15 @@ export class BackendCore implements JimoBackendApi {
 
   async getRecord(baseId: string, tableId: string, recordId: string): Promise<DataRecord> {
     return this.engine.getRecord(baseId, tableId, recordId)
+  }
+
+  async listRecordBacklinks(
+    baseId: string,
+    tableId: string,
+    recordId: string,
+    options?: ListRecordBacklinksOptions
+  ): Promise<RecordBacklinkGroup[]> {
+    return this.engine.listRecordBacklinks(baseId, tableId, recordId, options)
   }
 
   async commitChangeSet(

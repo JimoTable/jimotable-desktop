@@ -44,7 +44,10 @@ describe('backend RPC bridge', () => {
     expect(JIMO_BACKEND_RPC_METHODS).toContain('getRuntimeStatus')
     expect(JIMO_BACKEND_RPC_METHODS).toContain('readAttachmentBytes')
     expect(JIMO_BACKEND_RPC_METHODS).toContain('diagnoseMcpSetup')
-    expect(JIMO_BACKEND_RPC_METHODS.length).toBe(35)
+    expect(JIMO_BACKEND_RPC_METHODS).toContain('listRecordBacklinks')
+    expect(JIMO_BACKEND_RPC_METHODS).toContain('reorderTable')
+    expect(JIMO_BACKEND_RPC_METHODS).toContain('duplicateTable')
+    expect(JIMO_BACKEND_RPC_METHODS.length).toBe(38)
   })
 
   it('dispatches methods against BackendCore', async () => {

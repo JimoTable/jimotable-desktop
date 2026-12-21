@@ -90,6 +90,8 @@ export const useRecordsStore = defineStore('records', () => {
   const savingViewCount = ref(0)
   const savingView = computed(() => savingViewCount.value > 0)
   const lastSavedAt = ref<string | null>(null)
+  /** Monotonic counter of same-base record-change events for backlink/observer refreshes. */
+  const recordChangeGeneration = ref(0)
   const lastSyncedAt = ref<string | null>(null)
   const lastSyncedOrigin = ref<WorkspaceChangeOrigin | null>(null)
   const error = ref<string | null>(null)
@@ -445,6 +447,10 @@ export const useRecordsStore = defineStore('records', () => {
   }
 
   /** External refresh marker consumed by StatusBar; local saves clear it. */
+  function bumpRecordChangeGeneration(): void {
+    recordChangeGeneration.value += 1
+  }
+
   function markSynced(origin: WorkspaceChangeOrigin, at: string = new Date().toISOString()): void {
     if (origin === 'ui') {
       return
@@ -870,12 +876,18 @@ export const useRecordsStore = defineStore('records', () => {
   async function updateRecordFields(
     recordId: string,
     fields: Record<string, unknown>,
-    options: { expectedVersion?: number } = {}
+    options: {
+      expectedVersion?: number
+      fallbackRecord?: DataRecord | null
+      onCommitted?: (record: DataRecord) => void
+    } = {}
   ): Promise<boolean> {
     if (!workspace.activeBaseId || !workspace.activeTableId) {
       return false
     }
-    const current = records.value.find((record) => record.id === recordId)
+    const current =
+      records.value.find((record) => record.id === recordId) ??
+      (options.fallbackRecord?.id === recordId ? options.fallbackRecord : null)
     if (!current) {
       return false
     }
@@ -986,6 +998,7 @@ export const useRecordsStore = defineStore('records', () => {
               : incoming
           }
         })
+        options.onCommitted?.(updated)
       }
       invalidateRecordRequests()
       if (shouldReload) {
@@ -1748,6 +1761,7 @@ export const useRecordsStore = defineStore('records', () => {
     savingView,
     savingViewCount,
     lastSavedAt,
+    recordChangeGeneration,
     lastSyncedAt,
     lastSyncedOrigin,
     error,
@@ -1766,6 +1780,7 @@ export const useRecordsStore = defineStore('records', () => {
     isActiveViewDirty,
     loadRecords,
     loadViews,
+    bumpRecordChangeGeneration,
     markSynced,
     clearSynced,
     loadForActiveTable,

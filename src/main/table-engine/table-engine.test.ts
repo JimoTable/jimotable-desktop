@@ -10,6 +10,7 @@ import {
   type ColumnSummaryOp,
   type FieldDefinition,
   type FieldType,
+  type NamedViewConfig,
   type SelectOptionDefinition
 } from '@shared/catalog/catalog-types'
 import type { JimoErrorCode } from '@shared/errors/jimo-error'
@@ -3676,5 +3677,623 @@ describe('TableEngine frozen columns and view-backed queries', () => {
         'INVALID_PAYLOAD'
       )
     }
+  })
+})
+
+
+describe('TableEngine record backlinks', () => {
+  it('groups SINGLE and MULTIPLE inbound relations with labels, limits and self relations', async () => {
+    const engine = createEngine()
+    const fx = await createRelationFixture(engine, 'SET_NULL', 'SINGLE')
+    const multiRelation = await addField(engine, fx, 'Many targets', 'relation', {
+      definition: relationDefinition(fx.target.tableId, fx.labelField.fieldId, 'SET_NULL', 'MULTIPLE')
+    })
+    const alice = await createRecord(engine, fx.target, { [fx.labelField.fieldId]: 'Alice' })
+    const bob = await createRecord(engine, fx.target, { [fx.labelField.fieldId]: 'Bob' })
+    const first = await createRecord(engine, fx, {
+      [fx.titleField.fieldId]: '一',
+      [fx.relationField.fieldId]: alice.id
+    })
+    const second = await createRecord(engine, fx, {
+      [fx.titleField.fieldId]: '二',
+      [fx.relationField.fieldId]: alice.id,
+      [multiRelation.fieldId]: [alice.id]
+    })
+    await createRecord(engine, fx, {
+      [fx.titleField.fieldId]: '三',
+      [fx.relationField.fieldId]: bob.id,
+      [multiRelation.fieldId]: [alice.id, bob.id]
+    })
+    const removed = await createRecord(engine, fx, {
+      [fx.titleField.fieldId]: '已删除',
+      [fx.relationField.fieldId]: alice.id
+    })
+    await engine.commitChangeSet(fx.baseId, fx.tableId, {
+      operations: [{ kind: 'DELETE', recordId: removed.id }]
+    })
+
+    const groups = await engine.listRecordBacklinks(fx.baseId, fx.target.tableId, alice.id, {
+      limitPerField: 1
+    })
+    expect(groups).toHaveLength(2)
+    expect(groups[0]).toMatchObject({
+      sourceTableId: fx.tableId,
+      sourceTableName: 'Sources',
+      sourceFieldId: fx.relationField.fieldId,
+      sourceFieldName: 'Target',
+      totalCount: 2
+    })
+    expect(groups[0]?.records).toHaveLength(1)
+    expect(['一', '二']).toContain(groups[0]?.records[0]?.label)
+    expect(groups[1]).toMatchObject({
+      sourceTableId: fx.tableId,
+      sourceFieldId: multiRelation.fieldId,
+      sourceFieldName: 'Many targets',
+      totalCount: 2
+    })
+    expect(groups[1]?.records).toHaveLength(1)
+
+    const all = await engine.listRecordBacklinks(fx.baseId, fx.target.tableId, bob.id)
+    expect(all).toHaveLength(2)
+    expect(all[0]?.totalCount).toBe(1)
+    expect(all[1]?.totalCount).toBe(1)
+
+    const selfTable = await engine.createTable({ baseId: fx.baseId, displayName: 'Nodes' })
+    const title = await engine.createField({
+      baseId: fx.baseId,
+      tableId: selfTable.tableId,
+      displayName: 'Title',
+      fieldType: 'short_text',
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    })
+    const parent = await engine.createField({
+      baseId: fx.baseId,
+      tableId: selfTable.tableId,
+      displayName: 'Parent',
+      fieldType: 'relation',
+      definition: relationDefinition(selfTable.tableId, title.fieldId, 'SET_NULL')
+    })
+    const root = await createRecord(
+      engine,
+      { baseId: fx.baseId, tableId: selfTable.tableId },
+      { [title.fieldId]: 'Root' }
+    )
+    const child = await createRecord(
+      engine,
+      { baseId: fx.baseId, tableId: selfTable.tableId },
+      { [title.fieldId]: 'Child', [parent.fieldId]: root.id }
+    )
+    const rootGroups = await engine.listRecordBacklinks(fx.baseId, selfTable.tableId, root.id)
+    expect(rootGroups).toEqual([
+      {
+        sourceTableId: selfTable.tableId,
+        sourceTableName: 'Nodes',
+        sourceFieldId: parent.fieldId,
+        sourceFieldName: 'Parent',
+        totalCount: 1,
+        records: [
+          expect.objectContaining({ recordId: child.id, label: 'Child' })
+        ]
+      }
+    ])
+
+    const selectTable = await engine.createTable({ baseId: fx.baseId, displayName: 'Status rows' })
+    const status = await engine.createField({
+      baseId: fx.baseId,
+      tableId: selectTable.tableId,
+      displayName: 'Status',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: { options: [{ key: 'todo', label: '待处理', color: 'blue' }] },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const statusTarget = await engine.createField({
+      baseId: fx.baseId,
+      tableId: selectTable.tableId,
+      displayName: 'Target',
+      fieldType: 'relation',
+      definition: relationDefinition(fx.target.tableId, fx.labelField.fieldId, 'SET_NULL')
+    })
+    await createRecord(
+      engine,
+      { baseId: fx.baseId, tableId: selectTable.tableId },
+      { [status.fieldId]: 'todo', [statusTarget.fieldId]: alice.id }
+    )
+    const selectGroups = await engine.listRecordBacklinks(fx.baseId, fx.target.tableId, alice.id)
+    const selectGroup = selectGroups.find((group) => group.sourceTableId === selectTable.tableId)
+    expect(selectGroup?.records[0]?.label).toBe('待处理')
+
+    // Soft-deleted source tables disappear; the target record itself must still exist.
+    await engine.softDeleteTable(fx.baseId, fx.tableId)
+    const afterSourceTrash = await engine.listRecordBacklinks(fx.baseId, fx.target.tableId, alice.id)
+    expect(afterSourceTrash.some((group) => group.sourceTableId === fx.tableId)).toBe(false)
+
+    await engine.commitChangeSet(fx.baseId, fx.target.tableId, {
+      operations: [{ kind: 'DELETE', recordId: bob.id }]
+    })
+    await expect(
+      engine.listRecordBacklinks(fx.baseId, fx.target.tableId, bob.id)
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await expect(
+      engine.listRecordBacklinks(fx.baseId, fx.target.tableId, alice.id, { limitPerField: 0 })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    await expect(
+      engine.listRecordBacklinks(fx.baseId, fx.target.tableId, alice.id, { limitPerField: 101 })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    await expect(
+      engine.listRecordBacklinks(fx.baseId, fx.target.tableId, alice.id, { limitPerField: 1.5 })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    expect(first.id).not.toBe(second.id)
+  })
+
+  it('keeps SQL and JSON special characters bound as values', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'SQL safety' })
+    const targetTable = await engine.createTable({ baseId: base.baseId, displayName: 'Targets' })
+    const label = await engine.createField({
+      baseId: base.baseId,
+      tableId: targetTable.tableId,
+      displayName: 'Label',
+      fieldType: 'short_text',
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    })
+    const target = await createRecord(
+      engine,
+      { baseId: base.baseId, tableId: targetTable.tableId },
+      { [label.fieldId]: "O'Reilly \"quoted\"" }
+    )
+    await expect(
+      engine.listRecordBacklinks(base.baseId, targetTable.tableId, "rec_1' OR '1'='1")
+    ).rejects.toMatchObject({ code: 'INVALID_IDENTIFIER' })
+    const sourceTable = await engine.createTable({ baseId: base.baseId, displayName: 'Sources' })
+    const title = await engine.createField({
+      baseId: base.baseId,
+      tableId: sourceTable.tableId,
+      displayName: 'Title',
+      fieldType: 'short_text',
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    })
+    const rel = await engine.createField({
+      baseId: base.baseId,
+      tableId: sourceTable.tableId,
+      displayName: 'Target',
+      fieldType: 'relation',
+      definition: relationDefinition(targetTable.tableId, label.fieldId, 'SET_NULL', 'MULTIPLE')
+    })
+    await createRecord(
+      engine,
+      { baseId: base.baseId, tableId: sourceTable.tableId },
+      { [title.fieldId]: "x'); DROP TABLE jt_tables; --", [rel.fieldId]: [target.id] }
+    )
+    const groups = await engine.listRecordBacklinks(base.baseId, targetTable.tableId, target.id)
+    expect(groups[0]?.records[0]?.label).toBe("x'); DROP TABLE jt_tables; --")
+    await expect(engine.listBases()).resolves.toHaveLength(1)
+  })
+})
+
+describe('TableEngine table reorder and duplicate', () => {
+  it('reorders active tables contiguously and clamps target order', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'Ordering' })
+    const a = await engine.createTable({ baseId: base.baseId, displayName: 'A' })
+    const b = await engine.createTable({ baseId: base.baseId, displayName: 'B' })
+    const c = await engine.createTable({ baseId: base.baseId, displayName: 'C' })
+    const d = await engine.createTable({ baseId: base.baseId, displayName: 'D' })
+
+    const first = await engine.reorderTable(base.baseId, d.tableId, 1)
+    expect(first.map((table) => table.displayName)).toEqual(['A', 'D', 'B', 'C'])
+    expect(first.map((table) => table.displayOrder)).toEqual([0, 1, 2, 3])
+
+    const clamped = await engine.reorderTable(base.baseId, a.tableId, 99)
+    expect(clamped.map((table) => table.displayName)).toEqual(['D', 'B', 'C', 'A'])
+
+    await engine.softDeleteTable(base.baseId, b.tableId)
+    const afterTrash = await engine.reorderTable(base.baseId, c.tableId, 0)
+    expect(afterTrash.map((table) => table.displayName)).toEqual(['C', 'D', 'A'])
+    expect(afterTrash.map((table) => table.displayOrder)).toEqual([0, 1, 2])
+    const deleted = await engine.catalog.getTable(base.baseId, b.tableId, { includeDeleted: true })
+    expect(deleted.displayOrder).toBe(1)
+    expect((await engine.getBaseSchema(base.baseId)).base.schemaVersion).toBeGreaterThan(1)
+
+    await expect(engine.reorderTable(base.baseId, d.tableId, -1)).rejects.toMatchObject({
+      code: 'INVALID_PAYLOAD'
+    })
+    await expect(engine.reorderTable(base.baseId, d.tableId, 1.5)).rejects.toMatchObject({
+      code: 'INVALID_PAYLOAD'
+    })
+    await expect(engine.reorderTable(base.baseId, b.tableId, 0)).rejects.toMatchObject({
+      code: 'NOT_FOUND'
+    })
+  })
+
+  it('duplicates all field families, unique indexes, self relations, views and records', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'Duplicate' })
+    const targetTable = await engine.createTable({ baseId: base.baseId, displayName: 'Targets' })
+    const targetLabel = await engine.createField({
+      baseId: base.baseId,
+      tableId: targetTable.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text',
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    })
+    const targetRecord = await createRecord(
+      engine,
+      { baseId: base.baseId, tableId: targetTable.tableId },
+      { [targetLabel.fieldId]: 'External' }
+    )
+    const sourceTable = await engine.createTable({ baseId: base.baseId, displayName: 'Source' })
+    const fx = { baseId: base.baseId, tableId: sourceTable.tableId }
+    const title = await addField(engine, fx, 'Title', 'short_text', {
+      unique: true,
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    })
+    const long = await addField(engine, fx, 'Long', 'long_text')
+    const integer = await addField(engine, fx, 'Integer', 'integer')
+    const decimal = await addField(engine, fx, 'Decimal', 'decimal')
+    const boolean = await addField(engine, fx, 'Boolean', 'boolean')
+    const date = await addField(engine, fx, 'Date', 'date')
+    const datetime = await addField(engine, fx, 'Datetime', 'datetime')
+    const single = await addField(engine, fx, 'Single', 'single_select', {
+      definition: {
+        type: 'single_select',
+        config: { options: [{ key: 'open', label: 'Open', color: 'blue' }] },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const multi = await addField(engine, fx, 'Multi', 'multi_select', {
+      definition: {
+        type: 'multi_select',
+        config: { options: [{ key: 'a', label: 'Alpha', color: 'green' }] },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const url = await addField(engine, fx, 'Url', 'url')
+    const email = await addField(engine, fx, 'Email', 'email')
+    const json = await addField(engine, fx, 'Json', 'json')
+    const attachment = await addField(engine, fx, 'Attachment', 'attachment', {
+      definition: { type: 'attachment', config: { maxFiles: 2 }, nullable: true, defaultValue: null }
+    })
+    const cross = await addField(engine, fx, 'Cross', 'relation', {
+      definition: relationDefinition(targetTable.tableId, targetLabel.fieldId, 'SET_NULL')
+    })
+    const selfSingle = await addField(engine, fx, 'Parent', 'relation', {
+      definition: relationDefinition(sourceTable.tableId, title.fieldId, 'SET_NULL', 'SINGLE')
+    })
+    const selfMulti = await addField(engine, fx, 'Links', 'relation', {
+      definition: relationDefinition(sourceTable.tableId, title.fieldId, 'SET_NULL', 'MULTIPLE')
+    })
+    expect([
+      title,
+      long,
+      integer,
+      decimal,
+      boolean,
+      date,
+      datetime,
+      single,
+      multi,
+      url,
+      email,
+      json,
+      attachment,
+      cross,
+      selfSingle,
+      selfMulti
+    ]).toHaveLength(16)
+
+    const viewConfig: NamedViewConfig = {
+      filter: {
+        kind: 'and',
+        children: [
+          {
+            kind: 'predicate',
+            fieldId: single.fieldId,
+            operator: 'EQ',
+            value: { type: 'STRING', value: 'open' }
+          },
+          {
+            kind: 'or',
+            children: [
+              { kind: 'predicate', fieldId: cross.fieldId, operator: 'IS_NOT_NULL' },
+              { kind: 'matchAll' }
+            ]
+          }
+        ]
+      },
+      sorts: [{ fieldId: title.fieldId, direction: 'ASC' }],
+      groups: [{ fieldId: single.fieldId, direction: 'ASC' }],
+      hiddenFieldIds: [long.fieldId],
+      columnWidths: { [title.fieldId]: 180, [long.fieldId]: 240 },
+      fieldOrder: [title.fieldId, single.fieldId],
+      columnSummaries: { [title.fieldId]: 'count_filled', [integer.fieldId]: 'sum' },
+      frozenColumns: 1,
+      density: 'compact'
+    }
+    const view = await engine.saveView({
+      baseId: base.baseId,
+      tableId: sourceTable.tableId,
+      displayName: 'Open',
+      isDefault: true,
+      config: viewConfig
+    })
+    const first = await createRecord(engine, fx, {
+      [title.fieldId]: 'A',
+      [long.fieldId]: 'note',
+      [integer.fieldId]: 3,
+      [decimal.fieldId]: 1.5,
+      [boolean.fieldId]: true,
+      [date.fieldId]: '2026-01-02',
+      [datetime.fieldId]: '2026-01-02T03:04:05.000Z',
+      [single.fieldId]: 'open',
+      [multi.fieldId]: ['a'],
+      [url.fieldId]: 'https://example.com',
+      [email.fieldId]: 'a@example.com',
+      [json.fieldId]: { nested: [1, 2] },
+      [cross.fieldId]: targetRecord.id
+    })
+    const second = await createRecord(engine, fx, {
+      [title.fieldId]: 'B',
+      [selfSingle.fieldId]: first.id,
+      [selfMulti.fieldId]: [first.id]
+    })
+    await createRecord(engine, fx, {
+      [title.fieldId]: 'C',
+      [selfSingle.fieldId]: second.id,
+      [selfMulti.fieldId]: [first.id, second.id]
+    })
+    const trashed = await createRecord(engine, fx, { [title.fieldId]: 'Deleted' })
+    await engine.commitChangeSet(base.baseId, sourceTable.tableId, {
+      operations: [{ kind: 'DELETE', recordId: trashed.id }]
+    })
+
+    const copy = await engine.duplicateTable({
+      baseId: base.baseId,
+      sourceTableId: sourceTable.tableId,
+      displayName: 'Source 副本',
+      includeRecords: true
+    })
+    const schema = await engine.getBaseSchema(base.baseId)
+    expect(schema.tables.map((table) => table.tableId)).toEqual([
+      targetTable.tableId,
+      sourceTable.tableId,
+      copy.tableId
+    ])
+    expect(copy.displayOrder).toBe(2)
+    const copiedFields = schema.fieldsByTableId[copy.tableId] ?? []
+    expect(copiedFields).toHaveLength(16)
+    const copiedByNames = new Map(copiedFields.map((field) => [field.displayName, field]))
+    for (const source of [title, long, integer, decimal, boolean, date, datetime, single, multi, url, email, json, attachment, cross]) {
+      const copied = copiedByNames.get(source.displayName)
+      expect(copied).toBeDefined()
+      expect(copied?.ordinal).toBe(source.ordinal)
+      if (source.fieldType === 'relation') {
+        const copiedConfig = copied?.definition.type === 'relation' ? copied.definition.config : null
+        expect(copiedConfig?.targetTableId).toBe(targetTable.tableId)
+        expect(copiedConfig?.labelFieldId).toBe(targetLabel.fieldId)
+      } else {
+        expect(copied?.definition).toEqual(source.definition)
+      }
+      expect(copied?.unique).toBe(source.unique)
+    }
+    const copiedTitle = copiedByNames.get('Title')!
+    const copiedSelfSingle = copiedByNames.get('Parent')!
+    const copiedSelfMulti = copiedByNames.get('Links')!
+    const copiedSingleConfig =
+      copiedSelfSingle.definition.type === 'relation' ? copiedSelfSingle.definition.config : null
+    const copiedMultiConfig =
+      copiedSelfMulti.definition.type === 'relation' ? copiedSelfMulti.definition.config : null
+    expect(copiedSingleConfig?.targetTableId).toBe(copy.tableId)
+    expect(copiedSingleConfig?.labelFieldId).toBe(copiedTitle.fieldId)
+    expect(copiedMultiConfig?.targetTableId).toBe(copy.tableId)
+    expect(copiedMultiConfig?.labelFieldId).toBe(copiedTitle.fieldId)
+
+    const copiedViews = await engine.listViews(base.baseId, copy.tableId)
+    expect(copiedViews).toHaveLength(1)
+    const copiedView = copiedViews[0]!
+    expect(copiedView.displayName).toBe('Open')
+    expect(copiedView.isDefault).toBe(true)
+    expect(copiedView.config.density).toBeUndefined()
+    expect(copiedView.config.filter).toEqual({
+      kind: 'and',
+      children: [
+        {
+          kind: 'predicate',
+          fieldId: copiedByNames.get('Single')!.fieldId,
+          operator: 'EQ',
+          value: { type: 'STRING', value: 'open' }
+        },
+        {
+          kind: 'or',
+          children: [
+            {
+              kind: 'predicate',
+              fieldId: copiedByNames.get('Cross')!.fieldId,
+              operator: 'IS_NOT_NULL'
+            },
+            { kind: 'matchAll' }
+          ]
+        }
+      ]
+    })
+    expect(copiedView.config.sorts).toEqual([
+      { fieldId: copiedByNames.get('Title')!.fieldId, direction: 'ASC' }
+    ])
+    expect(copiedView.config.groups).toEqual([
+      { fieldId: copiedByNames.get('Single')!.fieldId, direction: 'ASC' }
+    ])
+    expect(copiedView.config.hiddenFieldIds).toEqual([copiedByNames.get('Long')!.fieldId])
+    expect(copiedView.config.columnWidths).toEqual({
+      [copiedByNames.get('Title')!.fieldId]: 180,
+      [copiedByNames.get('Long')!.fieldId]: 240
+    })
+    expect(copiedView.config.fieldOrder).toEqual([
+      copiedByNames.get('Title')!.fieldId,
+      copiedByNames.get('Single')!.fieldId
+    ])
+    expect(copiedView.config.columnSummaries).toEqual({
+      [copiedByNames.get('Title')!.fieldId]: 'count_filled',
+      [copiedByNames.get('Integer')!.fieldId]: 'sum'
+    })
+    expect(copiedView.config.frozenColumns).toBe(1)
+
+    const copiedRecords = await engine.queryRecords(base.baseId, copy.tableId, {
+      filter: { kind: 'matchAll' },
+      sorts: [{ fieldId: copiedTitle.fieldId, direction: 'ASC' }],
+      limit: 100
+    })
+    expect(copiedRecords.records).toHaveLength(3)
+    expect(copiedRecords.records.every((record) => record.version === 1)).toBe(true)
+    const byTitle = new Map(
+      copiedRecords.records.map((record) => [String(record.fields[copiedTitle.fieldId]), record])
+    )
+    expect([...byTitle.keys()]).toEqual(['A', 'B', 'C'])
+    const copyA = byTitle.get('A')!
+    const copyB = byTitle.get('B')!
+    const copyC = byTitle.get('C')!
+    expect(new Set([first.id, second.id, copyA.id, copyB.id, copyC.id]).size).toBe(5)
+    expect(copyA.fields[copiedByNames.get('Long')!.fieldId]).toBe('note')
+    expect(copyA.fields[copiedByNames.get('Json')!.fieldId]).toEqual({ nested: [1, 2] })
+    expect(copyA.fields[copiedByNames.get('Cross')!.fieldId]).toBe(targetRecord.id)
+    expect(copyB.fields[copiedSelfSingle.fieldId]).toBe(copyA.id)
+    expect(copyB.fields[copiedSelfMulti.fieldId]).toEqual([copyA.id])
+    expect(copyC.fields[copiedSelfSingle.fieldId]).toBe(copyB.id)
+    expect(copyC.fields[copiedSelfMulti.fieldId]).toEqual([copyA.id, copyB.id])
+
+    await expect(
+      engine.commitChangeSet(base.baseId, copy.tableId, {
+        operations: [{ kind: 'CREATE', fields: { [copiedTitle.fieldId]: 'A' } }]
+      })
+    ).rejects.toMatchObject({ code: 'UNIQUE_VIOLATION' })
+
+    const structureOnly = await engine.duplicateTable({
+      baseId: base.baseId,
+      sourceTableId: sourceTable.tableId,
+      displayName: 'Source 仅结构'
+    })
+    const structureRecords = await engine.queryRecords(base.baseId, structureOnly.tableId, {
+      filter: { kind: 'matchAll' },
+      limit: 100
+    })
+    expect(structureRecords.records).toHaveLength(0)
+    expect(view.viewId).not.toBe(copiedView.viewId)
+  })
+
+  it('rejects invalid duplicate inputs and rolls back when a relation target is trashed', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'Duplicate errors' })
+    const targetTable = await engine.createTable({ baseId: base.baseId, displayName: 'Targets' })
+    const targetLabel = await engine.createField({
+      baseId: base.baseId,
+      tableId: targetTable.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text',
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    })
+    const sourceTable = await engine.createTable({ baseId: base.baseId, displayName: 'Sources' })
+    await engine.createField({
+      baseId: base.baseId,
+      tableId: sourceTable.tableId,
+      displayName: 'Target',
+      fieldType: 'relation',
+      definition: relationDefinition(targetTable.tableId, targetLabel.fieldId, 'SET_NULL')
+    })
+
+    await expect(
+      engine.duplicateTable({
+        baseId: base.baseId,
+        sourceTableId: sourceTable.tableId,
+        displayName: '   '
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    await expect(
+      engine.duplicateTable({
+        baseId: base.baseId,
+        sourceTableId: sourceTable.tableId,
+        displayName: 'x'.repeat(121)
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    await expect(
+      engine.duplicateTable({
+        baseId: base.baseId,
+        sourceTableId: sourceTable.tableId,
+        displayName: 'Copy',
+        includeRecords: 'yes' as never
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    await expect(
+      engine.duplicateTable({
+        baseId: base.baseId,
+        sourceTableId: 'tbl_missing',
+        displayName: 'Copy'
+      })
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+    engine.database.run('UPDATE jt_tables SET deleted_at = ? WHERE table_id = ?', '2026-01-01T00:00:00.000Z', targetTable.tableId)
+    const beforeTables = (await engine.getBaseSchema(base.baseId)).tables.length
+    const beforePhysical = engine.database.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'jtd_%'"
+    ).length
+    await expect(
+      engine.duplicateTable({
+        baseId: base.baseId,
+        sourceTableId: sourceTable.tableId,
+        displayName: 'Copy'
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_SCHEMA' })
+    expect((await engine.getBaseSchema(base.baseId)).tables).toHaveLength(beforeTables)
+    expect(
+      engine.database.all<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'jtd_%'"
+      ).length
+    ).toBe(beforePhysical)
+  })
+
+  it('rolls back catalog and physical table when duplicated view config is corrupt', async () => {
+    const engine = createEngine()
+    const base = await engine.createBase({ displayName: 'Rollback' })
+    const sourceTable = await engine.createTable({ baseId: base.baseId, displayName: 'Source' })
+    const title = await engine.createField({
+      baseId: base.baseId,
+      tableId: sourceTable.tableId,
+      displayName: 'Title',
+      fieldType: 'short_text',
+      definition: { type: 'short_text', config: {}, nullable: false, defaultValue: null }
+    })
+    expect(title.fieldId).toBeTruthy()
+    const view = await engine.saveView({
+      baseId: base.baseId,
+      tableId: sourceTable.tableId,
+      displayName: 'Broken',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {}
+      }
+    })
+    engine.database.run('UPDATE jt_views SET config_json = ? WHERE view_id = ?', '{not-json', view.viewId)
+    const beforeTables = (await engine.getBaseSchema(base.baseId)).tables.length
+    const beforePhysical = engine.database.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'jtd_%'"
+    ).length
+    await expect(
+      engine.duplicateTable({
+        baseId: base.baseId,
+        sourceTableId: sourceTable.tableId,
+        displayName: 'Copy'
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_SCHEMA' })
+    expect((await engine.getBaseSchema(base.baseId)).tables).toHaveLength(beforeTables)
+    expect(
+      engine.database.all<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'jtd_%'"
+      ).length
+    ).toBe(beforePhysical)
   })
 })

@@ -64,6 +64,9 @@ const emit = defineEmits<{
   'update-cell': [payload: { recordId: string; fieldId: string; value: unknown; done?: () => void }]
   'open-record': [record: DataRecord]
   'select-record': [record: DataRecord]
+  'open-linked-record': [
+    payload: { targetTableId: string; targetRecordId: string; sourceRecord: DataRecord }
+  ]
   'add-record': []
   'edit-field': [field: CatalogField]
   'delete-field': [field: CatalogField]
@@ -812,6 +815,22 @@ function onRowCheckboxClick(event: MouseEvent, record: DataRecord): void {
     if (input) {
       input.checked = props.selectedRecordIds.includes(record.id)
     }
+  })
+}
+
+function openLinkedRelation(
+  field: CatalogField,
+  record: DataRecord,
+  targetRecordId: string
+): void {
+  const config = field.definition.type === 'relation' ? field.definition.config : null
+  if (!config) {
+    return
+  }
+  emit('open-linked-record', {
+    targetTableId: config.targetTableId,
+    targetRecordId,
+    sourceRecord: record
   })
 }
 
@@ -2352,14 +2371,17 @@ function recordLabel(record: DataRecord): string {
                 v-if="expandedRelationItems(row.record, field).length > 0"
                 class="tag-stack"
               >
-                <span
+                <button
                   v-for="item in expandedRelationItems(row.record, field)"
                   :key="item.recordId"
-                  class="jt-entity-chip"
+                  type="button"
+                  class="jt-entity-chip relation-entity-chip"
+                  :aria-label="`跳转到关联记录 ${item.label || item.recordId}`"
+                  @click.stop="openLinkedRelation(field, row.record, item.recordId)"
                 >
                   <span class="jt-entity-glyph" aria-hidden="true">◈</span>
                   <span>{{ item.label || item.recordId }}</span>
-                </span>
+                </button>
               </span>
               <span v-else class="cell-text">
                 {{ displayFieldValue(field, row.record.fields[field.fieldId]) }}
@@ -3033,6 +3055,21 @@ function recordLabel(record: DataRecord): string {
 
 .jt-entity-chip:hover {
   border-color: var(--ring);
+}
+
+button.jt-entity-chip {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+button.jt-entity-chip:hover {
+  background: var(--accent);
+  color: var(--foreground);
+}
+
+button.jt-entity-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
 }
 
 .jt-entity-glyph {

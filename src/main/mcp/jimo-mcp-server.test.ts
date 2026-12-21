@@ -150,6 +150,9 @@ describe('JimoTable MCP server', () => {
       'jimo_delete_field',
       'jimo_query_records',
       'jimo_get_record',
+      'jimo_list_record_backlinks',
+      'jimo_reorder_table',
+      'jimo_duplicate_table',
       'jimo_commit_changeset',
       'jimo_list_trash',
       'jimo_empty_trash',
@@ -3870,5 +3873,149 @@ describe('JimoTable MCP local tabular files', () => {
       }
     })
     expect(invalid.isError).toBe(true)
+  })
+})
+
+
+describe('JimoTable MCP table management and backlinks tools', () => {
+  it('reorders, duplicates and lists record backlinks with validated inputs', async () => {
+    const directory = createTempDirectory()
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    cores.push(core)
+    activeServer = createJimoMcpServer(core)
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    activeClient = new Client({ name: 'jimotable-new-tools', version: '1.0.0' })
+    await activeServer.connect(serverTransport)
+    await activeClient.connect(clientTransport)
+
+    const listed = await activeClient.listTools()
+    const toolNames = listed.tools.map((tool) => tool.name)
+    expect(toolNames).toEqual(
+      expect.arrayContaining([
+        'jimo_reorder_table',
+        'jimo_duplicate_table',
+        'jimo_list_record_backlinks'
+      ])
+    )
+
+    const base = (await callTool(activeClient, 'jimo_create_base', {
+      displayName: 'MCP New Tools'
+    })) as unknown as CatalogBase
+    const target = (await callTool(activeClient, 'jimo_create_table', {
+      baseId: base.baseId,
+      displayName: 'Targets',
+      initialFields: [{ displayName: 'Name', fieldType: 'short_text' }]
+    })) as unknown as CatalogTable
+    const targetSchema = (await callTool(activeClient, 'jimo_get_base_schema', {
+      baseId: base.baseId
+    })) as unknown as { fieldsByTableId: Record<string, CatalogField[]> }
+    const label = targetSchema.fieldsByTableId[target.tableId]![0]!
+    const targetRecord = (
+      (await callTool(activeClient, 'jimo_commit_changeset', {
+        baseId: base.baseId,
+        tableId: target.tableId,
+        request: {
+          operations: [{ kind: 'CREATE', fields: { [label.fieldId]: 'Target' } }]
+        }
+      })) as unknown as { records: Array<{ id: string }> }
+    ).records[0]!
+    const source = (await callTool(activeClient, 'jimo_create_table', {
+      baseId: base.baseId,
+      displayName: 'Sources',
+      initialFields: [
+        { displayName: 'Title', fieldType: 'short_text' },
+        {
+          displayName: 'Target',
+          fieldType: 'relation',
+          definition: {
+            type: 'relation',
+            config: {
+              cardinality: 'SINGLE',
+              targetTableId: target.tableId,
+              labelFieldId: label.fieldId,
+              onDelete: 'SET_NULL'
+            },
+            nullable: true,
+            defaultValue: null
+          }
+        }
+      ]
+    })) as unknown as CatalogTable
+
+    const reordered = (await callTool(activeClient, 'jimo_reorder_table', {
+      baseId: base.baseId,
+      tableId: source.tableId,
+      targetOrder: 0
+    })) as unknown as CatalogTable[]
+    expect(reordered[0]?.tableId).toBe(source.tableId)
+
+    const copy = (await callTool(activeClient, 'jimo_duplicate_table', {
+      baseId: base.baseId,
+      sourceTableId: source.tableId,
+      displayName: 'Sources 副本',
+      includeRecords: false
+    })) as unknown as CatalogTable
+    expect(copy.displayName).toBe('Sources 副本')
+    const schemaAfter = (await callTool(activeClient, 'jimo_get_base_schema', {
+      baseId: base.baseId
+    })) as unknown as { tables: CatalogTable[] }
+    expect(schemaAfter.tables.some((table) => table.tableId === copy.tableId)).toBe(true)
+
+    const sourceSchema = (await callTool(activeClient, 'jimo_get_base_schema', {
+      baseId: base.baseId
+    })) as unknown as { fieldsByTableId: Record<string, CatalogField[]> }
+    const sourceFields = sourceSchema.fieldsByTableId[source.tableId] ?? []
+    const titleField = sourceFields.find((field) => field.displayName === 'Title')!
+    const relationField = sourceFields.find((field) => field.fieldType === 'relation')!
+    await callTool(activeClient, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: source.tableId,
+      request: {
+        operations: [
+          {
+            kind: 'CREATE',
+            fields: {
+              [titleField.fieldId]: 'Source row',
+              [relationField.fieldId]: targetRecord.id
+            }
+          }
+        ]
+      }
+    })
+    const backlinks = (await callTool(activeClient, 'jimo_list_record_backlinks', {
+      baseId: base.baseId,
+      tableId: target.tableId,
+      recordId: targetRecord.id,
+      limitPerField: 1
+    })) as unknown as Array<{
+      sourceTableId: string
+      totalCount: number
+      records: Array<{ label: string }>
+    }>
+    expect(backlinks).toHaveLength(1)
+    expect(backlinks[0]).toMatchObject({
+      sourceTableId: source.tableId,
+      totalCount: 1,
+      records: [{ label: 'Source row' }]
+    })
+
+    await expect(
+      callTool(activeClient, 'jimo_list_record_backlinks', {
+        baseId: base.baseId,
+        tableId: target.tableId,
+        recordId: targetRecord.id,
+        limitPerField: 0
+      })
+    ).rejects.toThrow()
+    await expect(
+      callTool(activeClient, 'jimo_reorder_table', {
+        baseId: base.baseId,
+        tableId: source.tableId,
+        targetOrder: -1
+      })
+    ).rejects.toThrow()
   })
 })

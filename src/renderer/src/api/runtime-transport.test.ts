@@ -252,6 +252,69 @@ describe('runtime transport', () => {
     expect(omittedInit.body).toBeUndefined()
   })
 
+  it('routes table reorder, duplicate and backlink queries over HTTP and IPC', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse([]))
+    const httpTransport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    await httpTransport.reorderTable('base_1', 'tbl_1', 2)
+    const [orderUrl, orderInit] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(orderUrl).toBe('/api/v1/bases/base_1/tables/tbl_1/order')
+    expect(orderInit.method).toBe('PATCH')
+    expect(JSON.parse(String(orderInit.body))).toEqual({ targetOrder: 2 })
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ tableId: 'tbl_2' }))
+    await httpTransport.duplicateTable({
+      baseId: 'base_1',
+      sourceTableId: 'tbl_1',
+      displayName: '副本',
+      includeRecords: false
+    })
+    const [duplicateUrl, duplicateInit] = fetchMock.mock.calls[1] as [string, RequestInit]
+    expect(duplicateUrl).toBe('/api/v1/bases/base_1/tables/tbl_1/duplicate')
+    expect(duplicateInit.method).toBe('POST')
+    expect(JSON.parse(String(duplicateInit.body))).toEqual({
+      displayName: '副本',
+      includeRecords: false
+    })
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([]))
+    await httpTransport.listRecordBacklinks('base_1', 'tbl_1', 'rec_1', { limitPerField: 5 })
+    const [linkUrl, linkInit] = fetchMock.mock.calls[2] as [string, RequestInit]
+    expect(linkUrl).toBe(
+      '/api/v1/bases/base_1/tables/tbl_1/records/rec_1/backlinks?limitPerField=5'
+    )
+    expect(linkInit.method).toBe('GET')
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([]))
+    await httpTransport.listRecordBacklinks('base_1', 'tbl_1', 'rec_1')
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(
+      '/api/v1/bases/base_1/tables/tbl_1/records/rec_1/backlinks'
+    )
+
+    const invoke = vi.fn().mockResolvedValue({ ok: true, result: [] })
+    setDesktopBridge({ isElectron: true, invoke: invoke as never })
+    const ipcTransport = createRuntimeTransport()
+    await ipcTransport.listRecordBacklinks('base_1', 'tbl_1', 'rec_1', { limitPerField: 3 })
+    expect(invoke).toHaveBeenCalledWith('listRecordBacklinks', 'base_1', 'tbl_1', 'rec_1', {
+      limitPerField: 3
+    })
+    invoke.mockResolvedValueOnce({ ok: true, result: [] })
+    await ipcTransport.reorderTable('base_1', 'tbl_1', 1)
+    expect(invoke).toHaveBeenCalledWith('reorderTable', 'base_1', 'tbl_1', 1)
+    invoke.mockResolvedValueOnce({ ok: true, result: { tableId: 'tbl_9' } })
+    await ipcTransport.duplicateTable({
+      baseId: 'base_1',
+      sourceTableId: 'tbl_1',
+      displayName: 'Copy'
+    })
+    expect(invoke).toHaveBeenCalledWith('duplicateTable', {
+      baseId: 'base_1',
+      sourceTableId: 'tbl_1',
+      displayName: 'Copy'
+    })
+  })
+
   it('does not prompt for non-401 HTTP errors and preserves error codes', async () => {
     const fetchMock = vi
       .fn()

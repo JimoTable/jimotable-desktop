@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { Switch } from '@arco-design/web-vue'
 import type { CatalogField } from '@shared/catalog/catalog-types'
 import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
@@ -13,6 +13,31 @@ import {
   readRepoSource,
   scopedStyleOf
 } from '../styles/style-rule-inspector.test-helper'
+
+const { fakeRuntimeApi } = vi.hoisted(() => ({
+  fakeRuntimeApi: {
+    listRecordBacklinks: vi.fn(),
+    queryRecords: vi.fn(),
+    getRecord: vi.fn(),
+    saveAttachment: vi.fn(),
+    readAttachmentBytes: vi.fn()
+  }
+}))
+
+vi.mock('../api/runtime-transport', () => ({ runtimeApi: fakeRuntimeApi }))
+
+beforeEach(() => {
+  fakeRuntimeApi.listRecordBacklinks.mockReset().mockResolvedValue([])
+  fakeRuntimeApi.queryRecords.mockReset().mockResolvedValue({
+    records: [],
+    totalCount: 0,
+    limit: 100,
+    offset: 0,
+    hasMore: false,
+    groupBuckets: [],
+    summaries: []
+  })
+})
 
 const now = '2026-01-01T00:00:00.000Z'
 
@@ -88,8 +113,9 @@ const DatePickerStub = { template: '<input class="stub-date-picker" />' }
 const SwitchStub = { template: '<button class="stub-switch"></button>' }
 const AlertStub = { template: '<div><slot /></div>' }
 
-function mountDrawer() {
+function mountDrawer(listeners: Record<string, unknown> = {}) {
   return mount(RecordDrawer, {
+    attrs: listeners,
     props: {
       visible: true,
       record,
@@ -506,6 +532,331 @@ describe('RecordDrawer dirty draft protection', () => {
     const banner = wrapper.find('.external-change-banner')
     expect(banner.attributes('data-state')).toBe('deleted')
     expect(banner.text()).not.toContain('加载最新数据')
+    wrapper.unmount()
+  })
+})
+
+
+describe('RecordDrawer relation navigation, dirty state and backlinks', () => {
+  const ownerField: CatalogField = field('fld_owner', 'relation', {
+    type: 'relation',
+    config: {
+      cardinality: 'SINGLE',
+      targetTableId: 'tbl_people',
+      labelFieldId: 'fld_name',
+      onDelete: 'SET_NULL'
+    },
+    nullable: true,
+    defaultValue: null
+  })
+  const helpersField: CatalogField = field('fld_helpers', 'relation', {
+    type: 'relation',
+    config: {
+      cardinality: 'MULTIPLE',
+      targetTableId: 'tbl_people',
+      labelFieldId: 'fld_name',
+      onDelete: 'SET_NULL'
+    },
+    nullable: true,
+    defaultValue: null
+  })
+
+  function mountWithRelation(
+    values: Record<string, unknown>,
+    expandedRelations: NonNullable<DataRecord['expandedRelations']>,
+    extra: Record<string, unknown> = {}
+  ) {
+    const relationRecord: DataRecord = {
+      ...record,
+      fields: { ...values },
+      expandedRelations
+    }
+    return mount(RecordDrawer, {
+      props: {
+        visible: true,
+        record: relationRecord,
+        fields: [ownerField, helpersField],
+        saving: false,
+        error: null,
+        baseId: 'base_1',
+        tableId: 'tbl_1',
+        ...extra
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+  }
+
+  it('renders relation chips from options and expanded labels and emits navigation', async () => {
+    fakeRuntimeApi.queryRecords.mockResolvedValue({
+      records: [],
+      totalCount: 0,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: [],
+      summaries: []
+    })
+    const onNavigateRelation = vi.fn()
+    const wrapper = mountWithRelation(
+      { fld_owner: 'rec_person', fld_helpers: ['rec_person', 'rec_other'] },
+      {
+        fld_owner: [{ recordId: 'rec_person', label: '陈敏', deleted: false }],
+        fld_helpers: [
+          { recordId: 'rec_person', label: '陈敏', deleted: false },
+          { recordId: 'rec_other', label: '李雷', deleted: false }
+        ]
+      },
+      { onNavigateRelation }
+    )
+    await nextTick()
+    const chips = wrapper.findAll('.relation-jump-chip')
+    expect(chips.map((chip) => chip.text())).toEqual(['陈敏↗', '陈敏↗', '李雷↗'])
+    expect(chips[0]?.attributes('aria-label')).toContain('跳转到关联记录 陈敏')
+    await chips[1]?.trigger('click')
+    expect(onNavigateRelation).toHaveBeenLastCalledWith({
+      targetTableId: 'tbl_people',
+      targetRecordId: 'rec_person'
+    })
+    await chips[2]?.trigger('click')
+    expect(onNavigateRelation).toHaveBeenLastCalledWith({
+      targetTableId: 'tbl_people',
+      targetRecordId: 'rec_other'
+    })
+    expect(wrapper.findAll('.stub-select')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('emits dirty state changes and resets to false on unmount', async () => {
+    const onDirtyChange = vi.fn()
+    const wrapper = mountDrawer({ onDirtyChange })
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false)
+    const textarea = wrapper.find('[data-field-id="fld_notes"] textarea')
+    await textarea.setValue('changed notes')
+    await nextTick()
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true)
+    wrapper.unmount()
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false)
+  })
+
+  it('renders grouped backlinks, truncation hints and emits source navigation', async () => {
+    fakeRuntimeApi.listRecordBacklinks.mockResolvedValue([
+      {
+        sourceTableId: 'tbl_tasks',
+        sourceTableName: '任务',
+        sourceFieldId: 'fld_ref',
+        sourceFieldName: '客户',
+        totalCount: 5,
+        records: [
+          { recordId: 'rec_t1', label: '任务一', updatedAt: now }
+        ]
+      }
+    ])
+    fakeRuntimeApi.queryRecords.mockResolvedValue({
+      records: [],
+      totalCount: 0,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: [],
+      summaries: []
+    })
+    const onNavigateRelation = vi.fn()
+    const wrapper = mount(RecordDrawer, {
+      attrs: { onNavigateRelation },
+      props: {
+        visible: true,
+        record,
+        fields: [notesField],
+        saving: false,
+        error: null,
+        baseId: 'base_1',
+        tableId: 'tbl_1'
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+    await nextTick()
+    await Promise.resolve()
+    await nextTick()
+    expect(fakeRuntimeApi.listRecordBacklinks).toHaveBeenCalledWith('base_1', 'tbl_1', 'rec_1')
+    const section = wrapper.find('.backlinks-section')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('被引用记录（Backlinks）')
+    expect(section.text()).toContain('任务 · 客户')
+    expect(section.find('.backlink-count-badge').text()).toBe('5')
+    expect(section.text()).toContain('仅展示最近 1 条，共 5 条')
+    await section.find('.backlink-item').trigger('click')
+    expect(onNavigateRelation).toHaveBeenLastCalledWith({
+      targetTableId: 'tbl_tasks',
+      targetRecordId: 'rec_t1'
+    })
+
+    await wrapper.setProps({
+      record: { ...record, version: 2, updatedAt: '2026-01-02T00:00:00.000Z' }
+    })
+    await nextTick()
+    expect(fakeRuntimeApi.listRecordBacklinks).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('hides backlinks for creating records and empty results', async () => {
+    fakeRuntimeApi.listRecordBacklinks.mockResolvedValue([])
+    const wrapper = mount(RecordDrawer, {
+      props: {
+        visible: true,
+        record,
+        fields: [notesField],
+        saving: false,
+        error: null,
+        baseId: 'base_1',
+        tableId: 'tbl_1'
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+    await nextTick()
+    await Promise.resolve()
+    await nextTick()
+    expect(fakeRuntimeApi.listRecordBacklinks).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.backlinks-section').exists()).toBe(false)
+
+    fakeRuntimeApi.listRecordBacklinks.mockClear()
+    const creatingWrapper = mount(RecordDrawer, {
+      props: {
+        visible: true,
+        record: null,
+        fields: [notesField],
+        saving: false,
+        creating: true,
+        error: null,
+        baseId: 'base_1',
+        tableId: 'tbl_1'
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+    await nextTick()
+    expect(fakeRuntimeApi.listRecordBacklinks).not.toHaveBeenCalled()
+    expect(creatingWrapper.find('.backlinks-section').exists()).toBe(false)
+    wrapper.unmount()
+    creatingWrapper.unmount()
+  })
+})
+
+
+describe('RecordDrawer backlink refresh generation', () => {
+  it('refreshes backlinks after inbound source changes without a target version change', async () => {
+    fakeRuntimeApi.queryRecords.mockResolvedValue({
+      records: [],
+      totalCount: 0,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: [],
+      summaries: []
+    })
+    fakeRuntimeApi.listRecordBacklinks.mockResolvedValueOnce([
+      {
+        sourceTableId: 'tbl_tasks',
+        sourceTableName: '任务',
+        sourceFieldId: 'fld_ref',
+        sourceFieldName: '客户',
+        totalCount: 1,
+        records: [{ recordId: 'rec_t1', label: '旧引用', updatedAt: now }]
+      }
+    ])
+    const wrapper = mount(RecordDrawer, {
+      props: {
+        visible: true,
+        record,
+        fields: [notesField],
+        saving: false,
+        error: null,
+        baseId: 'base_1',
+        tableId: 'tbl_1',
+        backlinkRefreshToken: 0
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+    await nextTick()
+    await Promise.resolve()
+    await nextTick()
+    expect(fakeRuntimeApi.listRecordBacklinks).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.backlinks-section').text()).toContain('旧引用')
+
+    fakeRuntimeApi.listRecordBacklinks.mockResolvedValueOnce([
+      {
+        sourceTableId: 'tbl_tasks',
+        sourceTableName: '任务',
+        sourceFieldId: 'fld_ref',
+        sourceFieldName: '客户',
+        totalCount: 2,
+        records: [{ recordId: 'rec_t1', label: '新引用', updatedAt: now }]
+      }
+    ])
+    await wrapper.setProps({ backlinkRefreshToken: 1 })
+    await nextTick()
+    await Promise.resolve()
+    await nextTick()
+    expect(fakeRuntimeApi.listRecordBacklinks).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.backlinks-section').text()).toContain('新引用')
+    expect(wrapper.find('.backlinks-section').text()).toContain('仅展示最近 1 条，共 2 条')
+    expect(wrapper.find('.backlinks-section').text()).not.toContain('旧引用')
+
+    fakeRuntimeApi.listRecordBacklinks.mockResolvedValueOnce([])
+    await wrapper.setProps({ backlinkRefreshToken: 2 })
+    await nextTick()
+    await Promise.resolve()
+    await nextTick()
+    expect(fakeRuntimeApi.listRecordBacklinks).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('.backlinks-section').exists()).toBe(false)
     wrapper.unmount()
   })
 })

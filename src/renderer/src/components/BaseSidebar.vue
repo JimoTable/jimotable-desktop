@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import type { CatalogBase, CatalogTable } from '@shared/catalog/catalog-types'
 import type { RuntimeStatusSnapshot } from '@shared/runtime-config/access-config-types'
 import type { SettingsSectionId, WorkspaceModule } from '../stores/workspace-store'
@@ -32,6 +32,8 @@ const emit = defineEmits<{
   'select-table': [tableId: string]
   'create-table': []
   'rename-table': [table: CatalogTable]
+  'duplicate-table': [table: CatalogTable]
+  'reorder-table': [payload: { tableId: string; targetOrder: number }]
   'delete-table': [table: CatalogTable]
   'module-change': [module: WorkspaceModule]
   'open-settings': [section?: SettingsSectionId]
@@ -285,12 +287,142 @@ function submitBackup(): void {
   }
 }
 
+function tableIndexOf(tableId: string): number {
+  return props.tables.findIndex((table) => table.tableId === tableId)
+}
+
+function tableCanMove(tableId: string, delta: -1 | 1): boolean {
+  const index = tableIndexOf(tableId)
+  return index >= 0 && index + delta >= 0 && index + delta < props.tables.length
+}
+
+function moveTable(table: CatalogTable, delta: -1 | 1): void {
+  const index = tableIndexOf(table.tableId)
+  const targetOrder = index + delta
+  if (index < 0 || targetOrder < 0 || targetOrder >= props.tables.length) {
+    return
+  }
+  emit('reorder-table', { tableId: table.tableId, targetOrder })
+}
+
 function onTableMenu(key: string | number, table: CatalogTable): void {
-  if (String(key) === 'rename') {
+  const value = String(key)
+  if (value === 'rename') {
     emit('rename-table', table)
-  } else if (String(key) === 'delete') {
+  } else if (value === 'duplicate') {
+    emit('duplicate-table', table)
+  } else if (value === 'move-up') {
+    moveTable(table, -1)
+  } else if (value === 'move-down') {
+    moveTable(table, 1)
+  } else if (value === 'delete') {
     emit('delete-table', table)
   }
+}
+
+const draggingTableId = ref<string | null>(null)
+const dropTargetTableId = ref<string | null>(null)
+const dropPosition = ref<'before' | 'after' | null>(null)
+const tableDragEnabled = computed(() => !props.collapsed && search.value.trim() === '')
+
+watch(search, () => {
+  draggingTableId.value = null
+  dropTargetTableId.value = null
+  dropPosition.value = null
+})
+
+function resetTableDragState(): void {
+  draggingTableId.value = null
+  dropTargetTableId.value = null
+  dropPosition.value = null
+}
+
+function onTableDragStart(event: DragEvent, table: CatalogTable): void {
+  if (!tableDragEnabled.value) {
+    event.preventDefault()
+    return
+  }
+  draggingTableId.value = table.tableId
+  dropTargetTableId.value = null
+  dropPosition.value = null
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', table.tableId)
+  }
+}
+
+function onTableDragOver(event: DragEvent, table: CatalogTable): void {
+  if (!tableDragEnabled.value || !draggingTableId.value) {
+    return
+  }
+  event.preventDefault()
+  if (draggingTableId.value === table.tableId) {
+    dropTargetTableId.value = null
+    dropPosition.value = null
+    return
+  }
+  const current = event.currentTarget as HTMLElement | null
+  const rect = current?.getBoundingClientRect()
+  const after =
+    rect && rect.height > 0 ? event.clientY >= rect.top + rect.height / 2 : true
+  dropTargetTableId.value = table.tableId
+  dropPosition.value = after ? 'after' : 'before'
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+}
+
+function onTableDragLeave(event: DragEvent, table: CatalogTable): void {
+  const current = event.currentTarget as HTMLElement | null
+  if (
+    current &&
+    event.relatedTarget instanceof Node &&
+    current.contains(event.relatedTarget)
+  ) {
+    return
+  }
+  if (dropTargetTableId.value === table.tableId) {
+    dropTargetTableId.value = null
+    dropPosition.value = null
+  }
+}
+
+function onTableDrop(event: DragEvent, table: CatalogTable): void {
+  if (!tableDragEnabled.value) {
+    return
+  }
+  event.preventDefault()
+  const sourceId = draggingTableId.value
+  const current = event.currentTarget as HTMLElement | null
+  const rect = current?.getBoundingClientRect()
+  const position =
+    dropPosition.value ??
+    (rect && rect.height > 0
+      ? event.clientY >= rect.top + rect.height / 2
+        ? 'after'
+        : 'before'
+      : 'after')
+  const targetId = dropTargetTableId.value ?? table.tableId
+  resetTableDragState()
+  if (!sourceId || sourceId === targetId) {
+    return
+  }
+  const sourceIndex = tableIndexOf(sourceId)
+  const targetIndex = tableIndexOf(targetId)
+  if (sourceIndex < 0 || targetIndex < 0) {
+    return
+  }
+  const remainingIndex =
+    targetIndex - (sourceIndex < targetIndex ? 1 : 0)
+  const targetOrder = position === 'after' ? remainingIndex + 1 : remainingIndex
+  if (targetOrder === sourceIndex) {
+    return
+  }
+  emit('reorder-table', { tableId: sourceId, targetOrder })
+}
+
+function onTableDragEnd(): void {
+  resetTableDragState()
 }
 
 function setModule(module: WorkspaceModule): void {
@@ -398,7 +530,13 @@ function tableSelect(table: CatalogTable): void {
           v-for="table in filteredTables"
           :key="table.tableId"
           class="table-row"
+          :class="{
+            dragging: draggingTableId === table.tableId,
+            'drop-before': dropTargetTableId === table.tableId && dropPosition === 'before',
+            'drop-after': dropTargetTableId === table.tableId && dropPosition === 'after'
+          }"
           :data-current="activeModule !== 'trash' && table.tableId === activeTableId"
+          :draggable="tableDragEnabled"
           role="button"
           tabindex="0"
           :aria-current="activeModule !== 'trash' && table.tableId === activeTableId ? 'page' : undefined"
@@ -406,6 +544,11 @@ function tableSelect(table: CatalogTable): void {
           @click="tableSelect(table)"
           @keydown.enter.prevent="tableSelect(table)"
           @keydown.space.prevent="tableSelect(table)"
+          @dragstart="(event) => onTableDragStart(event, table)"
+          @dragover="(event) => onTableDragOver(event, table)"
+          @dragleave="(event) => onTableDragLeave(event, table)"
+          @drop="(event) => onTableDrop(event, table)"
+          @dragend="onTableDragEnd"
         >
           <span class="table-glyph" aria-hidden="true">▤</span>
           <span v-if="!collapsed" class="table-name">{{ table.displayName }}</span>
@@ -427,6 +570,19 @@ function tableSelect(table: CatalogTable): void {
             </button>
             <template #content>
               <a-doption value="rename">重命名</a-doption>
+              <a-doption value="duplicate">复制数据表…</a-doption>
+              <a-doption
+                value="move-up"
+                :disabled="!tableCanMove(table.tableId, -1)"
+              >
+                上移
+              </a-doption>
+              <a-doption
+                value="move-down"
+                :disabled="!tableCanMove(table.tableId, 1)"
+              >
+                下移
+              </a-doption>
               <a-doption value="delete" class="jt-doption-danger">移入回收站</a-doption>
             </template>
           </a-dropdown>
@@ -833,6 +989,34 @@ function tableSelect(table: CatalogTable): void {
 .table-row:focus-visible {
   outline: none;
   box-shadow: var(--jt-focus-ring);
+}
+
+.table-row[draggable='true'] {
+  cursor: grab;
+}
+
+.table-row.dragging {
+  opacity: 0.45;
+}
+
+.table-row.drop-before::after,
+.table-row.drop-after::after {
+  position: absolute;
+  right: 4px;
+  left: 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--primary);
+  content: '';
+  pointer-events: none;
+}
+
+.table-row.drop-before::after {
+  top: -1px;
+}
+
+.table-row.drop-after::after {
+  bottom: -1px;
 }
 
 .table-glyph {

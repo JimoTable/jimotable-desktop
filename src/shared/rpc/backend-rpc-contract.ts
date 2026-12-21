@@ -8,6 +8,7 @@ import type {
   FieldType,
   NamedView,
   NamedViewConfig,
+  RecordBacklinkGroup,
   TabularFormat,
   TabularImportPreview,
   TabularImportRequest,
@@ -76,6 +77,17 @@ export interface SaveViewInput {
   displayName: string
   isDefault?: boolean
   config: NamedViewConfig
+}
+
+export interface DuplicateTableInput {
+  baseId: string
+  sourceTableId: string
+  displayName: string
+  includeRecords?: boolean
+}
+
+export interface ListRecordBacklinksOptions {
+  limitPerField?: number
 }
 
 export interface UploadAttachmentInput {
@@ -155,6 +167,8 @@ export interface JimoBackendApi {
 
   createTable(input: CreateTableInput): Promise<CatalogTable>
   renameTable(baseId: string, tableId: string, displayName: string): Promise<CatalogTable>
+  reorderTable(baseId: string, tableId: string, targetOrder: number): Promise<CatalogTable[]>
+  duplicateTable(input: DuplicateTableInput): Promise<CatalogTable>
   softDeleteTable(baseId: string, tableId: string): Promise<void>
   restoreTable(baseId: string, tableId: string): Promise<CatalogTable>
   purgeTable(baseId: string, tableId: string): Promise<void>
@@ -175,6 +189,12 @@ export interface JimoBackendApi {
     query: RecordQueryRequest
   ): Promise<RecordQueryResponse>
   getRecord(baseId: string, tableId: string, recordId: string): Promise<DataRecord>
+  listRecordBacklinks(
+    baseId: string,
+    tableId: string,
+    recordId: string,
+    options?: ListRecordBacklinksOptions
+  ): Promise<RecordBacklinkGroup[]>
   commitChangeSet(
     baseId: string,
     tableId: string,

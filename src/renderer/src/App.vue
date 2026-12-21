@@ -40,6 +40,12 @@ const renameTableDraft = ref('')
 const renamingTable = ref<CatalogTable | null>(null)
 const deleteTableVisible = ref(false)
 const deletingTable = ref<CatalogTable | null>(null)
+const duplicateTableVisible = ref(false)
+const duplicateTableSource = ref<CatalogTable | null>(null)
+const duplicateTableName = ref('')
+const duplicateTableIncludeRecords = ref(true)
+const duplicateTableError = ref<string | null>(null)
+const duplicateTableSubmitting = ref(false)
 const notice = ref<string | null>(null)
 const shellError = ref<string | null>(null)
 const settingsOverlayOpen = ref(false)
@@ -126,10 +132,16 @@ async function flushWorkspaceChanges(): Promise<void> {
   const relationTargetAffected = [...pending.tableIds].some((tableId) =>
     relationTargetTableIds.has(tableId)
   )
+  const recordsForActiveBase =
+    pending.scopes.has('records') &&
+    activeBaseId !== null &&
+    (pending.baseIds.size === 0 || pending.baseIds.has(activeBaseId))
 
   let refreshed = false
   try {
     if (pending.scopes.has('backup') || pending.scopes.has('external')) {
+      // Broad reconciliation can include inbound source-table changes, so refresh backlinks too.
+      recordsStore.bumpRecordChangeGeneration()
       await workspace.loadBases({ silent: true })
       await workspace.refreshActiveSchema({ silent: true })
       await recordsStore.loadViews()
@@ -137,6 +149,9 @@ async function flushWorkspaceChanges(): Promise<void> {
       await trashStore.loadTrash({ silent: true })
       refreshed = true
     } else {
+      if (recordsForActiveBase) {
+        recordsStore.bumpRecordChangeGeneration()
+      }
       if (pending.scopes.has('catalog')) {
         await workspace.loadBases({ silent: true })
         if (baseMatches) {
@@ -152,6 +167,8 @@ async function flushWorkspaceChanges(): Promise<void> {
       }
       if (pending.scopes.has('records') && (tableMatches || relationTargetAffected)) {
         await recordsStore.loadRecords({ silent: true })
+        refreshed = true
+      } else if (recordsForActiveBase) {
         refreshed = true
       }
       if (pending.scopes.has('trash') && baseMatches) {
@@ -211,6 +228,7 @@ const anyModalOpen = computed(
     createTableVisible.value ||
     renameTableVisible.value ||
     deleteTableVisible.value ||
+    duplicateTableVisible.value ||
     settingsOverlayOpen.value
 )
 
@@ -423,6 +441,58 @@ async function submitRenameTable(): Promise<void> {
   await workspace.renameTable(renamingTable.value.tableId, name)
 }
 
+function openDuplicateTable(table: CatalogTable): void {
+  duplicateTableSource.value = table
+  duplicateTableName.value = `${table.displayName} 副本`
+  duplicateTableIncludeRecords.value = true
+  duplicateTableError.value = null
+  duplicateTableSubmitting.value = false
+  duplicateTableVisible.value = true
+}
+
+function closeDuplicateTable(): void {
+  duplicateTableVisible.value = false
+  duplicateTableError.value = null
+}
+
+async function submitDuplicateTable(): Promise<boolean> {
+  duplicateTableError.value = null
+  const source = duplicateTableSource.value
+  if (!source) {
+    duplicateTableError.value = '源数据表不存在'
+    return false
+  }
+  const name = duplicateTableName.value.trim()
+  if (!name) {
+    duplicateTableError.value = '数据表名称不能为空'
+    return false
+  }
+  if (name.length > 120) {
+    duplicateTableError.value = '数据表名称不能超过 120 个字符'
+    return false
+  }
+  if (duplicateTableSubmitting.value) {
+    return false
+  }
+  duplicateTableSubmitting.value = true
+  try {
+    const table = await workspace.duplicateTable(
+      source.tableId,
+      name,
+      duplicateTableIncludeRecords.value
+    )
+    if (!table) {
+      duplicateTableError.value = workspace.error ?? '复制数据表失败'
+      return false
+    }
+    duplicateTableVisible.value = false
+    notice.value = `数据表「${name}」已复制`
+    return true
+  } finally {
+    duplicateTableSubmitting.value = false
+  }
+}
+
 function askDeleteTable(table: CatalogTable): void {
   deletingTable.value = table
   deleteTableVisible.value = true
@@ -622,6 +692,8 @@ async function executeCommand(action: CommandPaletteAction): Promise<void> {
         @select-table="(tableId) => { workspace.setModule('records'); workspace.selectTable(tableId) }"
         @create-table="openCreateTable"
         @rename-table="openRenameTable"
+        @duplicate-table="openDuplicateTable"
+        @reorder-table="({ tableId, targetOrder }) => workspace.reorderTable(tableId, targetOrder)"
         @delete-table="askDeleteTable"
         @module-change="onModuleChange"
         @open-settings="workspace.openSettings"
@@ -709,6 +781,36 @@ async function executeCommand(action: CommandPaletteAction): Promise<void> {
       @ok="submitDeleteTable"
     >
       将「{{ deletingTable?.displayName }}」移入回收站，随时可以恢复。
+    </a-modal>
+    <a-modal
+      v-model:visible="duplicateTableVisible"
+      title="复制数据表"
+      :width="440"
+      :ok-text="duplicateTableSubmitting ? '正在复制…' : '复制'"
+      :ok-button-props="{ loading: duplicateTableSubmitting }"
+      :on-before-ok="submitDuplicateTable"
+      @cancel="closeDuplicateTable"
+    >
+      <div class="duplicate-table-form">
+        <p class="duplicate-table-source">
+          源数据表：{{ duplicateTableSource?.displayName }}
+        </p>
+        <label class="duplicate-table-field">
+          <span class="duplicate-table-label">新数据表名称</span>
+          <a-input
+            v-model="duplicateTableName"
+            aria-label="新数据表名称"
+            placeholder="请输入新数据表名称"
+          />
+        </label>
+        <label class="duplicate-table-checkbox">
+          <input v-model="duplicateTableIncludeRecords" type="checkbox" />
+          <span>同时复制表内记录</span>
+        </label>
+        <p v-if="duplicateTableError" class="duplicate-table-error" role="alert">
+          {{ duplicateTableError }}
+        </p>
+      </div>
     </a-modal>
   </div>
 </template>
@@ -820,5 +922,48 @@ async function executeCommand(action: CommandPaletteAction): Promise<void> {
   display: flex;
   gap: var(--jt-space-2);
   margin-top: var(--jt-space-4);
+}
+
+.duplicate-table-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.duplicate-table-source {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.duplicate-table-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.duplicate-table-label {
+  color: var(--foreground);
+  font-size: 12px;
+}
+
+.duplicate-table-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--foreground);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.duplicate-table-error {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--jt-danger-border);
+  border-radius: var(--jt-radius-sm);
+  background: var(--jt-danger-bg);
+  color: var(--jt-danger);
+  font-size: 11px;
+  line-height: 1.5;
 }
 </style>

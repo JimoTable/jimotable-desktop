@@ -9,6 +9,7 @@ import type {
   FieldDefinition,
   FieldType,
   NamedView,
+  RecordBacklinkGroup,
   TabularFormat,
   TabularImportPreview,
   TabularImportRequest,
@@ -33,7 +34,9 @@ import type {
   CreateBaseInput,
   CreateFieldInput,
   CreateTableInput,
+  DuplicateTableInput,
   ExportTabularInput,
+  ListRecordBacklinksOptions,
   ExportTabularOutput,
   SaveViewInput,
   UpdateBaseInput,
@@ -53,6 +56,7 @@ import {
   SYSTEM_COLUMN_NAMES,
   uniqueFieldIndexName
 } from './physical-table-ddl'
+import { RecordBacklinkQuery } from './record-backlink-query'
 import { RecordMutationGateway } from './record-mutation-gateway'
 import { TabularFileTransferService } from './tabular-file-transfer'
 import { TrashPurgeService } from './trash-purge-service'
@@ -377,6 +381,7 @@ export class TableEngine {
   readonly catalog: CatalogStore
   readonly namedViews: NamedViewStore
   readonly records: RecordMutationGateway
+  readonly recordBacklinks: RecordBacklinkQuery
   readonly trash: TrashPurgeService
   readonly tabularTransfer: TabularFileTransferService
 
@@ -391,6 +396,7 @@ export class TableEngine {
       this.catalog = new CatalogStore(this.database)
       this.namedViews = new NamedViewStore(this.database, this.catalog)
       this.records = new RecordMutationGateway(this.database, this.catalog)
+      this.recordBacklinks = new RecordBacklinkQuery(this.database, this.catalog)
       this.trash = new TrashPurgeService(this.database, this.catalog, this.records)
       this.tabularTransfer = new TabularFileTransferService(this)
     } catch (error) {
@@ -435,6 +441,18 @@ export class TableEngine {
 
   async renameTable(baseId: string, tableId: string, displayName: string): Promise<CatalogTable> {
     return this.catalog.renameTable(baseId, tableId, displayName)
+  }
+
+  async reorderTable(
+    baseId: string,
+    tableId: string,
+    targetOrder: number
+  ): Promise<CatalogTable[]> {
+    return this.catalog.reorderTable(baseId, tableId, targetOrder)
+  }
+
+  async duplicateTable(input: DuplicateTableInput): Promise<CatalogTable> {
+    return this.catalog.duplicateTable(input)
   }
 
   async softDeleteTable(baseId: string, tableId: string): Promise<void> {
@@ -512,6 +530,15 @@ export class TableEngine {
 
   async getRecord(baseId: string, tableId: string, recordId: string): Promise<DataRecord> {
     return this.records.getRecord(baseId, tableId, recordId)
+  }
+
+  async listRecordBacklinks(
+    baseId: string,
+    tableId: string,
+    recordId: string,
+    options?: ListRecordBacklinksOptions
+  ): Promise<RecordBacklinkGroup[]> {
+    return this.recordBacklinks.listRecordBacklinks(baseId, tableId, recordId, options)
   }
 
   async commitChangeSet(

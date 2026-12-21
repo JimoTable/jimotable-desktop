@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import type {
   AttachmentItemMetadata,
   CatalogField,
-  CatalogTable
+  CatalogTable,
+  RecordBacklinkGroup
 } from '@shared/catalog/catalog-types'
 import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
 import { readableJimoErrorMessage } from '../api/jimo-error-message'
@@ -19,6 +20,8 @@ const props = defineProps<{
   creating?: boolean
   error: string | null
   baseId?: string
+  tableId?: string
+  backlinkRefreshToken?: number
   tables?: CatalogTable[]
   fieldsByTableId?: Record<string, CatalogField[]>
   embedded?: boolean
@@ -27,6 +30,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:visible': [value: boolean]
   save: [fields: Record<string, unknown>, options?: { expectedVersion?: number }]
+  'dirty-change': [dirty: boolean]
+  'navigate-relation': [payload: { targetTableId: string; targetRecordId: string }]
 }>()
 
 const draft = reactive<Record<string, unknown>>({})
@@ -43,10 +48,24 @@ const relationOptions = ref<Record<string, Array<{ label: string; value: string 
 const relationLoading = ref<Record<string, boolean>>({})
 const attachmentPreviews = ref<Record<string, { kind: 'image' | 'text'; content: string }>>({})
 const attachmentUploading = ref(false)
+const backlinks = ref<RecordBacklinkGroup[]>([])
+const backlinksLoading = ref(false)
+const backlinksLoaded = ref(false)
+const backlinksError = ref<string | null>(null)
+let backlinksRequestSeq = 0
 // Set after a successful local save so the resulting version bump is not reported as external.
 let ownSavePending = false
 
 const isDirty = computed(() => JSON.stringify(draft) !== draftBaseSnapshot.value)
+const currentTableId = computed(() => props.tableId ?? props.fields[0]?.tableId ?? '')
+const showBacklinks = computed(
+  () =>
+    Boolean(props.record) &&
+    !props.creating &&
+    (backlinks.value.length > 0 ||
+      backlinksError.value !== null ||
+      (backlinksLoading.value && !backlinksLoaded.value))
+)
 
 const title = computed(() =>
   props.record ? `记录详情 · v${props.record.version}` : props.creating ? '新增记录' : '记录详情'
@@ -254,9 +273,158 @@ watch(
   }
 )
 
+watch(
+  isDirty,
+  (dirty) => {
+    emit('dirty-change', dirty)
+  },
+  { immediate: true }
+)
+
+watch(
+  () =>
+    [
+      props.visible,
+      props.baseId ?? '',
+      currentTableId.value,
+      props.record?.id ?? null,
+      props.record?.version ?? null,
+      props.creating === true
+    ] as const,
+  (next, previous) => {
+    const [visible, baseId, tableId, recordId, , creating] = next
+    if (!visible || creating || !baseId || !tableId || !recordId) {
+      backlinksRequestSeq += 1
+      backlinks.value = []
+      backlinksLoaded.value = false
+      backlinksLoading.value = false
+      backlinksError.value = null
+      return
+    }
+    const identityChanged =
+      previous === undefined ||
+      previous[0] !== visible ||
+      previous[1] !== baseId ||
+      previous[2] !== tableId ||
+      previous[3] !== recordId ||
+      previous[5] !== creating
+    if (identityChanged) {
+      backlinksRequestSeq += 1
+      backlinks.value = []
+      backlinksLoaded.value = false
+      void loadBacklinks()
+      return
+    }
+    if (previous[4] !== next[4]) {
+      void loadBacklinks({ silent: true })
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => props.backlinkRefreshToken ?? 0,
+  (next, previous) => {
+    if (next === previous) {
+      return
+    }
+    if (
+      !props.visible ||
+      props.creating ||
+      !props.record?.id ||
+      !props.baseId ||
+      !currentTableId.value
+    ) {
+      return
+    }
+    void loadBacklinks({ silent: true })
+  }
+)
+
+onBeforeUnmount(() => {
+  emit('dirty-change', false)
+  backlinksRequestSeq += 1
+})
+
 function relationConfig(field: CatalogField) {
   return field.definition.type === 'relation' ? field.definition.config : null
 }
+
+interface RelationChipItem {
+  recordId: string
+  label: string
+}
+
+function relationChipItems(field: CatalogField): RelationChipItem[] {
+  const config = relationConfig(field)
+  if (!config) {
+    return []
+  }
+  const raw = draft[field.fieldId]
+  const ids: string[] = []
+  if (config.cardinality === 'MULTIPLE') {
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (typeof item === 'string' && item.length > 0 && !ids.includes(item)) {
+          ids.push(item)
+        }
+      }
+    }
+  } else if (typeof raw === 'string' && raw.length > 0) {
+    ids.push(raw)
+  }
+  return ids.map((recordId) => {
+    const option = relationOptions.value[field.fieldId]?.find(
+      (candidate) => candidate.value === recordId
+    )
+    const expanded = props.record?.expandedRelations?.[field.fieldId]?.find(
+      (candidate) => candidate.recordId === recordId
+    )
+    const label = option?.label ?? expanded?.label ?? recordId
+    return { recordId, label }
+  })
+}
+
+async function loadBacklinks(options: { silent?: boolean } = {}): Promise<void> {
+  const requestSeq = (backlinksRequestSeq += 1)
+  const baseId = props.baseId ?? ''
+  const tableId = currentTableId.value
+  const recordId = props.record?.id
+  if (!props.visible || props.creating || !baseId || !tableId || !recordId) {
+    backlinks.value = []
+    backlinksLoaded.value = false
+    backlinksLoading.value = false
+    backlinksError.value = null
+    return
+  }
+  if (options.silent !== true) {
+    backlinksLoading.value = true
+    backlinksError.value = null
+  }
+  try {
+    const groups = await runtimeApi.listRecordBacklinks(baseId, tableId, recordId)
+    if (requestSeq !== backlinksRequestSeq) {
+      return
+    }
+    backlinks.value = Array.isArray(groups) ? groups : []
+    backlinksLoaded.value = true
+    backlinksError.value = null
+  } catch (cause) {
+    if (requestSeq !== backlinksRequestSeq) {
+      return
+    }
+    if (options.silent !== true) {
+      backlinks.value = []
+      backlinksLoaded.value = true
+      backlinksError.value = `反向引用加载失败：${readableJimoErrorMessage(cause)}`
+    }
+  } finally {
+    if (requestSeq === backlinksRequestSeq) {
+      backlinksLoading.value = false
+    }
+  }
+}
+
 
 async function loadRelationFieldOptions(
   field: CatalogField,
@@ -620,31 +788,52 @@ function close(): void {
           />
           <span class="boolean-label">{{ draft[field.fieldId] === true ? '开启' : '关闭' }}</span>
         </div>
-        <a-select
-          v-else-if="field.fieldType === 'relation' && field.definition.type === 'relation' && field.definition.config.cardinality === 'SINGLE'"
-          :model-value="typeof draft[field.fieldId] === 'string' ? (draft[field.fieldId] as string) : undefined"
-          allow-search
-          allow-clear
-          :loading="relationLoading[field.fieldId]"
-          :aria-label="field.displayName"
-          :options="relationOptions[field.fieldId] ?? []"
-          placeholder="搜索并选择目标记录"
-          @search="(query) => searchRelation(field, query)"
-          @change="(value) => setDraft(field.fieldId, value)"
-        />
-        <a-select
+        <div
           v-else-if="field.fieldType === 'relation' && field.definition.type === 'relation'"
-          :model-value="Array.isArray(draft[field.fieldId]) ? (draft[field.fieldId] as string[]) : []"
-          multiple
-          allow-search
-          allow-clear
-          :loading="relationLoading[field.fieldId]"
-          :aria-label="field.displayName"
-          :options="relationOptions[field.fieldId] ?? []"
-          placeholder="搜索并选择目标记录（可多选）"
-          @search="(query) => searchRelation(field, query)"
-          @change="(value) => setDraft(field.fieldId, value)"
-        />
+          class="relation-editor"
+        >
+          <a-select
+            v-if="field.definition.config.cardinality === 'SINGLE'"
+            :model-value="typeof draft[field.fieldId] === 'string' ? (draft[field.fieldId] as string) : undefined"
+            allow-search
+            allow-clear
+            :loading="relationLoading[field.fieldId]"
+            :aria-label="field.displayName"
+            :options="relationOptions[field.fieldId] ?? []"
+            placeholder="搜索并选择目标记录"
+            @search="(query) => searchRelation(field, query)"
+            @change="(value) => setDraft(field.fieldId, value)"
+          />
+          <a-select
+            v-else
+            :model-value="Array.isArray(draft[field.fieldId]) ? (draft[field.fieldId] as string[]) : []"
+            multiple
+            allow-search
+            allow-clear
+            :loading="relationLoading[field.fieldId]"
+            :aria-label="field.displayName"
+            :options="relationOptions[field.fieldId] ?? []"
+            placeholder="搜索并选择目标记录（可多选）"
+            @search="(query) => searchRelation(field, query)"
+            @change="(value) => setDraft(field.fieldId, value)"
+          />
+          <div
+            v-if="relationChipItems(field).length > 0"
+            class="relation-jump-list"
+          >
+            <button
+              v-for="item in relationChipItems(field)"
+              :key="item.recordId"
+              type="button"
+              class="jt-entity-chip relation-jump-chip"
+              :aria-label="`跳转到关联记录 ${item.label}`"
+              @click="emit('navigate-relation', { targetTableId: field.definition.config.targetTableId, targetRecordId: item.recordId })"
+            >
+              <span>{{ item.label }}</span>
+              <span aria-hidden="true">↗</span>
+            </button>
+          </div>
+        </div>
         <div v-else-if="field.fieldType === 'attachment'" class="attachment-editor">
           <input
             type="file"
@@ -772,6 +961,61 @@ function close(): void {
           placeholder="输入值"
           @input="(value: string) => setDraft(field.fieldId, value)"
         />
+      </section>
+
+      <section
+        v-if="showBacklinks"
+        class="backlinks-section"
+        aria-label="被引用记录"
+      >
+        <div class="backlinks-heading">
+          <span class="backlinks-title">被引用记录（Backlinks）</span>
+          <span v-if="backlinks.length > 0" class="backlinks-group-count">{{ backlinks.length }} 组</span>
+        </div>
+        <div
+          v-if="backlinksLoading && !backlinksLoaded"
+          class="backlinks-status"
+          role="status"
+        >
+          正在加载被引用记录…
+        </div>
+        <div v-else-if="backlinksError" class="backlinks-error" role="alert">
+          <span>{{ backlinksError }}</span>
+          <button type="button" class="form-link" @click="loadBacklinks()">重试</button>
+        </div>
+        <template v-else>
+          <div
+            v-for="group in backlinks"
+            :key="`${group.sourceTableId}:${group.sourceFieldId}`"
+            class="backlink-group"
+          >
+            <div class="backlink-group-heading">
+              <span class="backlink-source">
+                {{ group.sourceTableName }} · {{ group.sourceFieldName }}
+              </span>
+              <span class="backlink-count-badge">{{ group.totalCount }}</span>
+            </div>
+            <ul class="backlink-list">
+              <li v-for="item in group.records" :key="item.recordId">
+                <button
+                  type="button"
+                  class="backlink-item"
+                  :aria-label="`跳转到被引用记录 ${item.label}`"
+                  @click="emit('navigate-relation', { targetTableId: group.sourceTableId, targetRecordId: item.recordId })"
+                >
+                  <span class="backlink-label">{{ item.label }}</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
+              </li>
+            </ul>
+            <div
+              v-if="group.totalCount > group.records.length"
+              class="backlink-truncated"
+            >
+              仅展示最近 {{ group.records.length }} 条，共 {{ group.totalCount }} 条
+            </div>
+          </div>
+        </template>
       </section>
 
       <footer class="form-actions">
@@ -1128,5 +1372,167 @@ function close(): void {
   gap: 6px;
   padding-top: var(--jt-space-3);
   border-top: 1px solid var(--jt-border);
+}
+
+.relation-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.relation-jump-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.jt-entity-chip.relation-jump-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid var(--jt-border);
+  border-radius: 999px;
+  background: var(--jt-surface-subtle);
+  color: var(--jt-text);
+  font-family: var(--jt-font-ui);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.jt-entity-chip.relation-jump-chip:hover {
+  border-color: var(--ring);
+  color: var(--foreground);
+}
+
+.jt-entity-chip.relation-jump-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
+.backlinks-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: var(--jt-space-3);
+  border-top: 1px solid var(--jt-border);
+}
+
+.backlinks-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.backlinks-title {
+  color: var(--jt-text);
+  font-family: var(--jt-font-ui);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.backlinks-group-count,
+.backlink-count-badge {
+  display: inline-flex;
+  min-width: 18px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--muted-foreground);
+  font-size: 10px;
+  line-height: 18px;
+}
+
+.backlinks-status,
+.backlink-truncated {
+  color: var(--jt-text-muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.backlinks-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--jt-danger-border);
+  border-radius: var(--jt-radius-sm);
+  background: var(--jt-danger-bg);
+  color: var(--jt-danger);
+  font-size: 11px;
+}
+
+.backlink-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border: 1px solid var(--jt-border);
+  border-radius: var(--jt-radius-md);
+  background: var(--jt-surface-subtle);
+}
+
+.backlink-group-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.backlink-source {
+  overflow: hidden;
+  color: var(--jt-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.backlink-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.backlink-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--jt-radius-sm);
+  background: transparent;
+  color: var(--jt-text);
+  font-family: var(--jt-font-ui);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.backlink-item:hover {
+  border-color: var(--jt-border);
+  background: var(--accent);
+}
+
+.backlink-item:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
+.backlink-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

@@ -9,7 +9,8 @@ import { JimoError } from '@shared/errors/jimo-error'
 import { generateEntityId } from '@shared/identifiers/sql-identifier-guard'
 import {
   QUERY_DSL_LIMITS,
-  QUERY_OPERATORS
+  QUERY_OPERATORS,
+  type QueryFilterNode
 } from '@shared/query-dsl/query-dsl-types'
 import type { SaveViewInput } from '@shared/rpc/backend-rpc-contract'
 import type { SyncDatabase } from '../sqlite/sync-database'
@@ -80,6 +81,69 @@ function assertSortSpecArray(value: unknown, label: string): unknown[] {
     }
   }
   return value
+}
+
+/**
+
+ * Rewrites every field-id reference in a saved view config. Used when duplicating a table so
+ * filters, sorts, groups, hidden columns, widths, summaries and explicit column order all point
+ * at the copied fields. Legacy density is intentionally dropped.
+ */
+export function remapNamedViewConfigFieldIds(
+  config: NamedViewConfig,
+  fieldIdMap: ReadonlyMap<string, string>
+): NamedViewConfig {
+  const remapId = (fieldId: string): string => fieldIdMap.get(fieldId) ?? fieldId
+  const remapFilter = (node: QueryFilterNode): QueryFilterNode => {
+    if (node.kind === 'matchAll') {
+      return { ...node, kind: 'matchAll' }
+    }
+    if (node.kind === 'predicate') {
+      return { ...node, fieldId: remapId(node.fieldId) }
+    }
+    return {
+      ...node,
+      children: node.children.map((child) => remapFilter(child))
+    }
+  }
+  const remapStringMap = <T>(source: Record<string, T> | undefined): Record<string, T> | undefined => {
+    if (source === undefined) {
+      return undefined
+    }
+    const target: Record<string, T> = {}
+    for (const key of Object.keys(source)) {
+      if (FORBIDDEN_CONFIG_KEYS.has(key)) {
+        continue
+      }
+      const mapped = remapId(key)
+      if (!FORBIDDEN_CONFIG_KEYS.has(mapped)) {
+        target[mapped] = source[key] as T
+      }
+    }
+    return target
+  }
+  const remapped: NamedViewConfig = {
+    filter: remapFilter(config.filter),
+    sorts: config.sorts.map((spec) => ({ ...spec, fieldId: remapId(spec.fieldId) })),
+    hiddenFieldIds: config.hiddenFieldIds.map((fieldId) => remapId(fieldId)),
+    columnWidths: remapStringMap(config.columnWidths) ?? {}
+  }
+  if (config.groups !== undefined) {
+    remapped.groups = config.groups.map((spec) => ({ ...spec, fieldId: remapId(spec.fieldId) }))
+  }
+  if (config.fieldOrder !== undefined) {
+    remapped.fieldOrder = config.fieldOrder.map((fieldId) => remapId(fieldId))
+  }
+  if (config.columnSummaries !== undefined) {
+    const summaries = remapStringMap(config.columnSummaries)
+    if (summaries !== undefined) {
+      remapped.columnSummaries = summaries
+    }
+  }
+  if (config.frozenColumns !== undefined) {
+    remapped.frozenColumns = config.frozenColumns
+  }
+  return remapped
 }
 
 function validateFilterNode(value: unknown, depth: number): void {

@@ -424,3 +424,96 @@ describe('MCP stdio command CLI entry resolution', () => {
     expect(fallback.command).toBe('jimotable')
   })
 })
+
+
+describe('table reorder, duplicate and backlinks runtime events', () => {
+  it('broadcasts schema-scope events and serves backlinks through the core', async () => {
+    const directory = createTempDirectory()
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      externalWatchIntervalMs: 60_000
+    })
+    cores.push(core)
+    const events: WorkspaceChangeEvent[] = []
+    core.subscribeWorkspaceChanges((event) => events.push(event))
+    const base = await core.createBase({ displayName: 'Runtime' })
+    const target = await core.createTable({ baseId: base.baseId, displayName: 'Targets' })
+    const label = await core.createField({
+      baseId: base.baseId,
+      tableId: target.tableId,
+      displayName: 'Name',
+      fieldType: 'short_text'
+    })
+    const targetRecord = (
+      await core.commitChangeSet(base.baseId, target.tableId, {
+        operations: [{ kind: 'CREATE', fields: { [label.fieldId]: 'Target one' } }]
+      })
+    ).records[0]!
+    const source = await core.createTable({ baseId: base.baseId, displayName: 'Sources' })
+    const title = await core.createField({
+      baseId: base.baseId,
+      tableId: source.tableId,
+      displayName: 'Title',
+      fieldType: 'short_text'
+    })
+    await core.createField({
+      baseId: base.baseId,
+      tableId: source.tableId,
+      displayName: 'Ref',
+      fieldType: 'relation',
+      definition: {
+        type: 'relation',
+        config: {
+          cardinality: 'SINGLE',
+          targetTableId: target.tableId,
+          labelFieldId: label.fieldId,
+          onDelete: 'SET_NULL'
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    events.splice(0, events.length)
+
+    const reordered = await core.reorderTable(base.baseId, source.tableId, 0)
+    expect(reordered[0]?.tableId).toBe(source.tableId)
+    expect(events.splice(0, events.length)).toMatchObject([
+      { scope: 'catalog', origin: 'ui', baseId: base.baseId }
+    ])
+
+    const copy = await core.duplicateTable({
+      baseId: base.baseId,
+      sourceTableId: source.tableId,
+      displayName: 'Sources copy',
+      includeRecords: false
+    })
+    expect(events.splice(0, events.length)).toMatchObject([
+      { scope: 'catalog', origin: 'ui', baseId: base.baseId, tableId: copy.tableId }
+    ])
+    expect((await core.getBaseSchema(base.baseId)).tables.map((table) => table.tableId)).toContain(
+      copy.tableId
+    )
+
+    const schema = await core.getBaseSchema(base.baseId)
+    const sourceFields = schema.fieldsByTableId[source.tableId] ?? []
+    const relation = sourceFields.find((field) => field.fieldType === 'relation')!
+    await core.commitChangeSet(base.baseId, source.tableId, {
+      operations: [
+        {
+          kind: 'CREATE',
+          fields: { [title.fieldId]: 'Source one', [relation.fieldId]: targetRecord.id }
+        }
+      ]
+    })
+    const backlinks = await core.listRecordBacklinks(base.baseId, target.tableId, targetRecord.id)
+    expect(backlinks).toMatchObject([
+      {
+        sourceTableId: source.tableId,
+        sourceFieldId: relation.fieldId,
+        totalCount: 1,
+        records: [{ label: 'Source one' }]
+      }
+    ])
+  })
+})

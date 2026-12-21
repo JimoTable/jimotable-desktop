@@ -1621,3 +1621,208 @@ describe('HTTP MCP resources under LAN auth', () => {
     }
   })
 })
+
+
+describe('HTTP API table management and backlinks routes', () => {
+  it('serves reorder, duplicate and backlink routes with validation and LAN auth', async () => {
+    const directory = createTempDirectory()
+    let spoofedRemote: string | undefined
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      resolveRemoteAddress: () => spoofedRemote
+    })
+    const status = await core.start()
+    const baseUrl = status.loopbackApiUrl
+
+    const createdBase = await jsonRequest<CatalogBase>(
+      `${baseUrl}/api/v1/bases`,
+      { method: 'POST', ...jsonBody({ displayName: 'Routes Base' }) }
+    )
+    expect(createdBase.status).toBe(200)
+    const baseId = createdBase.body.baseId
+
+    const target = await jsonRequest<CatalogTable>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          displayName: 'Targets',
+          initialFields: [{ displayName: 'Name', fieldType: 'short_text' }]
+        })
+      }
+    )
+    expect(target.status).toBe(200)
+    const targetSchema = await jsonRequest<{
+      fieldsByTableId: Record<string, Array<{ fieldId: string }>>
+    }>(`${baseUrl}/api/v1/bases/${baseId}/schema`)
+    const labelId = targetSchema.body.fieldsByTableId[target.body.tableId]?.[0]?.fieldId
+    if (!labelId) {
+      throw new Error('Expected target label field')
+    }
+    const targetCreated = await jsonRequest<{ records: Array<{ id: string }> }>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${target.body.tableId}/records/change-sets:commit`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          operations: [{ kind: 'CREATE', fields: { [labelId]: 'Target row' } }]
+        })
+      }
+    )
+    const targetRecordId = targetCreated.body.records[0]?.id
+    if (!targetRecordId) {
+      throw new Error('Expected target record')
+    }
+
+    const source = await jsonRequest<CatalogTable>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          displayName: 'Sources',
+          initialFields: [
+            { displayName: 'Title', fieldType: 'short_text' },
+            {
+              displayName: 'Ref',
+              fieldType: 'relation',
+              definition: {
+                type: 'relation',
+                config: {
+                  cardinality: 'SINGLE',
+                  targetTableId: target.body.tableId,
+                  labelFieldId: labelId,
+                  onDelete: 'SET_NULL'
+                },
+                nullable: true,
+                defaultValue: null
+              }
+            }
+          ]
+        })
+      }
+    )
+    expect(source.status).toBe(200)
+    const sourceSchema = await jsonRequest<{
+      fieldsByTableId: Record<string, Array<{ fieldId: string; fieldType: string }>>
+    }>(`${baseUrl}/api/v1/bases/${baseId}/schema`)
+    const sourceFields = sourceSchema.body.fieldsByTableId[source.body.tableId] ?? []
+    const titleId = sourceFields.find((field) => field.fieldType === 'short_text')!.fieldId
+    const relationId = sourceFields.find((field) => field.fieldType === 'relation')!.fieldId
+    const sourceCreated = await jsonRequest<{ records: Array<{ id: string }> }>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/records/change-sets:commit`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          operations: [
+            {
+              kind: 'CREATE',
+              fields: { [titleId]: 'Source row', [relationId]: targetRecordId }
+            }
+          ]
+        })
+      }
+    )
+    expect(sourceCreated.status).toBe(200)
+
+    const backlinks = await jsonRequest<
+      Array<{ sourceTableId: string; totalCount: number; records: Array<{ label: string }> }>
+    >(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${target.body.tableId}/records/${targetRecordId}/backlinks?limitPerField=1`
+    )
+    expect(backlinks.status).toBe(200)
+    expect(backlinks.body).toMatchObject([
+      {
+        sourceTableId: source.body.tableId,
+        totalCount: 1,
+        records: [{ label: 'Source row' }]
+      }
+    ])
+
+    for (const query of ['limitPerField=abc', 'limitPerField=0', 'limitPerField=101', 'limitPerField=']) {
+      const invalidLimit = await jsonRequest<{ error: { code: string } }>(
+        `${baseUrl}/api/v1/bases/${baseId}/tables/${target.body.tableId}/records/${targetRecordId}/backlinks?${query}`
+      )
+      expect(invalidLimit.status).toBe(400)
+      expect(invalidLimit.body.error.code).toBe('INVALID_PAYLOAD')
+    }
+    const missingRecord = await jsonRequest<{ error: { code: string } }>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${target.body.tableId}/records/rec_missing/backlinks`
+    )
+    expect(missingRecord.status).toBe(404)
+    expect(missingRecord.body.error.code).toBe('NOT_FOUND')
+
+    const reordered = await jsonRequest<CatalogTable[]>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/order`,
+      { method: 'PATCH', ...jsonBody({ targetOrder: 0 }) }
+    )
+    expect(reordered.status).toBe(200)
+    expect(reordered.body[0]?.tableId).toBe(source.body.tableId)
+    const negativeOrder = await jsonRequest<{ error: { code: string } }>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/order`,
+      { method: 'PATCH', ...jsonBody({ targetOrder: -1 }) }
+    )
+    expect(negativeOrder.status).toBe(400)
+    expect(negativeOrder.body.error.code).toBe('INVALID_PAYLOAD')
+    const missingOrder = await jsonRequest<{ error: { code: string } }>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/order`,
+      { method: 'PATCH', ...jsonBody({}) }
+    )
+    expect(missingOrder.status).toBe(400)
+
+    const duplicated = await jsonRequest<CatalogTable>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/duplicate`,
+      {
+        method: 'POST',
+        ...jsonBody({ displayName: 'Sources Copy', includeRecords: true })
+      }
+    )
+    expect(duplicated.status).toBe(200)
+    expect(duplicated.body.displayName).toBe('Sources Copy')
+    const copiedRecords = await jsonRequest<{ totalCount: number; records: Array<{ id: string }> }>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${duplicated.body.tableId}/records/query`,
+      { method: 'POST', ...jsonBody({ filter: { kind: 'matchAll' } }) }
+    )
+    expect(copiedRecords.status).toBe(200)
+    expect(copiedRecords.body.totalCount).toBe(1)
+    expect(copiedRecords.body.records[0]?.id).not.toBe(sourceCreated.body.records[0]?.id)
+
+    const emptyDuplicate = await jsonRequest<{ error: { code: string } }>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/duplicate`,
+      { method: 'POST', ...jsonBody({ displayName: '   ' }) }
+    )
+    expect(emptyDuplicate.status).toBe(400)
+    expect(emptyDuplicate.body.error.code).toBe('INVALID_PAYLOAD')
+    const badInclude = await jsonRequest<{ error: { code: string } }>(
+      `${baseUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/duplicate`,
+      { method: 'POST', ...jsonBody({ displayName: 'Copy', includeRecords: 'yes' }) }
+    )
+    expect(badInclude.status).toBe(400)
+
+    const lanStatus = await core.updateAccessConfig({ lanEnabled: true })
+    await waitForRebind()
+    const lanKey = lanStatus.accessConfig.lanAccessKey
+    spoofedRemote = '203.0.113.77'
+    const lanUrl = lanStatus.loopbackApiUrl
+    const deniedBacklinks = await jsonRequest<{ error: { code: string } }>(
+      `${lanUrl}/api/v1/bases/${baseId}/tables/${target.body.tableId}/records/${targetRecordId}/backlinks`
+    )
+    expect(deniedBacklinks.status).toBe(401)
+    expect(deniedBacklinks.body.error.code).toBe('UNAUTHORIZED_LAN')
+    const deniedReorder = await jsonRequest<{ error: { code: string } }>(
+      `${lanUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/order`,
+      { method: 'PATCH', ...jsonBody({ targetOrder: 1 }) }
+    )
+    expect(deniedReorder.status).toBe(401)
+    const deniedDuplicate = await jsonRequest<{ error: { code: string } }>(
+      `${lanUrl}/api/v1/bases/${baseId}/tables/${source.body.tableId}/duplicate`,
+      { method: 'POST', ...jsonBody({ displayName: 'Denied copy' }) }
+    )
+    expect(deniedDuplicate.status).toBe(401)
+    const authorizedBacklinks = await jsonRequest<unknown[]>(
+      `${lanUrl}/api/v1/bases/${baseId}/tables/${target.body.tableId}/records/${targetRecordId}/backlinks`,
+      { headers: { 'x-jimo-access-key': lanKey } }
+    )
+    expect(authorizedBacklinks.status).toBe(200)
+    expect(Array.isArray(authorizedBacklinks.body)).toBe(true)
+  })
+})
