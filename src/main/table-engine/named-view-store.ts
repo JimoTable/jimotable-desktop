@@ -1,6 +1,8 @@
 import {
   COLUMN_SUMMARY_OPS,
+  MAX_KANBAN_CARD_FIELDS,
   MAX_NAMED_VIEW_FIELD_ORDER,
+  NAMED_VIEW_TYPES,
   type NamedView,
   type NamedViewConfig,
   type WorkspaceDensity
@@ -20,6 +22,7 @@ const MAX_VIEW_CONFIG_LENGTH = 200_000
 const MAX_DISPLAY_NAME_LENGTH = 120
 export const MAX_VIEW_FIELD_ORDER = MAX_NAMED_VIEW_FIELD_ORDER
 const DENSITIES: ReadonlySet<WorkspaceDensity> = new Set(['compact', 'standard', 'comfortable'])
+const VIEW_TYPES: ReadonlySet<string> = new Set(NAMED_VIEW_TYPES)
 const FORBIDDEN_CONFIG_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
@@ -143,6 +146,20 @@ export function remapNamedViewConfigFieldIds(
   if (config.frozenColumns !== undefined) {
     remapped.frozenColumns = config.frozenColumns
   }
+  if (config.viewType !== undefined) {
+    remapped.viewType = config.viewType
+  }
+  if (config.kanban !== undefined) {
+    remapped.kanban = {
+      groupFieldId: remapId(config.kanban.groupFieldId),
+      ...(config.kanban.cardFieldIds !== undefined
+        ? { cardFieldIds: config.kanban.cardFieldIds.map((fieldId) => remapId(fieldId)) }
+        : {}),
+      ...(config.kanban.hideEmptyColumns !== undefined
+        ? { hideEmptyColumns: config.kanban.hideEmptyColumns }
+        : {})
+    }
+  }
   return remapped
 }
 
@@ -209,6 +226,49 @@ function assertFieldOrder(value: unknown): string[] {
   return value as string[]
 }
 
+function assertFieldIdReference(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new JimoError('INVALID_PAYLOAD', `${label} must be a non-empty field id`)
+  }
+  if (FORBIDDEN_CONFIG_KEYS.has(value)) {
+    throw new JimoError('INVALID_PAYLOAD', `${label} contains a forbidden key: ${value}`)
+  }
+  return value
+}
+
+function validateKanbanConfig(value: unknown): void {
+  if (!isPlainObject(value)) {
+    throw new JimoError('INVALID_PAYLOAD', 'View kanban config must be an object')
+  }
+  assertNoForbiddenKeys(value, 'View kanban')
+  assertFieldIdReference(value.groupFieldId, 'View kanban groupFieldId')
+  if (value.cardFieldIds !== undefined) {
+    if (!Array.isArray(value.cardFieldIds)) {
+      throw new JimoError('INVALID_PAYLOAD', 'View kanban cardFieldIds must be an array')
+    }
+    if (value.cardFieldIds.length > MAX_KANBAN_CARD_FIELDS) {
+      throw new JimoError(
+        'INVALID_PAYLOAD',
+        `View kanban supports at most ${MAX_KANBAN_CARD_FIELDS} card fields`
+      )
+    }
+    const seen = new Set<string>()
+    for (const fieldId of value.cardFieldIds) {
+      const validId = assertFieldIdReference(fieldId, 'View kanban cardFieldIds')
+      if (seen.has(validId)) {
+        throw new JimoError(
+          'INVALID_PAYLOAD',
+          `View kanban cardFieldIds contains a duplicate: ${validId}`
+        )
+      }
+      seen.add(validId)
+    }
+  }
+  if (value.hideEmptyColumns !== undefined && typeof value.hideEmptyColumns !== 'boolean') {
+    throw new JimoError('INVALID_PAYLOAD', 'View kanban hideEmptyColumns must be a boolean')
+  }
+}
+
 function validateViewConfig(config: unknown): NamedViewConfig {
   if (!isPlainObject(config)) {
     throw new JimoError('INVALID_PAYLOAD', 'View config must be an object')
@@ -240,6 +300,17 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   }
   if (config.frozenColumns !== undefined && config.frozenColumns !== 0 && config.frozenColumns !== 1) {
     throw new JimoError('INVALID_PAYLOAD', 'View frozenColumns must be 0 or 1')
+  }
+  if (config.viewType !== undefined) {
+    if (typeof config.viewType !== 'string' || !VIEW_TYPES.has(config.viewType)) {
+      throw new JimoError('INVALID_PAYLOAD', 'View viewType must be grid or kanban')
+    }
+  }
+  if (config.viewType === 'kanban' && config.kanban === undefined) {
+    throw new JimoError('INVALID_PAYLOAD', 'Kanban views require a kanban config')
+  }
+  if (config.kanban !== undefined) {
+    validateKanbanConfig(config.kanban)
   }
   if (config.columnSummaries !== undefined) {
     if (!isPlainObject(config.columnSummaries)) {

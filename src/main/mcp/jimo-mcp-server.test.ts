@@ -22,6 +22,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { parse as parseYaml } from 'yaml'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  MAX_KANBAN_CARD_FIELDS,
   MAX_NAMED_VIEW_FIELD_ORDER,
   type CatalogBase,
   type CatalogField,
@@ -969,6 +970,206 @@ describe('JimoTable MCP strict schemas and named views', () => {
     const missingMessage = (missingError as Error).message
     expect(missingMessage).toContain('Base not found')
     assertNoLeak(missingMessage)
+  })
+
+  it('saves, lists and queries Kanban views through MCP with strict schema parity', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+    const statusField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Status',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: {
+          options: [
+            { key: 'todo', label: '待处理', color: 'blue' },
+            { key: 'done', label: '已完成', color: 'green' }
+          ]
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })) as unknown as CatalogField
+    const notesField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Notes',
+      fieldType: 'short_text'
+    })) as unknown as CatalogField
+    await callTool(client, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      request: {
+        operations: [
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Alpha',
+              [statusField.fieldId]: 'todo',
+              [notesField.fieldId]: 'first'
+            }
+          },
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Beta',
+              [statusField.fieldId]: 'done',
+              [notesField.fieldId]: 'second'
+            }
+          },
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Gamma',
+              [statusField.fieldId]: 'todo',
+              [notesField.fieldId]: 'third'
+            }
+          }
+        ]
+      }
+    })
+
+    const saved = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Status board',
+      isDefault: true,
+      config: {
+        filter: {
+          kind: 'predicate',
+          fieldId: statusField.fieldId,
+          operator: 'EQ',
+          value: { type: 'STRING', value: 'todo' }
+        },
+        sorts: [{ fieldId: field.fieldId, direction: 'DESC' }],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: [notesField.fieldId],
+          hideEmptyColumns: true
+        }
+      }
+    })) as unknown as NamedView
+    expect(saved.config.viewType).toBe('kanban')
+    expect(saved.config.kanban).toEqual({
+      groupFieldId: statusField.fieldId,
+      cardFieldIds: [notesField.fieldId],
+      hideEmptyColumns: true
+    })
+
+    const listed = (await callTool(client, 'jimo_list_views', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })) as unknown as NamedView[]
+    expect(listed).toHaveLength(1)
+    expect(listed[0]?.config).toEqual(saved.config)
+
+    const queried = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      viewId: saved.viewId
+    })
+    expect(queried.totalCount).toBe(2)
+    expect(
+      (queried.records as Array<{ fields: Record<string, unknown> }>).map(
+        (record) => record.fields[field.fieldId]
+      )
+    ).toEqual(['Gamma', 'Alpha'])
+
+    const grouped = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      query: {
+        viewId: saved.viewId,
+        groups: [{ fieldId: statusField.fieldId, direction: 'ASC' }]
+      }
+    })
+    expect(grouped.groupBuckets).toEqual([{ groupValue: 'todo', count: 2 }])
+
+    const baseConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    const invalidConfigs: unknown[] = [
+      { ...baseConfig, viewType: 'calendar' },
+      { ...baseConfig, viewType: 'kanban' },
+      {
+        ...baseConfig,
+        viewType: 'kanban',
+        kanban: { groupFieldId: '__proto__' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'kanban',
+        kanban: { groupFieldId: statusField.fieldId, cardFieldIds: [notesField.fieldId, notesField.fieldId] }
+      },
+      {
+        ...baseConfig,
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: Array.from(
+            { length: MAX_KANBAN_CARD_FIELDS + 1 },
+            (_, index) => `fld_card_${index}`
+          )
+        }
+      },
+      {
+        ...baseConfig,
+        viewType: 'kanban',
+        kanban: { groupFieldId: statusField.fieldId, hideEmptyColumns: 'yes' }
+      }
+    ]
+    for (const config of invalidConfigs) {
+      const rejected = await client.callTool({
+        name: 'jimo_save_view',
+        arguments: {
+          baseId: base.baseId,
+          tableId: table.tableId,
+          displayName: 'Invalid Kanban',
+          config
+        }
+      })
+      expect(rejected.isError).toBe(true)
+    }
+
+    for (const config of invalidConfigs) {
+      expect(namedViewConfigSchema.safeParse(config).success).toBe(false)
+    }
+    const prototypeConfig = JSON.parse(
+      '{"filter":{"kind":"matchAll"},"sorts":[],"hiddenFieldIds":[],"columnWidths":{},"viewType":"kanban","kanban":{"groupFieldId":"fld_status","__proto__":{"x":1}}}'
+    ) as unknown
+    expect(namedViewConfigSchema.safeParse(prototypeConfig).success).toBe(false)
+    expect(
+      namedViewConfigSchema.safeParse({
+        ...baseConfig,
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: ['__proto__']
+        }
+      }).success
+    ).toBe(false)
+    expect(
+      namedViewConfigSchema.safeParse({
+        ...baseConfig,
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: Array.from(
+            { length: MAX_KANBAN_CARD_FIELDS },
+            (_, index) => `fld_card_${index}`
+          ),
+          hideEmptyColumns: false
+        }
+      }).success
+    ).toBe(true)
   })
 })
 

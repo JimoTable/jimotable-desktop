@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
 import { JimoError } from '@shared/errors/jimo-error'
 import type {
   BaseSchemaSnapshot,
@@ -4054,5 +4055,540 @@ describe('workspace table reorder and duplicate store flows', () => {
     fakeApi.duplicateTable.mockRejectedValueOnce(new Error('duplicate failed'))
     expect(await workspace.duplicateTable(table.tableId, '失败副本')).toBeNull()
     expect(workspace.error).toContain('duplicate failed')
+  })
+})
+
+describe('records store Kanban view', () => {
+  const stageField: CatalogField = {
+    ...statusField,
+    fieldId: 'fld_stage',
+    displayName: '阶段',
+    ordinal: 2,
+    definition: {
+      type: 'single_select',
+      config: {
+        options: [
+          { key: 's1', label: '阶段一', color: 'purple' },
+          { key: 's2', label: '阶段二', color: 'orange' }
+        ]
+      },
+      nullable: true,
+      defaultValue: null
+    }
+  }
+  const noteFields: CatalogField[] = Array.from({ length: 10 }, (_, index) => ({
+    ...titleField,
+    fieldId: `fld_note_${index}`,
+    displayName: `备注 ${index}`,
+    ordinal: 3 + index
+  }))
+  const kanbanFields = [titleField, statusField, stageField, ...noteFields]
+
+  async function readyKanban() {
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: kanbanFields }
+    })
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  it('switches to Kanban with a default group field, initial card fields and isolated bucket grouping', async () => {
+    const { records } = await readyKanban()
+    records.setGroups([{ fieldId: titleField.fieldId, direction: 'DESC' }])
+    records.toggleRecordSelection(record.id)
+    await records.setColumnSummary(titleField.fieldId, 'count_filled')
+    await records.loadRecords()
+    fakeApi.queryRecords.mockClear()
+
+    await records.setViewType('kanban')
+
+    expect(records.viewType).toBe('kanban')
+    expect(records.kanbanConfig).toMatchObject({
+      groupFieldId: statusField.fieldId,
+      cardFieldIds: [
+        stageField.fieldId,
+        noteFields[0]!.fieldId,
+        noteFields[1]!.fieldId
+      ]
+    })
+    expect(records.selectedRecordIds).toEqual([])
+    const kanbanRequest = fakeApi.queryRecords.mock.calls.at(-1)?.[2] as
+      | RecordQueryRequest
+      | undefined
+    expect(kanbanRequest?.groups).toEqual([
+      { fieldId: statusField.fieldId, direction: 'ASC' }
+    ])
+    expect(kanbanRequest).not.toHaveProperty('summaries')
+    // The user's grid grouping is never overwritten by the Kanban bucket request.
+    expect(records.groups).toEqual([{ fieldId: titleField.fieldId, direction: 'DESC' }])
+
+    fakeApi.queryRecords.mockClear()
+    await records.setViewType('grid')
+    const gridRequest = fakeApi.queryRecords.mock.calls.at(-1)?.[2] as
+      | RecordQueryRequest
+      | undefined
+    expect(records.viewType).toBe('grid')
+    expect(gridRequest?.groups).toEqual([{ fieldId: titleField.fieldId, direction: 'DESC' }])
+    expect(gridRequest?.summaries).toEqual([
+      { fieldId: titleField.fieldId, op: 'count_filled' }
+    ])
+  })
+
+  it('exposes Kanban settings actions with validation and an 8-field cap', async () => {
+    const { records } = await readyKanban()
+    await records.setViewType('kanban')
+    fakeApi.queryRecords.mockClear()
+
+    await records.setKanbanGroupField(stageField.fieldId)
+    expect(records.kanbanConfig?.groupFieldId).toBe(stageField.fieldId)
+    expect(records.kanbanConfig?.cardFieldIds).toEqual([
+      noteFields[0]!.fieldId,
+      noteFields[1]!.fieldId
+    ])
+    expect(
+      (
+        fakeApi.queryRecords.mock.calls.at(-1)?.[2] as RecordQueryRequest | undefined
+      )?.groups
+    ).toEqual([{ fieldId: stageField.fieldId, direction: 'ASC' }])
+
+    // Unknown and non-single_select group fields are ignored.
+    await records.setKanbanGroupField(titleField.fieldId)
+    await records.setKanbanGroupField('fld_missing')
+    expect(records.kanbanConfig?.groupFieldId).toBe(stageField.fieldId)
+
+    records.toggleKanbanCardField(noteFields[2]!.fieldId)
+    expect(records.kanbanConfig?.cardFieldIds).toEqual([
+      noteFields[0]!.fieldId,
+      noteFields[1]!.fieldId,
+      noteFields[2]!.fieldId
+    ])
+    records.toggleKanbanCardField(noteFields[0]!.fieldId)
+    expect(records.kanbanConfig?.cardFieldIds).toEqual([
+      noteFields[1]!.fieldId,
+      noteFields[2]!.fieldId
+    ])
+
+    records.setKanbanCardFields([
+      stageField.fieldId,
+      'fld_missing',
+      noteFields[0]!.fieldId,
+      noteFields[0]!.fieldId,
+      ...noteFields.slice(1).map((field) => field.fieldId)
+    ])
+    expect(records.kanbanConfig?.cardFieldIds).toEqual(
+      noteFields.slice(0, 8).map((field) => field.fieldId)
+    )
+
+    records.toggleKanbanCardField(noteFields[8]!.fieldId)
+    expect(records.kanbanConfig?.cardFieldIds).toHaveLength(8)
+    expect(records.error).toContain('最多展示 8 个摘要字段')
+
+    records.setKanbanHideEmptyColumns(true)
+    expect(records.kanbanConfig?.hideEmptyColumns).toBe(true)
+    records.setKanbanHideEmptyColumns(false)
+    expect(records.kanbanConfig?.hideEmptyColumns).toBe(false)
+  })
+
+  it('moves cards via updateRecordCell and restores the original column through undo', async () => {
+    const { records } = await readyKanban()
+    await records.setViewType('kanban')
+    fakeApi.queryRecords.mockClear()
+    const moved: DataRecord = {
+      ...record,
+      version: 2,
+      fields: { ...record.fields, [statusField.fieldId]: 'done' },
+      updatedAt: '2026-01-02T00:00:00.000Z'
+    }
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [moved],
+      deletedRecordIds: []
+    })
+    fakeApi.queryRecords.mockResolvedValue({
+      records: [moved],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+
+    const ok = await records.updateRecordCell(
+      record.id,
+      statusField.fieldId,
+      'done'
+    )
+    expect(ok).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({
+            kind: 'UPDATE',
+            recordId: record.id,
+            expectedVersion: 1,
+            fields: { [statusField.fieldId]: 'done' }
+          })
+        ]
+      })
+    )
+    // Moving to another lane must refresh groupBuckets even without grid filters/groups.
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(records.records[0]?.fields[statusField.fieldId]).toBe('done')
+    expect(records.canUndo).toBe(true)
+
+    const restored: DataRecord = {
+      ...record,
+      version: 3,
+      fields: { ...record.fields, [statusField.fieldId]: 'todo' },
+      updatedAt: '2026-01-02T00:00:01.000Z'
+    }
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [restored],
+      deletedRecordIds: []
+    })
+    fakeApi.queryRecords.mockResolvedValue({
+      records: [restored],
+      totalCount: 1,
+      limit: 100,
+      offset: 0,
+      hasMore: false,
+      groupBuckets: []
+    })
+    fakeApi.queryRecords.mockClear()
+
+    const undone = await records.undoLastEdit()
+    expect(undone).toBe(true)
+    expect(fakeApi.commitChangeSet).toHaveBeenLastCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({
+            kind: 'UPDATE',
+            recordId: record.id,
+            expectedVersion: 2,
+            fields: { [statusField.fieldId]: 'todo' }
+          })
+        ]
+      })
+    )
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(records.records[0]?.fields[statusField.fieldId]).toBe('todo')
+  })
+
+  it('applies saved Kanban views cleanly, tracks dirty state and saves normalized Kanban config', async () => {
+    const { records } = await readyKanban()
+    const savedKanban: NamedView = {
+      ...view,
+      viewId: 'view_kanban',
+      displayName: '状态看板',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: [stageField.fieldId, noteFields[0]!.fieldId]
+        }
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([savedKanban])
+    await records.loadViews()
+    await records.applyView(savedKanban.viewId)
+    expect(records.viewType).toBe('kanban')
+    expect(records.kanbanConfig).toEqual({
+      groupFieldId: statusField.fieldId,
+      cardFieldIds: [stageField.fieldId, noteFields[0]!.fieldId],
+      hideEmptyColumns: false
+    })
+    expect(records.isActiveViewDirty).toBe(false)
+
+    records.setKanbanHideEmptyColumns(true)
+    expect(records.isActiveViewDirty).toBe(true)
+    records.toggleKanbanCardField(noteFields[1]!.fieldId)
+    expect(records.isActiveViewDirty).toBe(true)
+
+    fakeApi.saveView.mockResolvedValue({
+      ...savedKanban,
+      config: {
+        ...savedKanban.config,
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: [stageField.fieldId, noteFields[0]!.fieldId, noteFields[1]!.fieldId],
+          hideEmptyColumns: true
+        }
+      }
+    })
+    await records.saveCurrentAsView('看板副本')
+    const savedConfig = fakeApi.saveView.mock.calls.at(-1)?.[0]?.config
+    expect(savedConfig).toMatchObject({
+      viewType: 'kanban',
+      kanban: {
+        groupFieldId: statusField.fieldId,
+        cardFieldIds: [
+          stageField.fieldId,
+          noteFields[0]!.fieldId,
+          noteFields[1]!.fieldId
+        ],
+        hideEmptyColumns: true
+      }
+    })
+  })
+
+  it('falls back to the first single_select field or grid with a recoverable notice', async () => {
+    const { records } = await readyKanban()
+    const staleKanban: NamedView = {
+      ...view,
+      viewId: 'view_stale',
+      displayName: '旧看板',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: 'fld_deleted',
+          cardFieldIds: ['fld_deleted', stageField.fieldId, noteFields[0]!.fieldId],
+          hideEmptyColumns: true
+        }
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([staleKanban])
+    await records.loadViews()
+    await records.applyView(staleKanban.viewId)
+    expect(records.viewType).toBe('kanban')
+    expect(records.kanbanConfig).toEqual({
+      groupFieldId: statusField.fieldId,
+      cardFieldIds: [stageField.fieldId, noteFields[0]!.fieldId],
+      hideEmptyColumns: true
+    })
+    expect(records.viewNotice).toContain(statusField.displayName)
+
+    // A table without any single_select field safely degrades to the grid.
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, { ...noteFields[0]!, ordinal: 1 }]
+      }
+    })
+    const workspace = useWorkspaceStore()
+    await workspace.reloadSchema()
+    await records.loadForActiveTable(true)
+    const staleWithoutSelect: NamedView = {
+      ...staleKanban,
+      viewId: 'view_no_select'
+    }
+    fakeApi.listViews.mockResolvedValue([staleWithoutSelect])
+    await records.loadViews()
+    await records.applyView(staleWithoutSelect.viewId)
+    expect(records.viewType).toBe('grid')
+    expect(records.kanbanConfig).toBeNull()
+    expect(records.viewNotice).toContain('表格视图')
+  })
+
+  it('reconciles the active Kanban board after a silent schema refresh changes its fields', async () => {
+    const { workspace, records } = await readyKanban()
+    await records.setViewType('kanban')
+    expect(records.kanbanConfig?.groupFieldId).toBe(statusField.fieldId)
+
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, stageField, ...noteFields.slice(1)]
+      }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+
+    expect(records.viewType).toBe('kanban')
+    expect(records.kanbanConfig).toEqual({
+      groupFieldId: stageField.fieldId,
+      cardFieldIds: [noteFields[1]!.fieldId],
+      hideEmptyColumns: false
+    })
+    expect(records.viewNotice).toContain(stageField.displayName)
+    fakeApi.queryRecords.mockClear()
+    await records.loadRecords({ silent: true })
+    expect(
+      (fakeApi.queryRecords.mock.calls.at(-1)?.[2] as RecordQueryRequest | undefined)?.groups
+    ).toEqual([{ fieldId: stageField.fieldId, direction: 'ASC' }])
+
+    records.dismissViewNotice()
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, { ...noteFields[1]!, ordinal: 1 }]
+      }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+    expect(records.viewType).toBe('grid')
+    expect(records.kanbanConfig).toBeNull()
+    expect(records.viewNotice).toContain('表格视图')
+  })
+
+  it('prunes deleted card fields and reconciles stale group state through loadForActiveTable', async () => {
+    const { workspace, records } = await readyKanban()
+    await records.setViewType('kanban')
+    records.setKanbanHideEmptyColumns(true)
+
+    // Group field still valid: deleted card fields are pruned silently.
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: kanbanFields.filter(
+          (field) => field.fieldId !== noteFields[0]!.fieldId
+        )
+      }
+    })
+    await workspace.reloadSchema()
+    await nextTick()
+    await records.loadForActiveTable()
+    expect(records.viewType).toBe('kanban')
+    expect(records.kanbanConfig).toEqual({
+      groupFieldId: statusField.fieldId,
+      cardFieldIds: [stageField.fieldId, noteFields[1]!.fieldId],
+      hideEmptyColumns: true
+    })
+    expect(records.viewNotice).toBeNull()
+
+    // Force a stale live config after the schema update, then verify loadForActiveTable() repairs it.
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, stageField, ...noteFields.slice(1)]
+      }
+    })
+    await workspace.reloadSchema()
+    await nextTick()
+    records.kanbanConfig = {
+      groupFieldId: statusField.fieldId,
+      cardFieldIds: [stageField.fieldId, noteFields[0]!.fieldId, noteFields[1]!.fieldId],
+      hideEmptyColumns: true
+    }
+    records.dismissViewNotice()
+    await records.loadForActiveTable()
+    expect(records.viewType).toBe('kanban')
+    expect(records.kanbanConfig).toEqual({
+      groupFieldId: stageField.fieldId,
+      cardFieldIds: [noteFields[1]!.fieldId],
+      hideEmptyColumns: true
+    })
+    expect(records.viewNotice).toContain(stageField.displayName)
+  })
+
+  it('reconciles deleted sort, group and filter fields after schema deletion without sort errors', async () => {
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+
+    records.setSorts([{ fieldId: statusField.fieldId, direction: 'ASC' }])
+    records.setGroups([{ fieldId: statusField.fieldId, direction: 'ASC' }])
+    records.setFilter({
+      kind: 'predicate',
+      fieldId: statusField.fieldId,
+      operator: 'EQ',
+      value: { type: 'STRING', value: 'todo' }
+    })
+    records.setColumnWidth(statusField.fieldId, 220)
+    records.toggleFieldHidden(statusField.fieldId)
+    records.reorderViewField(statusField.fieldId, 0)
+    await records.setColumnSummary(statusField.fieldId, 'count_filled')
+    await records.setViewType('kanban')
+    expect(records.viewType).toBe('kanban')
+
+    fakeApi.queryRecords.mockImplementation(
+      async (_baseId: string, _tableId: string, query: RecordQueryRequest) => {
+        const referencesDeletedField =
+          (query.sorts ?? []).some((spec) => spec.fieldId === statusField.fieldId) ||
+          (query.groups ?? []).some((spec) => spec.fieldId === statusField.fieldId)
+        if (referencesDeletedField) {
+          throw new JimoError(
+            'INVALID_QUERY',
+            `Unknown sort field: ${statusField.fieldId}`
+          )
+        }
+        return {
+          records: [record],
+          totalCount: 1,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+          groupBuckets: []
+        }
+      }
+    )
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: [titleField] }
+    })
+    fakeApi.deleteField.mockResolvedValue(undefined)
+
+    await workspace.deleteField(table.tableId, statusField.fieldId)
+    await nextTick()
+    await records.loadForActiveTable()
+
+    expect(workspace.error).toBeNull()
+    expect(records.error).toBeNull()
+    expect(records.viewType).toBe('grid')
+    expect(records.kanbanConfig).toBeNull()
+    expect(records.sorts).toEqual([])
+    expect(records.groups).toEqual([])
+    expect(records.filter).toEqual({ kind: 'matchAll' })
+    expect(records.hiddenFieldIds).toEqual([])
+    expect(records.fieldOrder).toEqual([titleField.fieldId])
+    expect(records.columnSummaries).toEqual({})
+    expect(records.columnWidths).toEqual({})
+    expect(records.viewNotice).toContain(statusField.fieldId)
+    expect(records.viewNotice).toContain('表格视图')
+
+    const lastQuery = fakeApi.queryRecords.mock.calls.at(-1)?.[2] as
+      | RecordQueryRequest
+      | undefined
+    expect(lastQuery?.sorts ?? []).toEqual([])
+    expect(lastQuery?.groups ?? []).toEqual([])
+    expect(lastQuery?.filter).toEqual({ kind: 'matchAll' })
+  })
+})
+
+describe('records store transient notice reset', () => {
+  it('clears the shared transient notice when switching tables', async () => {
+    const tableB: CatalogTable = {
+      ...table,
+      tableId: 'tbl_notice_b',
+      displayName: '通知 B'
+    }
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      tables: [table, tableB],
+      fieldsByTableId: {
+        ...schema.fieldsByTableId,
+        [tableB.tableId]: [{ ...titleField, tableId: tableB.tableId }]
+      }
+    })
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+
+    records.showNotice('表 A 保存提示')
+    expect(records.transientNotice).toBe('表 A 保存提示')
+    const seqBefore = records.transientNoticeSeq
+
+    workspace.selectTable(tableB.tableId)
+    await records.loadForActiveTable()
+
+    expect(workspace.activeTableId).toBe(tableB.tableId)
+    expect(records.transientNotice).toBeNull()
+    expect(records.transientNoticeSeq).toBe(seqBefore)
   })
 })

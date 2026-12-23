@@ -2,7 +2,9 @@ import { z } from 'zod'
 import {
   COLUMN_SUMMARY_OPS,
   FIELD_TYPES,
+  MAX_KANBAN_CARD_FIELDS,
   MAX_NAMED_VIEW_FIELD_ORDER,
+  NAMED_VIEW_TYPES,
   SELECT_COLORS,
   type ColumnSummaryOp,
   type FieldDefinition,
@@ -322,6 +324,33 @@ const viewFieldOrderSchema = z
   )
   .describe('View-owned column order; absent means the table ordinal order')
 
+const kanbanFieldIdSchema = z
+  .string()
+  .min(1)
+  .refine((fieldId) => fieldId.trim().length > 0, {
+    message: 'kanban field ids must be non-empty'
+  })
+  .refine((fieldId) => !FORBIDDEN_CONFIG_KEYS.has(fieldId), {
+    message: 'kanban field ids must not be prototype-sensitive keys'
+  })
+
+const kanbanCardFieldIdsSchema = z
+  .array(kanbanFieldIdSchema)
+  .max(MAX_KANBAN_CARD_FIELDS)
+  .refine((fieldIds) => new Set(fieldIds).size === fieldIds.length, {
+    message: 'kanban cardFieldIds must not contain duplicate field ids'
+  })
+  .describe(`Ordered card summary field ids (at most ${MAX_KANBAN_CARD_FIELDS})`)
+
+const kanbanConfigSchema = z.preprocess(
+  rejectForbiddenConfigKeys,
+  z.object({
+    groupFieldId: kanbanFieldIdSchema.describe('single_select field whose options define lanes'),
+    cardFieldIds: kanbanCardFieldIdsSchema.optional(),
+    hideEmptyColumns: z.boolean().optional()
+  })
+)
+
 export const namedViewConfigSchema = z.object({
   filter: queryFilterNodeSchema.describe('Saved filter tree'),
   sorts: z
@@ -341,7 +370,20 @@ export const namedViewConfigSchema = z.object({
   frozenColumns: z
     .union([z.literal(0), z.literal(1)])
     .optional()
-    .describe('Number of leading columns pinned in this view; omitted or 0 means none')
+    .describe('Number of leading columns pinned in this view; omitted or 0 means none'),
+  viewType: z
+    .enum([...NAMED_VIEW_TYPES])
+    .optional()
+    .describe('View form; omitted or grid uses the data grid'),
+  kanban: kanbanConfigSchema.optional().describe('Kanban board configuration')
+}).superRefine((value, ctx) => {
+  if (value.viewType === 'kanban' && value.kanban === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['kanban'],
+      message: 'kanban config is required when viewType is kanban'
+    })
+  }
 })
 
 export type TypedQueryValueInput = z.infer<typeof typedQueryValueSchema>

@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, nextTick } from 'vue'
 import { Switch } from '@arco-design/web-vue'
-import type { CatalogField } from '@shared/catalog/catalog-types'
+import type { AttachmentItemMetadata, CatalogField } from '@shared/catalog/catalog-types'
 import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
 import RecordDrawer from './RecordDrawer.vue'
 import recordDrawerSource from './RecordDrawer.vue?raw'
@@ -857,6 +857,302 @@ describe('RecordDrawer backlink refresh generation', () => {
     await nextTick()
     expect(fakeRuntimeApi.listRecordBacklinks).toHaveBeenCalledTimes(3)
     expect(wrapper.find('.backlinks-section').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('RecordDrawer create-mode prefilled fields', () => {
+  it('merges initialFields without marking a fresh draft dirty and refreshes on new prefill', async () => {
+    const onDirtyChange = vi.fn()
+    const onSave = vi.fn()
+    const wrapper = mount(RecordDrawer, {
+      attrs: { onDirtyChange, onSave },
+      props: {
+        visible: true,
+        record: null,
+        fields: [notesField, countField],
+        saving: false,
+        creating: true,
+        initialFields: { fld_notes: '来自列', fld_count: 7 },
+        error: null
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+    await nextTick()
+    expect(
+      (wrapper.find('[data-field-id="fld_notes"] textarea').element as HTMLTextAreaElement)
+        .value
+    ).toBe('来自列')
+    expect(
+      (wrapper.find('[data-field-id="fld_count"] input').element as HTMLInputElement).value
+    ).toBe('7')
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false)
+    expect(onDirtyChange.mock.calls.every((call) => call[0] === false)).toBe(true)
+
+    await wrapper.setProps({ initialFields: { fld_notes: '第二列', fld_count: 0 } })
+    await nextTick()
+    expect(
+      (wrapper.find('[data-field-id="fld_notes"] textarea').element as HTMLTextAreaElement)
+        .value
+    ).toBe('第二列')
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false)
+
+    const saveButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('保存记录'))
+    await saveButton?.trigger('click')
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ fld_notes: '第二列', fld_count: 0 }),
+      undefined
+    )
+    wrapper.unmount()
+  })
+})
+
+describe('RecordDrawer save keyboard shortcut', () => {
+  function mountShortcutDrawer(
+    options: {
+      saving?: boolean
+      shortcutDisabled?: boolean
+      onSave?: ReturnType<typeof vi.fn>
+    } = {}
+  ) {
+    return mount(RecordDrawer, {
+      attrs: { onSave: options.onSave ?? vi.fn() },
+      props: {
+        visible: true,
+        record,
+        fields: [notesField, countField],
+        saving: options.saving ?? false,
+        shortcutDisabled: options.shortcutDisabled ?? false,
+        error: null
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+  }
+
+  function dispatchSaveShortcut(
+    target: EventTarget,
+    init: KeyboardEventInit = {}
+  ): KeyboardEvent {
+    const event = new KeyboardEvent('keydown', {
+      key: 's',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+      ...init
+    })
+    target.dispatchEvent(event)
+    return event
+  }
+
+  it('saves on Ctrl+S and Cmd+S and ignores IME and modifier variants', () => {
+    const onSave = vi.fn()
+    const wrapper = mountShortcutDrawer({ onSave })
+    const target = wrapper.find('[data-field-id="fld_notes"] textarea')
+      .element as HTMLElement
+
+    const ctrlEvent = dispatchSaveShortcut(target)
+    expect(ctrlEvent.defaultPrevented).toBe(true)
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ fld_notes: 'existing notes', fld_count: 42 }),
+      { expectedVersion: 3 }
+    )
+
+    const metaEvent = dispatchSaveShortcut(target, {
+      key: 'S',
+      ctrlKey: false,
+      metaKey: true
+    })
+    expect(metaEvent.defaultPrevented).toBe(true)
+    expect(onSave).toHaveBeenCalledTimes(2)
+
+    const composing = new KeyboardEvent('keydown', {
+      key: 's',
+      ctrlKey: true,
+      isComposing: true,
+      bubbles: true,
+      cancelable: true
+    })
+    target.dispatchEvent(composing)
+    expect(composing.defaultPrevented).toBe(false)
+    expect(onSave).toHaveBeenCalledTimes(2)
+
+    const keyCode229 = new KeyboardEvent('keydown', {
+      key: 's',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true
+    })
+    Object.defineProperty(keyCode229, 'keyCode', { value: 229 })
+    target.dispatchEvent(keyCode229)
+    expect(keyCode229.defaultPrevented).toBe(false)
+    expect(onSave).toHaveBeenCalledTimes(2)
+
+    for (const init of [
+      { ctrlKey: true, shiftKey: true },
+      { ctrlKey: true, altKey: true },
+      { ctrlKey: false, metaKey: false }
+    ]) {
+      const variant = dispatchSaveShortcut(target, init)
+      expect(variant.defaultPrevented).toBe(false)
+    }
+    expect(onSave).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('does not save while saving, disabled, or blocked by a confirmation modal', () => {
+    const onSave = vi.fn()
+    const savingWrapper = mountShortcutDrawer({ saving: true, onSave })
+    const savingEvent = dispatchSaveShortcut(
+      savingWrapper.find('[data-field-id="fld_notes"] textarea').element as HTMLElement
+    )
+    expect(savingEvent.defaultPrevented).toBe(false)
+    expect(onSave).not.toHaveBeenCalled()
+    savingWrapper.unmount()
+
+    const disabledWrapper = mountShortcutDrawer({ shortcutDisabled: true, onSave })
+    const disabledEvent = dispatchSaveShortcut(
+      disabledWrapper.find('[data-field-id="fld_notes"] textarea').element as HTMLElement
+    )
+    expect(disabledEvent.defaultPrevented).toBe(false)
+    expect(onSave).not.toHaveBeenCalled()
+    disabledWrapper.unmount()
+
+    const modalWrapper = mountShortcutDrawer({ onSave })
+    const dialog = document.createElement('div')
+    dialog.className = 'navigation-confirm-dialog'
+    document.body.appendChild(dialog)
+    try {
+      const modalEvent = dispatchSaveShortcut(
+        modalWrapper.find('[data-field-id="fld_notes"] textarea').element as HTMLElement
+      )
+      expect(modalEvent.defaultPrevented).toBe(false)
+      expect(onSave).not.toHaveBeenCalled()
+    } finally {
+      dialog.remove()
+      modalWrapper.unmount()
+    }
+  })
+
+  it('honors already-prevented Ctrl/Cmd+S events', () => {
+    const onSave = vi.fn()
+    const wrapper = mountShortcutDrawer({ onSave })
+    const target = wrapper.find('[data-field-id="fld_notes"] textarea')
+      .element as HTMLElement
+    const blocker = (event: KeyboardEvent): void => event.preventDefault()
+    target.addEventListener('keydown', blocker)
+    try {
+      const event = dispatchSaveShortcut(target)
+      expect(event.defaultPrevented).toBe(true)
+      expect(onSave).not.toHaveBeenCalled()
+    } finally {
+      target.removeEventListener('keydown', blocker)
+      wrapper.unmount()
+    }
+  })
+
+  it('blocks save click and Ctrl/Cmd+S while an attachment upload is pending', async () => {
+    const attachmentField = field('fld_attachment', 'attachment', {
+      type: 'attachment',
+      config: {},
+      nullable: true,
+      defaultValue: null
+    })
+    const onSave = vi.fn()
+    let resolveUpload!: (metadata: AttachmentItemMetadata) => void
+    const uploadPromise = new Promise<AttachmentItemMetadata>((resolve) => {
+      resolveUpload = resolve
+    })
+    fakeRuntimeApi.saveAttachment.mockReturnValueOnce(uploadPromise)
+    const wrapper = mount(RecordDrawer, {
+      attrs: { onSave },
+      props: {
+        visible: true,
+        record,
+        fields: [attachmentField],
+        saving: false,
+        error: null
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub
+        }
+      }
+    })
+    const input = wrapper.find('input[type="file"]')
+    const fakeFile = {
+      name: 'doc.pdf',
+      type: 'application/pdf',
+      arrayBuffer: async () => new ArrayBuffer(4)
+    }
+    Object.defineProperty(input.element, 'files', {
+      configurable: true,
+      value: [fakeFile]
+    })
+    await input.trigger('change')
+    await nextTick()
+    expect(fakeRuntimeApi.saveAttachment).toHaveBeenCalledTimes(1)
+
+    const saveButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('保存记录'))!
+    expect(saveButton.attributes('disabled')).toBeDefined()
+    await saveButton.trigger('click')
+    expect(onSave).not.toHaveBeenCalled()
+    const blockedKey = dispatchSaveShortcut(wrapper.find('.record-form').element)
+    expect(blockedKey.defaultPrevented).toBe(false)
+    expect(onSave).not.toHaveBeenCalled()
+
+    const metadata: AttachmentItemMetadata = {
+      attachmentId: 'att_uploaded',
+      fileName: 'doc.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 4,
+      sha256: 'b'.repeat(64),
+      createdAt: now
+    }
+    resolveUpload(metadata)
+    await flushPromises()
+    await nextTick()
+    expect(saveButton.attributes('disabled')).toBeUndefined()
+
+    await saveButton.trigger('click')
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(onSave).toHaveBeenLastCalledWith(
+      expect.objectContaining({ fld_attachment: [metadata] }),
+      { expectedVersion: 3 }
+    )
+    const allowedKey = dispatchSaveShortcut(wrapper.find('.record-form').element)
+    expect(allowedKey.defaultPrevented).toBe(true)
+    expect(onSave).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 })

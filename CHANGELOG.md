@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Added
+- Kanban View (`viewType: 'kanban'` and `kanban: { groupFieldId, cardFieldIds?, hideEmptyColumns? }` in `NamedViewConfig`, zero SQLite schema migration with `CATALOG_SCHEMA_VERSION` staying at `1`, 100% backward compatible with `v0.1.x` backups): toolbar `表格 | 看板` mode switcher and "看板设置" popover (grouping `single_select` field selector, up to 8 card summary fields, hide-empty-columns toggle), `ViewTabs` Kanban icon indicator, `KanbanBoard` monochrome swimlanes with `groupBuckets` full-filtered-set column totals and pagination banner, drag-and-drop cross-lane status moves reusing optimistic concurrency (`expectedVersion`), Live Sync and 20-step `Ctrl/Cmd+Z` undo, teleported viewport-clamped/scrollable card `⋯` action menu with full keyboard focus entry & Arrow/Home/End/Escape/Tab navigation, clickable card relation chips, inline text quick-create with IME/submission-lock/generation/context isolation and prefilled `RecordDrawer` fallback (with dirty-draft confirmation) for non-text or required-field tables, no-`single_select` empty guidance, plus `NamedViewStore` validation, `duplicateTable` Kanban field-id remapping, and strict MCP `namedViewConfigSchema` support.
+- Record inspector save feedback and shortcut: monochrome `未保存` badge beside `记录 · vN`, strict success-only 1.8s in-place `✓ 已保存` / `✓ 已创建` feedback with context/edit/unmount timer cleanup, shared `records-store` 2s bottom-center frosted toast (`记录已保存` / `记录已创建` / `已撤销上一步编辑`) with unmount and table-switch cleanup, and `Ctrl/Cmd+S` save shortcut in `RecordDrawer` (guarded against IME, `defaultPrevented`, `saving`, `attachmentUploading`, and open confirmation dialogs) documented in Settings.
+
+### Fixed
+- Upgraded workspace overlay visibility detection (`hasVisibleWorkspaceOverlay`) to walk ancestor containers and verify inner `.arco-modal` / `.arco-drawer` visibility so closed Arco modal containers no longer block `Ctrl/Cmd+Z` workspace undo.
+- Upgraded schema-change reconciliation (`reconcileActiveQueryWithSchema` + defensive `requestForPage` filtering) to prune deleted field IDs from active `sorts`, `groups`, `filter`, `hiddenFieldIds`, `fieldOrder`, `columnSummaries`, `columnWidths`, and Kanban config, eliminating `Unknown sort field` errors after deleting fields.
+
 ## [0.1.7] - 2026-12-23
 
 ### Fixed

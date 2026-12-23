@@ -18,6 +18,8 @@ const props = defineProps<{
   fields: CatalogField[]
   saving: boolean
   creating?: boolean
+  initialFields?: Record<string, unknown> | null
+  shortcutDisabled?: boolean
   error: string | null
   baseId?: string
   tableId?: string
@@ -193,9 +195,16 @@ function resetDraft(): void {
     delete draft[key]
   }
   for (const field of props.fields) {
+    const hasInitial =
+      !props.record &&
+      props.initialFields !== null &&
+      props.initialFields !== undefined &&
+      Object.hasOwn(props.initialFields, field.fieldId)
     const value = props.record
       ? props.record.fields[field.fieldId]
-      : field.definition.defaultValue
+      : hasInitial
+        ? props.initialFields?.[field.fieldId]
+        : field.definition.defaultValue
     draft[field.fieldId] = toDraftValue(field, value)
   }
   draftRecordMeta.id = props.record?.id ?? null
@@ -260,6 +269,17 @@ watch(
     resetDraft()
   },
   { immediate: true }
+)
+
+watch(
+  () => props.initialFields,
+  (next, previous) => {
+    if (!props.creating || !props.visible || next === previous) {
+      return
+    }
+    externalChangeState.value = null
+    resetDraft()
+  }
 )
 
 watch(
@@ -678,6 +698,9 @@ function coerceForSave(field: CatalogField, value: unknown): unknown {
 }
 
 function save(): void {
+  if (attachmentUploading.value) {
+    return
+  }
   localError.value = null
   try {
     const fields: Record<string, unknown> = {}
@@ -696,6 +719,49 @@ function save(): void {
   }
 }
 
+function hasOpenConfirmationModal(): boolean {
+  if (typeof document === 'undefined') {
+    return false
+  }
+  const dialogs = document.querySelectorAll<HTMLElement>(
+    '.navigation-confirm-dialog, .navigation-confirm-backdrop'
+  )
+  return Array.from(dialogs).some((dialog) => {
+    if (dialog.hidden || dialog.getAttribute('aria-hidden') === 'true') {
+      return false
+    }
+    const style = window.getComputedStyle(dialog)
+    return style.display !== 'none' && style.visibility !== 'hidden'
+  })
+}
+
+function onRecordKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented) {
+    return
+  }
+  if (
+    !(event.ctrlKey || event.metaKey) ||
+    event.altKey ||
+    event.shiftKey ||
+    event.key.toLowerCase() !== 's'
+  ) {
+    return
+  }
+  if (event.isComposing || event.keyCode === 229) {
+    return
+  }
+  if (
+    props.saving ||
+    attachmentUploading.value ||
+    props.shortcutDisabled ||
+    hasOpenConfirmationModal()
+  ) {
+    return
+  }
+  event.preventDefault()
+  save()
+}
+
 function setDraft(fieldId: string, value: unknown): void {
   draft[fieldId] = value
 }
@@ -706,7 +772,12 @@ function close(): void {
 </script>
 
 <template>
-  <component :is="embedded ? 'div' : 'a-drawer'" v-bind="drawerProps" @cancel="close">
+  <component
+    :is="embedded ? 'div' : 'a-drawer'"
+    v-bind="drawerProps"
+    @cancel="close"
+    @keydown="onRecordKeydown"
+  >
     <div class="record-form">
       <div v-if="record" class="record-meta">
         版本 {{ record.version }} · 创建 {{ new Date(record.createdAt).toLocaleString() }} · 更新
@@ -1020,7 +1091,14 @@ function close(): void {
 
       <footer class="form-actions">
         <button type="button" class="form-link" @click="close">取消</button>
-        <a-button type="primary" :loading="saving" @click="save">保存记录</a-button>
+        <a-button
+          type="primary"
+          :loading="saving"
+          :disabled="saving || attachmentUploading"
+          @click="save"
+        >
+          保存记录
+        </a-button>
       </footer>
     </div>
   </component>

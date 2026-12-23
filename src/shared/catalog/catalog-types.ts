@@ -177,6 +177,20 @@ export function isColumnSummaryOpSupported(
 /** Payload cap shared by the table engine and the MCP schema for `NamedViewConfig.fieldOrder`. */
 export const MAX_NAMED_VIEW_FIELD_ORDER = 500
 
+export const NAMED_VIEW_TYPES = ['grid', 'kanban'] as const
+export type NamedViewType = (typeof NAMED_VIEW_TYPES)[number]
+
+export const MAX_KANBAN_CARD_FIELDS = 8
+
+export interface KanbanViewConfig {
+  /** `single_select` field whose options define board columns. */
+  groupFieldId: string
+  /** Ordered secondary fields displayed on each card (max 8). */
+  cardFieldIds?: string[]
+  /** Hide columns that currently contain zero matching cards. */
+  hideEmptyColumns?: boolean
+}
+
 export interface NamedViewConfig {
   filter: QueryFilterNode
   sorts: QuerySortSpec[]
@@ -193,6 +207,10 @@ export interface NamedViewConfig {
   columnSummaries?: Record<string, ColumnSummaryOp>
   /** Number of leading columns pinned in this view; omitted/0 means no frozen columns. */
   frozenColumns?: 0 | 1
+  /** View form; omitted or `'grid'` means the classic data grid. */
+  viewType?: NamedViewType
+  /** Kanban-only configuration; omitted for grid views. */
+  kanban?: KanbanViewConfig
 }
 
 export interface NamedView {

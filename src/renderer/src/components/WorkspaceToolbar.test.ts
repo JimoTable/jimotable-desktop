@@ -2,7 +2,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
-import type { CatalogField, FieldDefinition, FieldType } from '@shared/catalog/catalog-types'
+import type {
+  CatalogField,
+  FieldDefinition,
+  FieldType,
+  KanbanViewConfig,
+  NamedViewType
+} from '@shared/catalog/catalog-types'
 import type { QueryGroupSpec } from '@shared/query-dsl/query-dsl-types'
 import WorkspaceToolbar from './WorkspaceToolbar.vue'
 
@@ -138,6 +144,8 @@ function mountToolbar(
     groups: QueryGroupSpec[]
     hiddenFieldIds: string[]
     fields: CatalogField[]
+    viewType: NamedViewType
+    kanbanConfig: KanbanViewConfig | null
   }> = {},
   listeners: Record<string, unknown> = {}
 ) {
@@ -151,7 +159,9 @@ function mountToolbar(
       sorts: [],
       groups: overrides.groups ?? [],
       hiddenFieldIds: overrides.hiddenFieldIds ?? [],
-      loading: false
+      loading: false,
+      viewType: overrides.viewType ?? 'grid',
+      kanbanConfig: overrides.kanbanConfig ?? null
     },
     global: {
       components: {
@@ -454,6 +464,128 @@ describe('WorkspaceToolbar fields popover reordering', () => {
 
     await rows[0]?.trigger('dragstart')
     expect(reorderField).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
+
+describe('WorkspaceToolbar view type switcher and Kanban settings', () => {
+  const priorityField = toolbarField('fld_priority', '优先级', 'single_select', {
+    definition: {
+      type: 'single_select',
+      config: {
+        options: [
+          { key: 'high', label: '高', color: 'red' },
+          { key: 'low', label: '低', color: 'gray' }
+        ]
+      },
+      nullable: true,
+      defaultValue: null
+    }
+  })
+
+  it('renders a compact radiogroup and emits view type changes', async () => {
+    const updateViewType = vi.fn()
+    const wrapper = mountToolbar({}, { 'onUpdate:viewType': updateViewType })
+    const group = wrapper.find('[role="radiogroup"]')
+    expect(group.exists()).toBe(true)
+    const options = group.findAll('[role="radio"]')
+    expect(options.map((option) => option.text())).toEqual(['表格', '看板'])
+    expect(options[0]?.attributes('aria-checked')).toBe('true')
+    expect(options[1]?.attributes('aria-checked')).toBe('false')
+
+    await options[1]?.trigger('click')
+    expect(updateViewType).toHaveBeenCalledWith('kanban')
+
+    await options[0]?.trigger('click')
+    expect(updateViewType).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('hides grid-only Group and Fields controls in Kanban mode and shows board settings', () => {
+    const wrapper = mountToolbar({ viewType: 'kanban' })
+    const buttonTexts = wrapper.findAll('button').map((button) => button.text())
+    expect(buttonTexts.some((text) => text.includes('分组'))).toBe(false)
+    expect(buttonTexts.some((text) => text === '字段')).toBe(false)
+    expect(buttonTexts.some((text) => text.includes('看板设置'))).toBe(true)
+    expect(wrapper.find('.toolbar-search-input').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('emits group field, card summary field and hide-empty-columns changes', async () => {
+    const setGroupField = vi.fn()
+    const toggleCardField = vi.fn()
+    const setHideEmpty = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: [nameField, roleField, priorityField, noteField, activeField],
+        viewType: 'kanban',
+        kanbanConfig: {
+          groupFieldId: roleField.fieldId,
+          cardFieldIds: [activeField.fieldId],
+          hideEmptyColumns: false
+        }
+      },
+      {
+        onSetKanbanGroupField: setGroupField,
+        onToggleKanbanCardField: toggleCardField,
+        onSetKanbanHideEmptyColumns: setHideEmpty
+      }
+    )
+    const panel = wrapper.find('.kanban-settings-panel')
+    expect(panel.exists()).toBe(true)
+    const select = panel.find('.kanban-group-select')
+    const optionValues = select.findAll('option').map((option) => option.element.value)
+    expect(optionValues).toEqual([roleField.fieldId, priorityField.fieldId])
+    await select.setValue(priorityField.fieldId)
+    expect(setGroupField).toHaveBeenCalledWith(priorityField.fieldId)
+
+    // Group field is excluded from card summary candidates.
+    expect(panel.findAll('.kanban-card-field-row[data-field-id]').map((row) => row.attributes('data-field-id'))).not.toContain(
+      roleField.fieldId
+    )
+    const activeRow = panel
+      .findAll('.kanban-card-field-row[data-field-id]')
+      .find((row) => row.attributes('data-field-id') === activeField.fieldId)
+    expect(activeRow?.find('input[type="checkbox"]').attributes('checked')).toBeDefined()
+    await activeRow?.find('input[type="checkbox"]').trigger('change')
+    expect(toggleCardField).toHaveBeenCalledWith(activeField.fieldId)
+
+    const hideEmpty = panel.find('input[aria-label="隐藏空列"]')
+    expect((hideEmpty.element as HTMLInputElement).checked).toBe(false)
+    await hideEmpty.setValue(true)
+    expect(setHideEmpty).toHaveBeenCalledWith(true)
+    wrapper.unmount()
+  })
+
+  it('caps selectable card summary fields at 8', async () => {
+    const candidateFields = Array.from({ length: 10 }, (_, index) =>
+      toolbarField(`fld_c_${index}`, `候选 ${index}`, 'short_text')
+    )
+    const eightIds = candidateFields.slice(0, 8).map((field) => field.fieldId)
+    const toggleCardField = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: [roleField, ...candidateFields],
+        viewType: 'kanban',
+        kanbanConfig: { groupFieldId: roleField.fieldId, cardFieldIds: eightIds }
+      },
+      { onToggleKanbanCardField: toggleCardField }
+    )
+    const panel = wrapper.find('.kanban-settings-panel')
+    expect(panel.find('.kanban-settings-heading').text()).toContain('8/8')
+    const ninthRow = panel
+      .findAll('.kanban-card-field-row[data-field-id]')
+      .find((row) => row.attributes('data-field-id') === candidateFields[8]!.fieldId)
+    const ninthCheckbox = ninthRow?.find('input[type="checkbox"]')
+    expect(ninthCheckbox?.attributes('disabled')).toBeDefined()
+    await ninthCheckbox?.trigger('change')
+    expect(toggleCardField).not.toHaveBeenCalled()
+
+    const firstRow = panel
+      .findAll('.kanban-card-field-row[data-field-id]')
+      .find((row) => row.attributes('data-field-id') === candidateFields[0]!.fieldId)
+    await firstRow?.find('input[type="checkbox"]').trigger('change')
+    expect(toggleCardField).toHaveBeenCalledWith(candidateFields[0]!.fieldId)
     wrapper.unmount()
   })
 })

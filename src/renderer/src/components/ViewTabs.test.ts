@@ -286,3 +286,27 @@ describe('ViewTabs open menu tracking', () => {
     expect(wrapper.findAll('.view-tab-group.menu-open')).toHaveLength(0)
   })
 })
+
+describe('ViewTabs Kanban view indicator', () => {
+  it('shows a subtle board icon only on saved Kanban views', () => {
+    const gridView = namedView('view_grid', '网格视图')
+    const kanbanView: NamedView = {
+      ...namedView('view_kanban', '看板视图'),
+      config: {
+        ...namedView('view_kanban', '看板视图').config,
+        viewType: 'kanban',
+        kanban: { groupFieldId: 'fld_status' }
+      }
+    }
+    const { wrapper } = mountViewTabs({
+      views: [gridView, kanbanView],
+      activeViewId: 'view_grid'
+    })
+    const groups = wrapper.findAll('.view-tab-group')
+    // Index 0 is the default table view; saved views follow.
+    expect(groups[1]?.find('.view-type-icon').exists()).toBe(false)
+    expect(groups[2]?.find('.view-type-icon').exists()).toBe(true)
+    expect(groups[2]?.find('.view-type-icon').attributes('title')).toBe('看板视图')
+    expect(groups[2]?.text()).toContain('看板视图')
+  })
+})

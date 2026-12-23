@@ -57,9 +57,53 @@ vi.mock('../components/WorkspaceToolbar.vue', async () => {
   return {
     default: defineComponent({
       name: 'WorkspaceToolbar',
-      props: { fields: { type: Array, default: () => [] } },
-      emits: ['reorder-field'],
+      props: {
+        fields: { type: Array, default: () => [] },
+        viewType: { type: String, default: 'grid' },
+        kanbanConfig: { type: Object, default: null }
+      },
+      emits: [
+        'reorder-field',
+        'update:viewType',
+        'set-kanban-group-field',
+        'toggle-kanban-card-field',
+        'set-kanban-hide-empty-columns'
+      ],
       setup: () => () => h('div', { class: 'workspace-toolbar-stub' })
+    })
+  }
+})
+
+vi.mock('../components/KanbanBoard.vue', async () => {
+  const { defineComponent, h } = await import('vue')
+  return {
+    default: defineComponent({
+      name: 'KanbanBoard',
+      props: {
+        fields: { type: Array, default: () => [] },
+        records: { type: Array, default: () => [] },
+        groupBuckets: { type: Array, default: () => [] },
+        totalCount: { type: Number, default: 0 },
+        offset: { type: Number, default: 0 },
+        limit: { type: Number, default: 100 },
+        groupFieldId: { type: String, default: null },
+        cardFieldIds: { type: Array, default: () => [] },
+        hideEmptyColumns: { type: Boolean, default: false },
+        saving: { type: Boolean, default: false },
+        loading: { type: Boolean, default: false },
+        contextKey: { type: String, default: null }
+      },
+      emits: [
+        'move-card',
+        'quick-create-card',
+        'add-record-in-column',
+        'open-record',
+        'open-linked-record',
+        'duplicate-record',
+        'delete-record',
+        'add-select-field'
+      ],
+      setup: () => () => h('div', { class: 'kanban-board-stub' })
     })
   }
 })
@@ -132,6 +176,7 @@ vi.mock('../components/TableTransferDrawer.vue', async () => {
 })
 
 import RecordsWorkspaceView from './RecordsWorkspaceView.vue'
+import { useInspectorStore } from '../stores/inspector-store'
 import { useRecordsStore } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
 
@@ -728,6 +773,80 @@ describe('RecordsWorkspaceView workspace undo shortcut and transient notices', (
     wrapper.unmount()
   })
 
+  it('does not treat closed Arco modal or drawer containers as blocking overlays', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    await seedUndoEntry(records)
+    const undoSpy = vi.spyOn(records, 'undoLastEdit').mockResolvedValue(true)
+    const modalContainer = document.createElement('div')
+    modalContainer.className = 'arco-modal-container'
+    modalContainer.style.display = 'none'
+    modalContainer.innerHTML =
+      '<div class="arco-modal-wrapper"><div class="arco-modal"></div></div>'
+    const drawerContainer = document.createElement('div')
+    drawerContainer.className = 'arco-drawer-container'
+    drawerContainer.style.display = 'none'
+    drawerContainer.innerHTML =
+      '<div class="arco-drawer-wrapper"><div class="arco-drawer"></div></div>'
+    document.body.append(modalContainer, drawerContainer)
+    try {
+      const event = dispatchUndoKeydown()
+      await flushPromises()
+      expect(undoSpy).toHaveBeenCalledTimes(1)
+      expect(event.defaultPrevented).toBe(true)
+    } finally {
+      modalContainer.remove()
+      drawerContainer.remove()
+      undoSpy.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
+  it('still blocks undo when an Arco modal or drawer is genuinely visible', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    await seedUndoEntry(records)
+    const undoSpy = vi.spyOn(records, 'undoLastEdit').mockResolvedValue(true)
+    const modalWrapper = document.createElement('div')
+    modalWrapper.className = 'arco-modal-wrapper'
+    const modal = document.createElement('div')
+    modal.className = 'arco-modal'
+    modalWrapper.appendChild(modal)
+    document.body.appendChild(modalWrapper)
+    const drawerWrapper = document.createElement('div')
+    drawerWrapper.className = 'arco-drawer-wrapper'
+    const drawer = document.createElement('div')
+    drawer.className = 'arco-drawer'
+    drawerWrapper.appendChild(drawer)
+    try {
+      let event = dispatchUndoKeydown()
+      await flushPromises()
+      expect(undoSpy).not.toHaveBeenCalled()
+      expect(event.defaultPrevented).toBe(false)
+      modalWrapper.remove()
+
+      document.body.appendChild(drawerWrapper)
+      event = dispatchUndoKeydown()
+      await flushPromises()
+      expect(undoSpy).not.toHaveBeenCalled()
+      expect(event.defaultPrevented).toBe(false)
+
+      // A visible wrapper around a hidden inner modal/drawer must not block undo either.
+      modal.style.display = 'none'
+      modalWrapper.appendChild(modal)
+      drawer.style.display = 'none'
+      drawerWrapper.appendChild(drawer)
+      document.body.appendChild(modalWrapper)
+      event = dispatchUndoKeydown()
+      await flushPromises()
+      expect(undoSpy).toHaveBeenCalledTimes(1)
+      expect(event.defaultPrevented).toBe(true)
+    } finally {
+      modalWrapper.remove()
+      drawerWrapper.remove()
+      undoSpy.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('shows grid-notice transiently and clears its timer on unmount', async () => {
     const { wrapper } = await mountWorkspace([])
     const grid = wrapper.findComponent({ name: 'DataGrid' })
@@ -767,6 +886,395 @@ describe('RecordsWorkspaceView workspace undo shortcut and transient notices', (
       expect(vi.getTimerCount()).toBe(0)
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('renders and auto-dismisses notices emitted through the shared records store signal', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    vi.useFakeTimers()
+    try {
+      records.showNotice('记录已保存')
+      await nextTick()
+      const toast = wrapper.find('.workspace-transient-notice')
+      expect(toast.exists()).toBe(true)
+      expect(toast.text()).toContain('记录已保存')
+      expect(toast.attributes('role')).toBe('status')
+      expect(records.transientNoticeSeq).toBe(1)
+
+      vi.advanceTimersByTime(1999)
+      await nextTick()
+      expect(wrapper.find('.workspace-transient-notice').exists()).toBe(true)
+      vi.advanceTimersByTime(1)
+      await nextTick()
+      expect(records.transientNotice).toBeNull()
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(wrapper.find('.workspace-transient-notice').exists()).toBe(false)
+
+      records.showNotice('记录已创建')
+      await nextTick()
+      expect(wrapper.find('.workspace-transient-notice').text()).toContain('记录已创建')
+      vi.advanceTimersByTime(1000)
+      records.showNotice('记录已保存')
+      await nextTick()
+      expect(wrapper.find('.workspace-transient-notice').text()).toContain('记录已保存')
+      expect(records.transientNoticeSeq).toBe(3)
+      vi.advanceTimersByTime(1000)
+      await nextTick()
+      expect(wrapper.text()).toContain('记录已保存')
+      vi.advanceTimersByTime(1000)
+      await nextTick()
+      expect(records.transientNotice).toBeNull()
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      expect(wrapper.find('.workspace-transient-notice').exists()).toBe(false)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears the shared transient notice on unmount so remounting does not replay it', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    records.showNotice('离开前提示')
+    await nextTick()
+    expect(wrapper.find('.workspace-transient-notice').text()).toContain('离开前提示')
+
+    wrapper.unmount()
+    expect(records.transientNotice).toBeNull()
+
+    const remounted = await mountWorkspace([])
+    await flushPromises()
+    expect(remounted.records.transientNotice).toBeNull()
+    expect(remounted.wrapper.find('.workspace-transient-notice').exists()).toBe(false)
+    remounted.wrapper.unmount()
+  })
+})
+
+describe('RecordsWorkspaceView Kanban rendering and wiring', () => {
+  it('switches between DataGrid and KanbanBoard and forwards toolbar board settings', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    expect(wrapper.findComponent({ name: 'DataGrid' }).exists()).toBe(true)
+    expect(wrapper.findComponent({ name: 'KanbanBoard' }).exists()).toBe(false)
+
+    const toolbar = wrapper.findComponent({ name: 'WorkspaceToolbar' })
+    expect(toolbar.props('viewType')).toBe('grid')
+    toolbar.vm.$emit('update:viewType', 'kanban')
+    await flushPromises()
+
+    expect(records.viewType).toBe('kanban')
+    expect(wrapper.findComponent({ name: 'DataGrid' }).exists()).toBe(false)
+    const board = wrapper.findComponent({ name: 'KanbanBoard' })
+    expect(board.exists()).toBe(true)
+    expect(board.props('groupFieldId')).toBe(statusField.fieldId)
+    expect(board.props('contextKey')).toBe(
+      `${base.baseId}|${table.tableId}||${statusField.fieldId}`
+    )
+    expect(wrapper.findComponent({ name: 'WorkspaceToolbar' }).props('viewType')).toBe(
+      'kanban'
+    )
+
+    fakeApi.queryRecords.mockClear()
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-kanban-group-field', statusField.fieldId)
+    await flushPromises()
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('toggle-kanban-card-field', titleField.fieldId)
+    await flushPromises()
+    expect(records.kanbanConfig?.cardFieldIds).toEqual([titleField.fieldId])
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-kanban-hide-empty-columns', true)
+    await flushPromises()
+    expect(records.kanbanConfig?.hideEmptyColumns).toBe(true)
+    expect(
+      wrapper.findComponent({ name: 'WorkspaceToolbar' }).props('kanbanConfig')
+    ).toEqual({
+      groupFieldId: statusField.fieldId,
+      cardFieldIds: [titleField.fieldId],
+      hideEmptyColumns: true
+    })
+    wrapper.unmount()
+  })
+
+  it('wires KanbanBoard move, quick create, prefill create and navigation events', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const inspector = useInspectorStore()
+    await records.setViewType('kanban')
+    await flushPromises()
+    const board = wrapper.findComponent({ name: 'KanbanBoard' })
+
+    const moved: DataRecord = {
+      ...record,
+      version: 2,
+      fields: { ...record.fields, fld_status: 'done' }
+    }
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [moved],
+      deletedRecordIds: []
+    })
+    board.vm.$emit('move-card', {
+      recordId: 'rec_1',
+      fieldId: statusField.fieldId,
+      nextOptionKey: 'done'
+    })
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({
+            kind: 'UPDATE',
+            recordId: 'rec_1',
+            expectedVersion: 1,
+            fields: { [statusField.fieldId]: 'done' }
+          })
+        ]
+      })
+    )
+
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [{ ...record, id: 'rec_new' }],
+      deletedRecordIds: []
+    })
+    const done = vi.fn()
+    board.vm.$emit('quick-create-card', {
+      fields: { [titleField.fieldId]: '新卡片', [statusField.fieldId]: 'todo' },
+      done
+    })
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({
+            kind: 'CREATE',
+            fields: { [titleField.fieldId]: '新卡片', [statusField.fieldId]: 'todo' }
+          })
+        ]
+      })
+    )
+    expect(done).toHaveBeenCalledWith(true)
+
+    board.vm.$emit('add-record-in-column', 'done')
+    await nextTick()
+    expect(inspector.creatingRecord).toBe(true)
+    expect(inspector.selectedRecordId).toBeNull()
+    expect(inspector.initialFields).toEqual({ [statusField.fieldId]: 'done' })
+
+    board.vm.$emit('open-record', record)
+    await nextTick()
+    expect(inspector.selectedRecordId).toBe('rec_1')
+    expect(inspector.creatingRecord).toBe(false)
+
+    board.vm.$emit('open-linked-record', {
+      targetTableId: table.tableId,
+      targetRecordId: 'rec_2',
+      sourceRecord: record
+    })
+    await nextTick()
+    expect(inspector.selectedRecordId).toBe('rec_2')
+    expect(inspector.navigationStack).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('wires KanbanBoard duplicate, delete and add-select-field events', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const inspector = useInspectorStore()
+    await records.setViewType('kanban')
+    await flushPromises()
+    const board = wrapper.findComponent({ name: 'KanbanBoard' })
+
+    fakeApi.commitChangeSet.mockResolvedValue({
+      records: [],
+      deletedRecordIds: []
+    })
+    board.vm.$emit('duplicate-record', record)
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [expect.objectContaining({ kind: 'CREATE' })]
+      })
+    )
+
+    fakeApi.commitChangeSet.mockClear()
+    board.vm.$emit('delete-record', record)
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({
+            kind: 'DELETE',
+            recordId: 'rec_1',
+            expectedVersion: 1
+          })
+        ]
+      })
+    )
+
+    board.vm.$emit('add-select-field')
+    await nextTick()
+    expect(inspector.activeTab).toBe('schema')
+    expect(inspector.fieldFormRequest?.fieldId).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('prompts before discarding a dirty draft when creating a card from a Kanban column', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const inspector = useInspectorStore()
+    await records.setViewType('kanban')
+    await flushPromises()
+    inspector.openRecord('rec_1')
+    inspector.setRecordDirty(true)
+    const board = wrapper.findComponent({ name: 'KanbanBoard' })
+
+    board.vm.$emit('add-record-in-column', 'done')
+    await nextTick()
+    expect(inspector.pendingNavigation).toMatchObject({
+      mode: 'create',
+      initialFields: { [statusField.fieldId]: 'done' }
+    })
+    expect(inspector.creatingRecord).toBe(false)
+    expect(inspector.selectedRecordId).toBe('rec_1')
+    expect(inspector.recordDirty).toBe(true)
+    expect(inspector.initialFields).toBeNull()
+
+    inspector.cancelPendingNavigation()
+    await nextTick()
+    expect(inspector.pendingNavigation).toBeNull()
+    expect(inspector.creatingRecord).toBe(false)
+    expect(inspector.selectedRecordId).toBe('rec_1')
+    expect(inspector.recordDirty).toBe(true)
+
+    board.vm.$emit('add-record-in-column', null)
+    await nextTick()
+    expect(inspector.pendingNavigation).toMatchObject({
+      mode: 'create',
+      initialFields: { [statusField.fieldId]: null }
+    })
+    inspector.confirmPendingNavigation()
+    await nextTick()
+    expect(inspector.pendingNavigation).toBeNull()
+    expect(inspector.creatingRecord).toBe(true)
+    expect(inspector.selectedRecordId).toBeNull()
+    expect(inspector.recordDirty).toBe(false)
+    expect(inspector.initialFields).toEqual({ [statusField.fieldId]: null })
+    wrapper.unmount()
+  })
+
+  it('undoes a Kanban card move with Ctrl/Cmd+Z and reverts the lane counts and toast', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    let storedRecords: DataRecord[] = [
+      { ...record, fields: { ...record.fields } }
+    ]
+    fakeApi.queryRecords.mockImplementation(async () => {
+        const snapshot = storedRecords.map((candidate) => ({
+          ...candidate,
+          fields: { ...candidate.fields }
+        }))
+        const doneCount = snapshot.filter(
+          (candidate) => candidate.fields[statusField.fieldId] === 'done'
+        ).length
+        const todoCount = snapshot.length - doneCount
+        return {
+          records: snapshot,
+          totalCount: snapshot.length,
+          limit: 100,
+          offset: 0,
+          hasMore: false,
+          groupBuckets: [
+            { groupValue: 'todo', count: todoCount },
+            { groupValue: 'done', count: doneCount }
+          ]
+        }
+    })
+    fakeApi.commitChangeSet.mockImplementation(
+      async (_baseId: string, _tableId: string, request) => {
+        const operation = request.operations[0] as
+          | {
+              kind: string
+              recordId?: string
+              fields?: Record<string, unknown>
+            }
+          | undefined
+        if (!operation || operation.kind !== 'UPDATE' || operation.recordId !== 'rec_1') {
+          throw new Error('unexpected Kanban mutation')
+        }
+        const current = storedRecords[0]!
+        const updated: DataRecord = {
+          ...current,
+          version: current.version + 1,
+          fields: { ...current.fields, ...operation.fields },
+          updatedAt: '2026-01-02T00:00:00.000Z'
+        }
+        storedRecords = [updated]
+        return { records: [updated], deletedRecordIds: [] }
+      }
+    )
+    try {
+      await records.setViewType('kanban')
+      await flushPromises()
+      const board = wrapper.findComponent({ name: 'KanbanBoard' })
+      expect(board.props('records')[0].fields[statusField.fieldId]).toBe('todo')
+      expect(board.props('groupBuckets')).toEqual([
+        { groupValue: 'todo', count: 1 },
+        { groupValue: 'done', count: 0 }
+      ])
+
+      board.vm.$emit('move-card', {
+        recordId: 'rec_1',
+        fieldId: statusField.fieldId,
+        nextOptionKey: 'done'
+      })
+      await flushPromises()
+      expect(board.props('records')[0].fields[statusField.fieldId]).toBe('done')
+      expect(board.props('groupBuckets')).toEqual([
+        { groupValue: 'todo', count: 0 },
+        { groupValue: 'done', count: 1 }
+      ])
+      expect(records.canUndo).toBe(true)
+
+      const ctrlEvent = dispatchUndoKeydown(document.body)
+      await flushPromises()
+      expect(ctrlEvent.defaultPrevented).toBe(true)
+      expect(records.records[0]?.fields[statusField.fieldId]).toBe('todo')
+      expect(board.props('records')[0].fields[statusField.fieldId]).toBe('todo')
+      expect(board.props('groupBuckets')).toEqual([
+        { groupValue: 'todo', count: 1 },
+        { groupValue: 'done', count: 0 }
+      ])
+      expect(wrapper.text()).toContain('已撤销上一步编辑')
+      expect(fakeApi.commitChangeSet).toHaveBeenCalledTimes(2)
+
+      board.vm.$emit('move-card', {
+        recordId: 'rec_1',
+        fieldId: statusField.fieldId,
+        nextOptionKey: 'done'
+      })
+      await flushPromises()
+      expect(board.props('records')[0].fields[statusField.fieldId]).toBe('done')
+      const metaEvent = dispatchUndoKeydown(document.body, {
+        ctrlKey: false,
+        metaKey: true
+      })
+      await flushPromises()
+      expect(metaEvent.defaultPrevented).toBe(true)
+      expect(board.props('records')[0].fields[statusField.fieldId]).toBe('todo')
+      expect(board.props('groupBuckets')).toEqual([
+        { groupValue: 'todo', count: 1 },
+        { groupValue: 'done', count: 0 }
+      ])
+      expect(fakeApi.commitChangeSet).toHaveBeenCalledTimes(4)
+    } finally {
+      wrapper.unmount()
     }
   })
 })

@@ -25,6 +25,74 @@ const emit = defineEmits<{
 const workspace = useWorkspaceStore()
 const recordsStore = useRecordsStore()
 const inspector = useInspectorStore()
+const SAVED_FEEDBACK_DURATION_MS = 1800
+const savedFeedback = ref<{ token: number; label: string } | null>(null)
+let savedFeedbackToken = 0
+let savedFeedbackTimer: ReturnType<typeof setTimeout> | null = null
+let savedFeedbackContext: {
+  baseId: string | null
+  tableId: string | null
+  recordId: string | null
+} | null = null
+
+function clearSavedFeedbackTimer(): void {
+  if (savedFeedbackTimer !== null) {
+    clearTimeout(savedFeedbackTimer)
+    savedFeedbackTimer = null
+  }
+}
+
+function clearSavedFeedback(): void {
+  clearSavedFeedbackTimer()
+  savedFeedbackContext = null
+  savedFeedback.value = null
+}
+
+function showSavedFeedback(
+  label: string,
+  context: {
+    baseId: string | null
+    tableId: string | null
+    recordId: string | null
+  }
+): void {
+  clearSavedFeedbackTimer()
+  savedFeedbackToken += 1
+  savedFeedbackContext = context
+  savedFeedback.value = { token: savedFeedbackToken, label }
+  savedFeedbackTimer = setTimeout(() => {
+    savedFeedbackTimer = null
+    savedFeedbackContext = null
+    savedFeedback.value = null
+  }, SAVED_FEEDBACK_DURATION_MS)
+}
+
+watch(
+  () => inspector.recordDirty,
+  (dirty) => {
+    if (dirty) {
+      clearSavedFeedback()
+    }
+  }
+)
+
+watch(
+  () => [workspace.activeBaseId, workspace.activeTableId, inspector.selectedRecordId] as const,
+  ([baseId, tableId, recordId]) => {
+    if (!savedFeedback.value) {
+      return
+    }
+    const context = savedFeedbackContext
+    if (
+      !context ||
+      context.baseId !== baseId ||
+      context.tableId !== tableId ||
+      context.recordId !== recordId
+    ) {
+      clearSavedFeedback()
+    }
+  }
+)
 
 const effectiveWidth = computed(() => Math.min(560, Math.max(280, props.width)))
 const dragging = ref(false)
@@ -94,6 +162,7 @@ function onResizeKeydown(event: KeyboardEvent): void {
 
 onUnmounted(() => {
   onResizePointerUp()
+  clearSavedFeedback()
 })
 
 const fieldFormVisible = ref(false)
@@ -342,6 +411,7 @@ async function saveRecord(
   fields: Record<string, unknown>,
   options?: { expectedVersion?: number }
 ): Promise<void> {
+  clearSavedFeedback()
   if (inspector.creatingRecord) {
     const context = {
       baseId: workspace.activeBaseId,
@@ -355,7 +425,15 @@ async function saveRecord(
       workspace.activeTableId === context.tableId &&
       inspector.contextGeneration === context.generation
     ) {
+      showSavedFeedback('✓ 已创建', {
+        baseId: context.baseId,
+        tableId: context.tableId,
+        recordId: created.id
+      })
+      recordsStore.showNotice('记录已创建')
       inspector.openRecord(created.id)
+    } else {
+      clearSavedFeedback()
     }
     return
   }
@@ -368,7 +446,7 @@ async function saveRecord(
   const saveTableId = workspace.activeTableId
   const saveGeneration = inspector.contextGeneration
   const saveRecordId = record.id
-  await recordsStore.updateRecordFields(record.id, fields, {
+  const ok = await recordsStore.updateRecordFields(record.id, fields, {
     ...options,
     ...(usingFallback
       ? {
@@ -406,6 +484,23 @@ async function saveRecord(
         }
       : {})
   })
+  if (
+    ok === true &&
+    workspace.activeBaseId === saveBaseId &&
+    workspace.activeTableId === saveTableId &&
+    inspector.selectedRecordId === saveRecordId &&
+    !inspector.creatingRecord &&
+    inspector.contextGeneration === saveGeneration
+  ) {
+    showSavedFeedback('✓ 已保存', {
+      baseId: saveBaseId,
+      tableId: saveTableId,
+      recordId: saveRecordId
+    })
+    recordsStore.showNotice('记录已保存')
+  } else {
+    clearSavedFeedback()
+  }
 }
 
 async function deleteField(field: CatalogField): Promise<void> {
@@ -497,6 +592,23 @@ function closeFieldForm(): void {
                 : `记录 · v${displayedRecord?.version ?? 1}`
             }}
           </span>
+          <span
+            v-if="!inspector.creatingRecord && displayedRecord && inspector.recordDirty"
+            class="record-dirty-pill"
+            role="status"
+          >
+            <span class="record-dirty-dot" aria-hidden="true" />
+            未保存
+          </span>
+          <span
+            v-if="savedFeedback"
+            :key="savedFeedback.token"
+            class="record-saved-feedback"
+            role="status"
+            aria-live="polite"
+          >
+            {{ savedFeedback.label }}
+          </span>
         </div>
         <div
           v-if="!inspector.creatingRecord && fallbackMissing"
@@ -530,6 +642,8 @@ function closeFieldForm(): void {
           :fields="workspace.fields"
           :saving="recordsStore.saving"
           :creating="inspector.creatingRecord"
+          :initial-fields="inspector.initialFields"
+          :shortcut-disabled="inspector.pendingNavigation !== null"
           :error="recordsStore.error"
           :base-id="workspace.activeBaseId ?? ''"
           :table-id="workspace.activeTableId ?? ''"
@@ -621,7 +735,11 @@ function closeFieldForm(): void {
         aria-label="放弃未保存修改"
       >
         <p class="navigation-confirm-message">
-          当前记录有未保存修改，确定放弃修改并跳转至目标记录吗？
+          {{
+            inspector.pendingNavigation.mode === 'create'
+              ? '当前记录有未保存修改，确定放弃修改并新建记录吗？'
+              : '当前记录有未保存修改，确定放弃修改并跳转至目标记录吗？'
+          }}
         </p>
         <div class="navigation-confirm-actions">
           <button
@@ -636,7 +754,7 @@ function closeFieldForm(): void {
             class="confirm-discard"
             @click="inspector.confirmPendingNavigation()"
           >
-            放弃并跳转
+            {{ inspector.pendingNavigation.mode === 'create' ? '放弃并新建' : '放弃并跳转' }}
           </button>
         </div>
       </div>
@@ -761,9 +879,47 @@ function closeFieldForm(): void {
   display: flex;
   height: 24px;
   align-items: center;
+  gap: 8px;
   margin-bottom: 6px;
   color: var(--muted-foreground);
   font-size: 11px;
+}
+
+.record-dirty-pill {
+  display: inline-flex;
+  height: 18px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border: 1px solid var(--jt-border);
+  border-radius: var(--jt-radius-round);
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+  color: var(--jt-text-secondary);
+  font-size: 10px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.record-dirty-dot {
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--muted-foreground);
+}
+
+.record-saved-feedback {
+  display: inline-flex;
+  height: 18px;
+  align-items: center;
+  padding: 0 7px;
+  border-radius: var(--jt-radius-round);
+  background: var(--jt-success-bg);
+  color: var(--jt-success-strong);
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 18px;
+  white-space: nowrap;
 }
 
 .form-heading {

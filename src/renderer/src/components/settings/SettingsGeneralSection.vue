@@ -49,6 +49,7 @@ const shortcutRows: ReadonlyArray<{ label: string; keys: string }> = [
   { label: '切换右侧检查器', keys: isMac ? '⌘\\' : 'Ctrl+\\' },
   { label: '复制 / 粘贴单元格', keys: isMac ? '⌘C / ⌘V' : 'Ctrl/Cmd+C / V' },
   { label: '撤销编辑', keys: isMac ? '⌘Z' : 'Ctrl/Cmd+Z' },
+  { label: '保存记录', keys: isMac ? '⌘S' : 'Ctrl+S' },
   { label: '清空单元格', keys: 'Delete / Backspace' },
   { label: '编辑态切换列', keys: 'Tab / Shift+Tab' },
   { label: '连续多选行', keys: 'Shift+Click' },

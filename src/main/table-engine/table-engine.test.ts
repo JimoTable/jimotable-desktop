@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   COLUMN_SUMMARY_OPS,
   FIELD_TYPES,
+  MAX_KANBAN_CARD_FIELDS,
   type AttachmentItemMetadata,
   type CatalogField,
   type ColumnSummaryOp,
@@ -4410,5 +4411,292 @@ describe('attachment reference scanning and vacuum', () => {
 
     expect(engine.database.cachedStatementCount).toBe(0)
     expect(engine.database.all('SELECT base_id FROM jt_bases')).toHaveLength(1)
+  })
+})
+
+describe('TableEngine Kanban named views', () => {
+  function emptyViewConfig() {
+    return {
+      filter: { kind: 'matchAll' as const },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+  }
+
+  async function createKanbanFixture(engine: TableEngine) {
+    const fixture = await createBaseWithTable(engine, 'Kanban', 'Tasks')
+    const title = await addField(engine, fixture, 'Title', 'short_text')
+    const status = await addField(engine, fixture, 'Status', 'single_select', {
+      definition: {
+        type: 'single_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const notes = await addField(engine, fixture, 'Notes', 'short_text')
+    const priority = await addField(engine, fixture, 'Priority', 'integer')
+    const extra = await addField(engine, fixture, 'Extra', 'short_text')
+    return { fixture, title, status, notes, priority, extra }
+  }
+
+  it('persists valid Kanban configs and leaves grid views free of viewType/kanban keys', async () => {
+    const engine = createEngine()
+    const { fixture, status, notes, priority } = await createKanbanFixture(engine)
+
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Board',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: status.fieldId,
+          cardFieldIds: [notes.fieldId, priority.fieldId],
+          hideEmptyColumns: true
+        }
+      }
+    })
+    expect(saved.config.viewType).toBe('kanban')
+    expect(saved.config.kanban).toEqual({
+      groupFieldId: status.fieldId,
+      cardFieldIds: [notes.fieldId, priority.fieldId],
+      hideEmptyColumns: true
+    })
+    const listed = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(listed[0]?.config).toEqual(saved.config)
+
+    const gridView = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Grid',
+      config: emptyViewConfig()
+    })
+    expect(gridView.config).not.toHaveProperty('viewType')
+    expect(gridView.config).not.toHaveProperty('kanban')
+
+    const explicitGrid = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Explicit grid',
+      config: { ...emptyViewConfig(), viewType: 'grid' }
+    })
+    expect(explicitGrid.config.viewType).toBe('grid')
+    expect(explicitGrid.config).not.toHaveProperty('kanban')
+  })
+
+  it('rejects malformed Kanban viewType, kanban object and cardFieldIds', async () => {
+    const engine = createEngine()
+    const { fixture, status, notes, extra } = await createKanbanFixture(engine)
+    const invalidConfigs: unknown[] = [
+      { ...emptyViewConfig(), viewType: 'calendar' },
+      { ...emptyViewConfig(), viewType: 'kanban' },
+      { ...emptyViewConfig(), viewType: 'kanban', kanban: null },
+      { ...emptyViewConfig(), viewType: 'kanban', kanban: [] },
+      { ...emptyViewConfig(), viewType: 'kanban', kanban: { groupFieldId: '' } },
+      { ...emptyViewConfig(), viewType: 'kanban', kanban: { groupFieldId: '   ' } },
+      { ...emptyViewConfig(), viewType: 'kanban', kanban: { groupFieldId: 42 } },
+      { ...emptyViewConfig(), viewType: 'kanban', kanban: { groupFieldId: '__proto__' } },
+      { ...emptyViewConfig(), viewType: 'kanban', kanban: { groupFieldId: 'constructor' } },
+      { ...emptyViewConfig(), viewType: 'kanban', kanban: { groupFieldId: 'prototype' } },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: 'nope' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: [notes.fieldId, 12] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: [''] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: ['  '] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: [notes.fieldId, notes.fieldId] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: ['__proto__'] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: ['constructor'] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: ['prototype'] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: status.fieldId,
+          cardFieldIds: Array.from(
+            { length: MAX_KANBAN_CARD_FIELDS + 1 },
+            (_, index) => `fld_card_${index}`
+          )
+        }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId, hideEmptyColumns: 'yes' }
+      },
+      // A kanban object present without viewType is still validated.
+      {
+        ...emptyViewConfig(),
+        kanban: { groupFieldId: status.fieldId, cardFieldIds: [extra.fieldId, extra.fieldId] }
+      }
+    ]
+
+    for (const config of invalidConfigs) {
+      await expectJimoCode(
+        engine.saveView({
+          baseId: fixture.baseId,
+          tableId: fixture.tableId,
+          displayName: 'Invalid board',
+          config: config as NamedViewConfig
+        }),
+        'INVALID_PAYLOAD'
+      )
+    }
+
+    // Exactly MAX_KANBAN_CARD_FIELDS entries is accepted.
+    const accepted = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Max cards',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: status.fieldId,
+          cardFieldIds: Array.from(
+            { length: MAX_KANBAN_CARD_FIELDS },
+            (_, index) => `fld_card_${index}`
+          )
+        }
+      }
+    })
+    expect(accepted.config.kanban?.cardFieldIds).toHaveLength(MAX_KANBAN_CARD_FIELDS)
+  })
+
+  it('remaps Kanban groupFieldId/cardFieldIds when duplicating a table', async () => {
+    const engine = createEngine()
+    const { fixture, title, status, notes, priority } = await createKanbanFixture(engine)
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Status board',
+      isDefault: true,
+      config: {
+        ...emptyViewConfig(),
+        filter: filter(status.fieldId, 'EQ', stringValue('open')),
+        sorts: [{ fieldId: priority.fieldId, direction: 'DESC' }],
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: status.fieldId,
+          cardFieldIds: [notes.fieldId, priority.fieldId, title.fieldId],
+          hideEmptyColumns: true
+        }
+      }
+    })
+
+    const copy = await engine.duplicateTable({
+      baseId: fixture.baseId,
+      sourceTableId: fixture.tableId,
+      displayName: 'Tasks copy'
+    })
+    const schema = await engine.getBaseSchema(fixture.baseId)
+    const copiedFields = schema.fieldsByTableId[copy.tableId] ?? []
+    const copiedByNames = new Map(copiedFields.map((field) => [field.displayName, field]))
+    const copiedViews = await engine.listViews(fixture.baseId, copy.tableId)
+    expect(copiedViews).toHaveLength(1)
+    const copiedView = copiedViews[0]!
+    expect(copiedView.config.viewType).toBe('kanban')
+    expect(copiedView.config.kanban).toEqual({
+      groupFieldId: copiedByNames.get('Status')!.fieldId,
+      cardFieldIds: [
+        copiedByNames.get('Notes')!.fieldId,
+        copiedByNames.get('Priority')!.fieldId,
+        copiedByNames.get('Title')!.fieldId
+      ],
+      hideEmptyColumns: true
+    })
+    expect(copiedView.config.kanban?.groupFieldId).not.toBe(status.fieldId)
+    expect(copiedView.config.filter).toMatchObject({
+      kind: 'predicate',
+      fieldId: copiedByNames.get('Status')!.fieldId
+    })
+    expect(copiedView.config.sorts).toEqual([
+      { fieldId: copiedByNames.get('Priority')!.fieldId, direction: 'DESC' }
+    ])
+
+    const original = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(original[0]?.config.kanban).toEqual(saved.config.kanban)
+  })
+
+  it('queries records through a Kanban view with its filter and sorts intact', async () => {
+    const engine = createEngine()
+    const { fixture, title, status, priority } = await createKanbanFixture(engine)
+    await createRecord(engine, fixture, {
+      [title.fieldId]: 'Low',
+      [status.fieldId]: 'open',
+      [priority.fieldId]: 1
+    })
+    await createRecord(engine, fixture, {
+      [title.fieldId]: 'High',
+      [status.fieldId]: 'open',
+      [priority.fieldId]: 9
+    })
+    await createRecord(engine, fixture, {
+      [title.fieldId]: 'Done',
+      [status.fieldId]: 'done',
+      [priority.fieldId]: 5
+    })
+    const view = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Open board',
+      config: {
+        ...emptyViewConfig(),
+        filter: filter(status.fieldId, 'EQ', stringValue('open')),
+        sorts: [{ fieldId: priority.fieldId, direction: 'DESC' }],
+        viewType: 'kanban',
+        kanban: { groupFieldId: status.fieldId }
+      }
+    })
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId
+    })
+    expect(response.totalCount).toBe(2)
+    expect(response.records.map((record) => record.fields[title.fieldId])).toEqual([
+      'High',
+      'Low'
+    ])
+    expect(response.groupBuckets).toBeUndefined()
+
+    const grouped = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId,
+      groups: [{ fieldId: status.fieldId, direction: 'ASC' }]
+    })
+    expect(grouped.totalCount).toBe(2)
+    expect(grouped.groupBuckets).toEqual([{ groupValue: 'open', count: 2 }])
   })
 })

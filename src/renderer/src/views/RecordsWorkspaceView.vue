@@ -4,6 +4,7 @@ import type { CatalogField, ColumnSummaryOp } from '@shared/catalog/catalog-type
 import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
 import BatchEditModal from '../components/BatchEditModal.vue'
 import DataGrid from '../components/DataGrid.vue'
+import KanbanBoard from '../components/KanbanBoard.vue'
 import SelectionBar from '../components/SelectionBar.vue'
 import StatusBar from '../components/StatusBar.vue'
 import TableTransferDrawer from '../components/TableTransferDrawer.vue'
@@ -26,7 +27,7 @@ const batchEditVisible = ref(false)
 const batchEditError = ref<string | null>(null)
 const transferInitialTab = ref<'export' | 'import' | undefined>(undefined)
 const transferInitialScope = ref<'selected' | 'filtered' | 'all' | undefined>(undefined)
-const transientNotice = ref<string | null>(null)
+const transientNotice = computed(() => recordsStore.transientNotice)
 const TRANSIENT_NOTICE_DURATION_MS = 2000
 let transientNoticeTimer: ReturnType<typeof setTimeout> | null = null
 const ERROR_NOTICE_DURATION_MS = 4500
@@ -39,6 +40,14 @@ const tableFields = computed(() => recordsStore.orderedFields)
 const recordCount = computed(() => recordsStore.totalCount)
 const selectedCount = computed(() => recordsStore.selectedRecordIds.length)
 const duplicateDisabledReason = computed(() => recordsStore.duplicateBlockingReason)
+const kanbanContextKey = computed(() =>
+  [
+    workspace.activeBaseId ?? '',
+    workspace.activeTableId ?? '',
+    recordsStore.activeViewId ?? '',
+    recordsStore.kanbanConfig?.groupFieldId ?? ''
+  ].join('|')
+)
 
 watch(
   () => workspace.activeTableId,
@@ -201,13 +210,23 @@ function clearTransientNoticeTimer(): void {
 }
 
 function showTransientNotice(message: string): void {
-  clearTransientNoticeTimer()
-  transientNotice.value = message
-  transientNoticeTimer = setTimeout(() => {
-    transientNotice.value = null
-    transientNoticeTimer = null
-  }, TRANSIENT_NOTICE_DURATION_MS)
+  recordsStore.showNotice(message)
 }
+
+watch(
+  () => [recordsStore.transientNoticeSeq, recordsStore.transientNotice] as const,
+  ([, notice]) => {
+    clearTransientNoticeTimer()
+    if (!notice) {
+      return
+    }
+    transientNoticeTimer = setTimeout(() => {
+      transientNoticeTimer = null
+      recordsStore.clearNotice()
+    }, TRANSIENT_NOTICE_DURATION_MS)
+  },
+  { immediate: true }
+)
 
 function clearErrorNoticeTimer(): void {
   if (errorNoticeTimer !== null) {
@@ -304,6 +323,37 @@ function isEditableWorkspaceTarget(target: EventTarget | null): boolean {
   return tag === 'input' || tag === 'textarea' || tag === 'select'
 }
 
+/** Arco hides closed modals/drawers on an ancestor container, not on the wrapper itself. */
+function isEffectivelyVisible(element: HTMLElement): boolean {
+  let node: HTMLElement | null = element
+  while (node) {
+    if (node.hidden || node.getAttribute('aria-hidden') === 'true') {
+      return false
+    }
+    const style = window.getComputedStyle(node)
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false
+    }
+    node = node.parentElement
+  }
+  return true
+}
+
+function isArcoOverlayVisible(wrapper: HTMLElement): boolean {
+  if (!isEffectivelyVisible(wrapper)) {
+    return false
+  }
+  if (wrapper.classList.contains('arco-modal-wrapper')) {
+    const modal = wrapper.querySelector<HTMLElement>('.arco-modal')
+    return modal ? isEffectivelyVisible(modal) : true
+  }
+  if (wrapper.classList.contains('arco-drawer-wrapper')) {
+    const drawer = wrapper.querySelector<HTMLElement>('.arco-drawer')
+    return drawer ? isEffectivelyVisible(drawer) : true
+  }
+  return true
+}
+
 function hasVisibleWorkspaceOverlay(): boolean {
   if (
     batchEditVisible.value ||
@@ -313,15 +363,9 @@ function hasVisibleWorkspaceOverlay(): boolean {
   ) {
     return true
   }
-  return ['.arco-modal-wrapper', '.arco-drawer-wrapper'].some((selector) =>
-    Array.from(document.querySelectorAll<HTMLElement>(selector)).some((element) => {
-      if (element.hidden || element.getAttribute('aria-hidden') === 'true') {
-        return false
-      }
-      const style = window.getComputedStyle(element)
-      return style.display !== 'none' && style.visibility !== 'hidden'
-    })
-  )
+  return Array.from(
+    document.querySelectorAll<HTMLElement>('.arco-modal-wrapper, .arco-drawer-wrapper')
+  ).some((wrapper) => isArcoOverlayVisible(wrapper))
 }
 
 function onWorkspaceUndoKeydown(event: KeyboardEvent): void {
@@ -356,6 +400,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWorkspaceUndoKeydown)
   clearTransientNoticeTimer()
+  recordsStore.clearNotice()
   clearErrorNoticeTimer()
 })
 
@@ -365,6 +410,39 @@ async function quickAddRecord(payload: {
 }): Promise<void> {
   const created = await recordsStore.createRecord(payload.fields)
   payload.done?.(created !== null)
+}
+
+async function moveKanbanCard(payload: {
+  recordId: string
+  fieldId: string
+  nextOptionKey: string | null
+}): Promise<void> {
+  await recordsStore.updateRecordCell(payload.recordId, payload.fieldId, payload.nextOptionKey)
+}
+
+async function quickCreateKanbanCard(payload: {
+  fields: Record<string, unknown>
+  done?: (ok: boolean) => void
+}): Promise<void> {
+  const created = await recordsStore.createRecord(payload.fields)
+  payload.done?.(created !== null)
+}
+
+function addRecordInKanbanColumn(optionKey: string | null): void {
+  const groupFieldId = recordsStore.kanbanConfig?.groupFieldId
+  inspector.startCreateRecord(groupFieldId ? { [groupFieldId]: optionKey } : undefined)
+}
+
+async function duplicateKanbanRecord(record: DataRecord): Promise<void> {
+  await recordsStore.duplicateRecords([record.id])
+}
+
+async function deleteKanbanRecord(record: DataRecord): Promise<void> {
+  await recordsStore.deleteRecord(record.id)
+}
+
+function addSelectFieldFromKanban(): void {
+  inspector.openFieldForm(null)
 }
 
 function reportGridError(message: string): void {
@@ -466,10 +544,16 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       :groups="recordsStore.groups"
       :hidden-field-ids="recordsStore.hiddenFieldIds"
       :loading="recordsStore.loading"
+      :view-type="recordsStore.viewType"
+      :kanban-config="recordsStore.kanbanConfig"
       @update:search-keyword="(value) => { recordsStore.setSearchKeyword(value); void recordsStore.loadRecords() }"
       @update:filter="(value) => { recordsStore.setFilter(value); void recordsStore.loadRecords() }"
       @update:sorts="(value) => { recordsStore.setSorts(value); void recordsStore.loadRecords() }"
       @update:groups="(value) => { recordsStore.setGroups(value); void recordsStore.loadRecords() }"
+      @update:view-type="(value) => { void recordsStore.setViewType(value) }"
+      @set-kanban-group-field="(fieldId) => { void recordsStore.setKanbanGroupField(fieldId) }"
+      @toggle-kanban-card-field="recordsStore.toggleKanbanCardField"
+      @set-kanban-hide-empty-columns="recordsStore.setKanbanHideEmptyColumns"
       @toggle-field="recordsStore.toggleFieldHidden"
       @show-all-fields="recordsStore.showAllFields"
       @reorder-field="reorderField"
@@ -481,7 +565,32 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       <a-button size="mini" type="text" @click="recordsStore.dismissViewNotice">关闭</a-button>
     </div>
 
+    <KanbanBoard
+      v-if="recordsStore.viewType === 'kanban'"
+      :fields="tableFields"
+      :records="recordsStore.records"
+      :group-buckets="recordsStore.groupBuckets"
+      :total-count="recordsStore.totalCount"
+      :offset="recordsStore.offset"
+      :limit="recordsStore.limit"
+      :group-field-id="recordsStore.kanbanConfig?.groupFieldId ?? null"
+      :card-field-ids="recordsStore.kanbanConfig?.cardFieldIds ?? []"
+      :hide-empty-columns="recordsStore.kanbanConfig?.hideEmptyColumns === true"
+      :context-key="kanbanContextKey"
+      :saving="recordsStore.saving"
+      :loading="recordsStore.loading"
+      @move-card="moveKanbanCard"
+      @quick-create-card="quickCreateKanbanCard"
+      @add-record-in-column="addRecordInKanbanColumn"
+      @open-record="openRecord"
+      @open-linked-record="openLinkedRecord"
+      @duplicate-record="duplicateKanbanRecord"
+      @delete-record="deleteKanbanRecord"
+      @add-select-field="addSelectFieldFromKanban"
+    />
+
     <DataGrid
+      v-else
       :fields="tableFields"
       :records="recordsStore.records"
       :hidden-field-ids="recordsStore.hiddenFieldIds"

@@ -1,7 +1,10 @@
-import type {
-  CatalogField,
-  ColumnSummaryOp,
-  NamedViewConfig
+import {
+  MAX_KANBAN_CARD_FIELDS,
+  type CatalogField,
+  type ColumnSummaryOp,
+  type KanbanViewConfig,
+  type NamedViewConfig,
+  type NamedViewType
 } from '@shared/catalog/catalog-types'
 import type {
   QueryFilterNode,
@@ -25,6 +28,8 @@ export interface NamedViewWorkingState {
   fieldOrder: string[]
   /** Leading data columns pinned in this view; omitted/0 means no frozen columns. */
   frozenColumns?: 0 | 1
+  viewType?: NamedViewType
+  kanban?: KanbanViewConfig | null
 }
 
 function existingFieldIds(fields: CatalogField[]): Set<string> {
@@ -78,6 +83,39 @@ function filterSummaries(
     }
   }
   return Object.keys(filtered).length > 0 ? filtered : undefined
+}
+
+function singleSelectField(fields: CatalogField[], fieldId: string): CatalogField | null {
+  const field = fields.find((candidate) => candidate.fieldId === fieldId)
+  return field && field.fieldType === 'single_select' ? field : null
+}
+
+function normalizeKanbanConfig(
+  source: KanbanViewConfig | null | undefined,
+  fields: CatalogField[]
+): KanbanViewConfig | null {
+  if (!source) {
+    return null
+  }
+  const groupField = singleSelectField(fields, source.groupFieldId)
+  if (!groupField) {
+    return null
+  }
+  const existing = existingFieldIds(fields)
+  const cardFieldIds = uniqueExistingIds(
+    Array.isArray(source.cardFieldIds) ? source.cardFieldIds : [],
+    existing
+  )
+    .filter((fieldId) => fieldId !== groupField.fieldId)
+    .slice(0, MAX_KANBAN_CARD_FIELDS)
+  const normalized: KanbanViewConfig = { groupFieldId: groupField.fieldId }
+  if (cardFieldIds.length > 0) {
+    normalized.cardFieldIds = cardFieldIds
+  }
+  if (source.hideEmptyColumns === true) {
+    normalized.hideEmptyColumns = true
+  }
+  return normalized
 }
 
 export function sameFieldOrder(left: readonly string[], right: readonly string[]): boolean {
@@ -152,6 +190,14 @@ export function buildNamedViewConfigFromWorkingState(
   if (state.frozenColumns === 1) {
     config.frozenColumns = 1
   }
+  // Grid views never persist viewType/kanban so legacy configs stay byte-compatible.
+  if (state.viewType === 'kanban') {
+    const kanban = normalizeKanbanConfig(state.kanban, fields)
+    if (kanban) {
+      config.viewType = 'kanban'
+      config.kanban = kanban
+    }
+  }
   return config
 }
 
@@ -186,6 +232,8 @@ export interface ReconciledNamedViewConfig {
   config: NamedViewConfig
   /** Predicate fields the saved filter references that no longer exist. */
   invalidFilterFieldIds: string[]
+  /** Recoverable notice when a saved Kanban view had to fall back to another field or grid. */
+  kanbanFallbackNotice?: string
 }
 
 /**
@@ -198,6 +246,34 @@ export function reconcileNamedViewConfig(
   fields: CatalogField[]
 ): ReconciledNamedViewConfig {
   const existing = existingFieldIds(fields)
+  let workingViewType: NamedViewType | undefined = config.viewType
+  let workingKanban: KanbanViewConfig | null = config.kanban ?? null
+  let kanbanFallbackNotice: string | undefined
+  if (config.viewType === 'kanban') {
+    const requestedGroupId = config.kanban?.groupFieldId
+    const requestedField = requestedGroupId
+      ? fields.find((field) => field.fieldId === requestedGroupId)
+      : undefined
+    if (requestedField && requestedField.fieldType === 'single_select') {
+      workingKanban = { ...workingKanban, groupFieldId: requestedField.fieldId }
+    } else {
+      const fallbackField = fields.find((field) => field.fieldType === 'single_select')
+      if (fallbackField) {
+        workingKanban = {
+          groupFieldId: fallbackField.fieldId,
+          ...(workingKanban?.cardFieldIds ? { cardFieldIds: workingKanban.cardFieldIds } : {}),
+          ...(workingKanban?.hideEmptyColumns === true
+            ? { hideEmptyColumns: true }
+            : {})
+        }
+        kanbanFallbackNotice = `原看板分列字段已删除或不再是单选字段，已自动切换为「${fallbackField.displayName}」。`
+      } else {
+        workingViewType = undefined
+        workingKanban = null
+        kanbanFallbackNotice = '当前数据表已没有单选字段，看板视图已安全降级为表格视图。'
+      }
+    }
+  }
   const reconciledConfig = buildNamedViewConfigFromWorkingState(
     {
       filter: config.filter,
@@ -207,7 +283,9 @@ export function reconcileNamedViewConfig(
       columnWidths: config.columnWidths ?? {},
       columnSummaries: config.columnSummaries,
       fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : [],
-      frozenColumns: config.frozenColumns === 1 ? 1 : 0
+      frozenColumns: config.frozenColumns === 1 ? 1 : 0,
+      viewType: workingViewType,
+      kanban: workingKanban
     },
     fields
   )
@@ -222,7 +300,8 @@ export function reconcileNamedViewConfig(
   }
   return {
     config: reconciledConfig,
-    invalidFilterFieldIds: findInvalidFilterFieldIds(config.filter, fields)
+    invalidFilterFieldIds: findInvalidFilterFieldIds(config.filter, fields),
+    ...(kanbanFallbackNotice !== undefined ? { kanbanFallbackNotice } : {})
   }
 }
 
@@ -255,7 +334,9 @@ function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): un
       columnWidths: config.columnWidths ?? {},
       columnSummaries: config.columnSummaries,
       fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : [],
-      frozenColumns: config.frozenColumns === 1 ? 1 : 0
+      frozenColumns: config.frozenColumns === 1 ? 1 : 0,
+      viewType: config.viewType,
+      kanban: config.kanban ?? null
     },
     fields
   )
@@ -277,7 +358,9 @@ function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): un
         }
       : {}),
     ...(normalized.groups ? { groups: normalized.groups } : {}),
-    ...(normalized.columnSummaries ? { columnSummaries: normalized.columnSummaries } : {})
+    ...(normalized.columnSummaries ? { columnSummaries: normalized.columnSummaries } : {}),
+    ...(normalized.viewType === 'kanban' ? { viewType: normalized.viewType } : {}),
+    ...(normalized.kanban ? { kanban: normalized.kanban } : {})
   }
 }
 

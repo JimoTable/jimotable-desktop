@@ -216,6 +216,14 @@ function handleViewMenu(view: NamedView, key: unknown): void {
         >
           ★
         </span>
+        <span
+          v-if="view.config.viewType === 'kanban'"
+          class="view-type-icon"
+          title="看板视图"
+          aria-hidden="true"
+        >
+          ▦
+        </span>
         <span class="view-tab-name">{{ view.displayName }}</span>
         <span
           v-if="isActive(view) && activeViewDirty"
@@ -389,6 +397,13 @@ function handleViewMenu(view: NamedView, key: unknown): void {
   flex-shrink: 0;
   color: var(--jt-text-muted);
   font-size: 9px;
+  line-height: 1;
+}
+
+.view-type-icon {
+  flex-shrink: 0;
+  color: var(--jt-text-muted);
+  font-size: 10px;
   line-height: 1;
 }
 

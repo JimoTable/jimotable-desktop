@@ -1,6 +1,13 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import type { CatalogField, ColumnSummaryOp, NamedView } from '@shared/catalog/catalog-types'
+import {
+  MAX_KANBAN_CARD_FIELDS,
+  type CatalogField,
+  type ColumnSummaryOp,
+  type KanbanViewConfig,
+  type NamedView,
+  type NamedViewType
+} from '@shared/catalog/catalog-types'
 import type { WorkspaceChangeOrigin } from '@shared/rpc/workspace-change-event'
 import {
   QUERY_DSL_LIMITS,
@@ -26,12 +33,14 @@ import {
 } from '../query/record-duplicate-values'
 import {
   buildNamedViewConfigFromWorkingState,
+  findInvalidFilterFieldIds,
   isNamedViewConfigDirty,
   orderFieldsByView,
   reconcileNamedViewConfig,
   sameFieldOrder,
   type NamedViewWorkingState
 } from '../query/named-view-config-diff'
+import { resolveKanbanTitleField } from '../query/kanban-board-model'
 import { useWorkspaceStore } from './workspace-store'
 
 export const MAX_UNDO_ENTRIES = 20
@@ -80,6 +89,8 @@ export const useRecordsStore = defineStore('records', () => {
   const selectedRecordIds = ref<string[]>([])
   const lastSelectedRecordId = ref<string | null>(null)
   const frozenColumns = ref<0 | 1>(0)
+  const viewType = ref<NamedViewType>('grid')
+  const kanbanConfig = ref<KanbanViewConfig | null>(null)
   const undoStack = ref<UndoStackEntry[]>([])
   const undoing = ref(false)
   const staleResponseDetected = ref(false)
@@ -98,6 +109,9 @@ export const useRecordsStore = defineStore('records', () => {
   const errorRevision = ref(0)
   /** Recoverable notice for a saved view whose filter references deleted fields. */
   const viewNotice = ref<string | null>(null)
+  /** Shared zero-layout-shift transient toast consumed by the workspace shell and inspector. */
+  const transientNotice = ref<string | null>(null)
+  const transientNoticeSeq = ref(0)
   /** Table identity of the most recent loadForActiveTable() run, initialized or not. */
   let loadedTableId: string | null = null
   /**
@@ -186,6 +200,207 @@ export const useRecordsStore = defineStore('records', () => {
     () => views.value.find((view) => view.viewId === activeViewId.value) ?? null
   )
 
+  function normalizeKanbanConfig(config: KanbanViewConfig): KanbanViewConfig {
+    return {
+      groupFieldId: config.groupFieldId,
+      cardFieldIds: [...(config.cardFieldIds ?? [])],
+      hideEmptyColumns: config.hideEmptyColumns === true
+    }
+  }
+
+  function defaultKanbanCardFieldIds(
+    fields: readonly CatalogField[],
+    groupFieldId: string
+  ): string[] {
+    const titleField = resolveKanbanTitleField(fields, groupFieldId)
+    return fields
+      .filter(
+        (field) =>
+          field.fieldId !== groupFieldId && field.fieldId !== titleField?.fieldId
+      )
+      .slice(0, 3)
+      .map((field) => field.fieldId)
+  }
+
+  function prunedKanbanCardFieldIds(
+    fields: readonly CatalogField[],
+    groupFieldId: string,
+    source: readonly string[] | undefined
+  ): string[] {
+    const existingIds = new Set(fields.map((field) => field.fieldId))
+    const seen = new Set<string>()
+    const next: string[] = []
+    for (const fieldId of source ?? []) {
+      if (fieldId === groupFieldId || seen.has(fieldId) || !existingIds.has(fieldId)) {
+        continue
+      }
+      seen.add(fieldId)
+      next.push(fieldId)
+      if (next.length >= MAX_KANBAN_CARD_FIELDS) {
+        break
+      }
+    }
+    return next
+  }
+
+  function appendViewNotice(message: string): void {
+    const existing = viewNotice.value
+    if (!existing) {
+      viewNotice.value = message
+      return
+    }
+    if (!existing.includes(message)) {
+      viewNotice.value = `${existing} ${message}`
+    }
+  }
+
+  /**
+   * Drops every query preference that points at a deleted field, then reconciles the live Kanban
+   * board. A missing grouping field falls back to the first single_select field, or to the grid.
+   */
+  function reconcileActiveQueryWithSchema(
+    fields: readonly CatalogField[] = workspace.fields
+  ): boolean {
+    if (workspace.schema === null) {
+      return false
+    }
+    const liveFieldIds = new Set(fields.map((field) => field.fieldId))
+    let changed = false
+
+    const invalidFilterFieldIds = findInvalidFilterFieldIds(filter.value, [...fields])
+    if (invalidFilterFieldIds.length > 0) {
+      filter.value = { kind: 'matchAll' }
+      changed = true
+      appendViewNotice(
+        `筛选条件引用了已删除字段（${invalidFilterFieldIds.join('、')}），已临时显示全部记录；请更新或还原筛选条件。`
+      )
+    }
+    const nextSorts = sorts.value.filter((spec) => liveFieldIds.has(spec.fieldId))
+    if (nextSorts.length !== sorts.value.length) {
+      sorts.value = nextSorts
+      changed = true
+    }
+    const nextGroups = groups.value.filter((spec) => liveFieldIds.has(spec.fieldId))
+    if (nextGroups.length !== groups.value.length) {
+      groups.value = nextGroups
+      changed = true
+    }
+    const nextHiddenFieldIds = hiddenFieldIds.value.filter((fieldId) =>
+      liveFieldIds.has(fieldId)
+    )
+    if (nextHiddenFieldIds.length !== hiddenFieldIds.value.length) {
+      hiddenFieldIds.value = nextHiddenFieldIds
+      changed = true
+    }
+    const nextFieldOrder = fieldOrder.value.filter((fieldId) =>
+      liveFieldIds.has(fieldId)
+    )
+    if (nextFieldOrder.length !== fieldOrder.value.length) {
+      fieldOrder.value = nextFieldOrder
+      changed = true
+    }
+    let summariesChanged = false
+    const nextColumnSummaries: Record<string, ColumnSummaryOp> = {}
+    for (const [fieldId, op] of Object.entries(columnSummaries.value)) {
+      if (!liveFieldIds.has(fieldId)) {
+        summariesChanged = true
+        continue
+      }
+      nextColumnSummaries[fieldId] = op
+    }
+    if (summariesChanged) {
+      columnSummaries.value = nextColumnSummaries
+      changed = true
+    }
+    let widthsChanged = false
+    const nextColumnWidths: Record<string, number> = {}
+    for (const [fieldId, width] of Object.entries(columnWidths.value)) {
+      if (!liveFieldIds.has(fieldId)) {
+        widthsChanged = true
+        continue
+      }
+      nextColumnWidths[fieldId] = width
+    }
+    if (widthsChanged) {
+      columnWidths.value = nextColumnWidths
+      changed = true
+    }
+
+    if (viewType.value !== 'kanban') {
+      return changed
+    }
+    const selectableFields = fields.filter((field) => field.fieldType === 'single_select')
+    const current = kanbanConfig.value
+    if (!current) {
+      const firstSelect = selectableFields[0]
+      if (!firstSelect) {
+        // An explicitly empty board stays in Kanban to show its create-field guidance.
+        return changed
+      }
+      kanbanConfig.value = {
+        groupFieldId: firstSelect.fieldId,
+        cardFieldIds: defaultKanbanCardFieldIds(fields, firstSelect.fieldId),
+        hideEmptyColumns: false
+      }
+      return true
+    }
+    const groupField = fields.find(
+      (field) => field.fieldId === current.groupFieldId
+    )
+    if (groupField && groupField.fieldType === 'single_select') {
+      const nextCardFieldIds = prunedKanbanCardFieldIds(
+        fields,
+        groupField.fieldId,
+        current.cardFieldIds
+      )
+      const currentCardFieldIds = current.cardFieldIds ?? []
+      if (
+        nextCardFieldIds.length === currentCardFieldIds.length &&
+        nextCardFieldIds.every((fieldId, index) => fieldId === currentCardFieldIds[index])
+      ) {
+        return changed
+      }
+      kanbanConfig.value = {
+        ...current,
+        cardFieldIds: nextCardFieldIds,
+        hideEmptyColumns: current.hideEmptyColumns === true
+      }
+      return true
+    }
+    const fallbackField = selectableFields[0]
+    if (fallbackField) {
+      kanbanConfig.value = {
+        groupFieldId: fallbackField.fieldId,
+        cardFieldIds: prunedKanbanCardFieldIds(
+          fields,
+          fallbackField.fieldId,
+          current.cardFieldIds
+        ),
+        hideEmptyColumns: current.hideEmptyColumns === true
+      }
+      appendViewNotice(
+        `原看板分列字段已删除或不再是单选字段，已自动切换为「${fallbackField.displayName}」。`
+      )
+      return true
+    }
+    viewType.value = 'grid'
+    kanbanConfig.value = null
+    appendViewNotice('当前数据表已没有单选字段，看板视图已安全降级为表格视图。')
+    return true
+  }
+
+  function activeKanbanGroupField(): CatalogField | null {
+    if (viewType.value !== 'kanban') {
+      return null
+    }
+    const groupFieldId = kanbanConfig.value?.groupFieldId
+    if (!groupFieldId) {
+      return null
+    }
+    const field = workspace.fields.find((candidate) => candidate.fieldId === groupFieldId)
+    return field && field.fieldType === 'single_select' ? field : null
+  }
+
   function workingState(): NamedViewWorkingState {
     return {
       filter: filter.value,
@@ -195,7 +410,9 @@ export const useRecordsStore = defineStore('records', () => {
       columnWidths: columnWidths.value,
       columnSummaries: columnSummaries.value,
       fieldOrder: fieldOrder.value,
-      frozenColumns: frozenColumns.value
+      frozenColumns: frozenColumns.value,
+      viewType: viewType.value,
+      kanban: kanbanConfig.value
     }
   }
 
@@ -229,11 +446,21 @@ export const useRecordsStore = defineStore('records', () => {
       ? { ...reconciled.config.columnSummaries }
       : {}
     frozenColumns.value = reconciled.config.frozenColumns === 1 ? 1 : 0
+    const reconciledKanban = reconciled.config.kanban
+    viewType.value =
+      reconciled.config.viewType === 'kanban' && reconciledKanban ? 'kanban' : 'grid'
+    kanbanConfig.value = reconciledKanban ? normalizeKanbanConfig(reconciledKanban) : null
     offset.value = 0
-    viewNotice.value =
-      invalidFilterFieldIds.length > 0
-        ? `视图「${view.displayName}」的筛选条件引用了已删除字段（${invalidFilterFieldIds.join('、')}），已临时显示全部记录；请更新或还原该视图。`
-        : null
+    const notices: string[] = []
+    if (invalidFilterFieldIds.length > 0) {
+      notices.push(
+        `视图「${view.displayName}」的筛选条件引用了已删除字段（${invalidFilterFieldIds.join('、')}），已临时显示全部记录；请更新或还原该视图。`
+      )
+    }
+    if (reconciled.kanbanFallbackNotice) {
+      notices.push(reconciled.kanbanFallbackNotice)
+    }
+    viewNotice.value = notices.length > 0 ? notices.join(' ') : null
   }
 
   /** Clears every query preference a view owns, without touching the view list itself. */
@@ -253,6 +480,8 @@ export const useRecordsStore = defineStore('records', () => {
     selectedRecordIds.value = []
     lastSelectedRecordId.value = null
     frozenColumns.value = 0
+    viewType.value = 'grid'
+    kanbanConfig.value = null
     undoStack.value = []
     offset.value = 0
     activeViewId.value = null
@@ -319,6 +548,7 @@ export const useRecordsStore = defineStore('records', () => {
     resetViewState()
     // Table A's views must never stay mounted while table B is loading.
     views.value = []
+    clearNotice()
     clearError()
   }
 
@@ -345,12 +575,30 @@ export const useRecordsStore = defineStore('records', () => {
     const relationExpands = workspace.fields
       .filter((field) => field.fieldType === 'relation')
       .map((field) => ({ fieldId: field.fieldId }))
+    const liveFieldIds = new Set(workspace.fields.map((field) => field.fieldId))
+    const liveSorts = sorts.value.filter((spec) => liveFieldIds.has(spec.fieldId))
+    const liveGroups = groups.value.filter((spec) => liveFieldIds.has(spec.fieldId))
+    if (viewType.value === 'kanban') {
+      const kanbanGroupField = activeKanbanGroupField()
+      return {
+        filter: filter.value,
+        searchKeyword: searchKeyword.value.trim() || undefined,
+        sorts: liveSorts,
+        // Request lane buckets without mutating the user's grid grouping state.
+        ...(kanbanGroupField
+          ? { groups: [{ fieldId: kanbanGroupField.fieldId, direction: 'ASC' as const }] }
+          : {}),
+        expands: relationExpands.length > 0 ? relationExpands : undefined,
+        limit: limit.value,
+        offset: offset.value
+      }
+    }
     const summaries = summariesForRequest()
     return {
       filter: filter.value,
       searchKeyword: searchKeyword.value.trim() || undefined,
-      sorts: sorts.value,
-      groups: groups.value,
+      sorts: liveSorts,
+      groups: liveGroups,
       expands: relationExpands.length > 0 ? relationExpands : undefined,
       ...(summaries.length > 0 ? { summaries } : {}),
       limit: limit.value,
@@ -400,6 +648,7 @@ export const useRecordsStore = defineStore('records', () => {
     }
     const baseId = workspace.activeBaseId
     const tableId = workspace.activeTableId
+    reconcileActiveQueryWithSchema(workspace.fields)
     const query = requestForPage()
     if (!silent) {
       loading.value = true
@@ -476,6 +725,7 @@ export const useRecordsStore = defineStore('records', () => {
     }
     const baseId = workspace.activeBaseId
     const tableId = workspace.activeTableId
+    reconcileActiveQueryWithSchema(workspace.fields)
     try {
       const nextViews = await runtimeApi.listViews(baseId, tableId)
       if (requestId !== viewsRequestSeq || !isTableCurrent(baseId, tableId)) {
@@ -536,6 +786,7 @@ export const useRecordsStore = defineStore('records', () => {
       loading.value = false
       return
     }
+    reconcileActiveQueryWithSchema(workspace.fields)
     if (startingFresh) {
       // Views must load first so a table's default view can shape the very first query. The
       // fetched list is used directly: after the await, global `views` may belong to another table.
@@ -836,6 +1087,118 @@ export const useRecordsStore = defineStore('records', () => {
     frozenColumns.value = frozenColumns.value === 1 ? 0 : 1
   }
 
+  async function setViewType(nextType: NamedViewType): Promise<void> {
+    if (viewType.value === nextType) {
+      if (nextType === 'grid' || activeKanbanGroupField()) {
+        return
+      }
+    }
+    if (nextType === 'kanban') {
+      const existingGroupId = kanbanConfig.value?.groupFieldId
+      const existingGroupField = existingGroupId
+        ? workspace.fields.find((field) => field.fieldId === existingGroupId)
+        : undefined
+      if (existingGroupField && existingGroupField.fieldType === 'single_select') {
+        kanbanConfig.value = {
+          groupFieldId: existingGroupField.fieldId,
+          cardFieldIds: prunedKanbanCardFieldIds(
+            workspace.fields,
+            existingGroupField.fieldId,
+            kanbanConfig.value?.cardFieldIds
+          ),
+          hideEmptyColumns: kanbanConfig.value?.hideEmptyColumns === true
+        }
+      } else {
+        const firstSingleSelect =
+          workspace.fields.find((field) => field.fieldType === 'single_select') ?? null
+        if (firstSingleSelect) {
+          kanbanConfig.value = {
+            groupFieldId: firstSingleSelect.fieldId,
+            cardFieldIds: defaultKanbanCardFieldIds(
+              workspace.fields,
+              firstSingleSelect.fieldId
+            ),
+            hideEmptyColumns: kanbanConfig.value?.hideEmptyColumns === true
+          }
+        } else {
+          kanbanConfig.value = null
+        }
+      }
+    }
+    viewType.value = nextType
+    clearSelection()
+    await loadRecords()
+  }
+
+  async function setKanbanGroupField(fieldId: string): Promise<void> {
+    const field = workspace.fields.find((candidate) => candidate.fieldId === fieldId)
+    if (!field || field.fieldType !== 'single_select') {
+      return
+    }
+    const current = kanbanConfig.value
+    kanbanConfig.value = {
+      groupFieldId: field.fieldId,
+      cardFieldIds: prunedKanbanCardFieldIds(
+        workspace.fields,
+        field.fieldId,
+        current?.cardFieldIds
+      ),
+      hideEmptyColumns: current?.hideEmptyColumns === true
+    }
+    await loadRecords()
+  }
+
+  function toggleKanbanCardField(fieldId: string): void {
+    const currentConfig = kanbanConfig.value
+    if (!currentConfig || fieldId === currentConfig.groupFieldId) {
+      return
+    }
+    if (!workspace.fields.some((field) => field.fieldId === fieldId)) {
+      return
+    }
+    const current = currentConfig.cardFieldIds ?? []
+    if (current.includes(fieldId)) {
+      kanbanConfig.value = {
+        ...currentConfig,
+        cardFieldIds: current.filter((candidate) => candidate !== fieldId)
+      }
+      return
+    }
+    if (current.length >= MAX_KANBAN_CARD_FIELDS) {
+      setError(`每张卡片最多展示 ${MAX_KANBAN_CARD_FIELDS} 个摘要字段`)
+      return
+    }
+    kanbanConfig.value = {
+      ...currentConfig,
+      cardFieldIds: [...current, fieldId]
+    }
+  }
+
+  function setKanbanCardFields(fieldIds: string[]): void {
+    const currentConfig = kanbanConfig.value
+    if (!currentConfig) {
+      return
+    }
+    kanbanConfig.value = {
+      ...currentConfig,
+      cardFieldIds: prunedKanbanCardFieldIds(
+        workspace.fields,
+        currentConfig.groupFieldId,
+        fieldIds
+      )
+    }
+  }
+
+  function setKanbanHideEmptyColumns(hide: boolean): void {
+    if (!kanbanConfig.value) {
+      return
+    }
+    kanbanConfig.value = {
+      ...kanbanConfig.value,
+      hideEmptyColumns: hide === true
+    }
+  }
+
   function setError(message: string): void {
     error.value = message
     errorRevision.value += 1
@@ -954,6 +1317,9 @@ export const useRecordsStore = defineStore('records', () => {
         searchKeyword.value.trim().length > 0 ||
         sorts.value.length > 0 ||
         groups.value.length > 0
+      const kanbanGroupField = activeKanbanGroupField()
+      const kanbanGroupTouched =
+        kanbanGroupField !== null && Object.hasOwn(fields, kanbanGroupField.fieldId)
       const hasRelationLabels = Object.keys(current.expandedRelations ?? {}).length > 0
       const fallbackLabelFieldId = targetFields.find(
         (field) => field.fieldType !== 'relation' && field.fieldType !== 'attachment'
@@ -971,6 +1337,7 @@ export const useRecordsStore = defineStore('records', () => {
       })
       const shouldReload =
         hasActiveQuery ||
+        kanbanGroupTouched ||
         modifiedRelation ||
         selfRelationLabelTouched ||
         (relationFields.length > 0 && !hasRelationLabels)
@@ -1151,7 +1518,8 @@ export const useRecordsStore = defineStore('records', () => {
       const summaryActive =
         Object.hasOwn(columnSummaries.value, fieldId) ||
         Object.keys(columnSummaries.value).length > 0
-      if (hasActiveQuery || summaryActive) {
+      const kanbanGroupTouched = activeKanbanGroupField()?.fieldId === fieldId
+      if (hasActiveQuery || summaryActive || kanbanGroupTouched) {
         await loadRecords({ silent: true })
       }
       return true
@@ -1239,6 +1607,9 @@ export const useRecordsStore = defineStore('records', () => {
         sorts.value.length > 0 ||
         groups.value.length > 0
       const hasColumnSummaries = Object.keys(columnSummaries.value).length > 0
+      const kanbanGroupField = activeKanbanGroupField()
+      const kanbanGroupTouched =
+        kanbanGroupField !== null && undoneFieldIds.includes(kanbanGroupField.fieldId)
       saving.value = true
       clearError()
       try {
@@ -1274,6 +1645,7 @@ export const useRecordsStore = defineStore('records', () => {
         clearSynced()
         const shouldReload =
           hasActiveQuery ||
+          kanbanGroupTouched ||
           modifiedRelation ||
           selfRelationLabelTouched ||
           (relationFields.length > 0 && !hasRelationLabels) ||
@@ -1465,6 +1837,43 @@ export const useRecordsStore = defineStore('records', () => {
       clearSynced()
     } catch (cause) {
       setError(readableJimoErrorMessage(cause))
+    } finally {
+      saving.value = false
+    }
+  }
+
+  async function deleteRecord(recordId: string): Promise<boolean> {
+    const baseId = workspace.activeBaseId
+    const tableId = workspace.activeTableId
+    const target = records.value.find((record) => record.id === recordId)
+    if (!baseId || !tableId || !target) {
+      return false
+    }
+    saving.value = true
+    clearError()
+    try {
+      await runtimeApi.commitChangeSet(baseId, tableId, {
+        operations: [
+          {
+            kind: 'DELETE',
+            recordId: target.id,
+            expectedVersion: target.version
+          }
+        ],
+        provenance: 'ui'
+      })
+      if (!isTableCurrent(baseId, tableId)) {
+        return true
+      }
+      invalidateRecordRequests()
+      selectedRecordIds.value = selectedRecordIds.value.filter((id) => id !== target.id)
+      await loadRecords()
+      lastSavedAt.value = new Date().toISOString()
+      clearSynced()
+      return true
+    } catch (cause) {
+      setError(readableJimoErrorMessage(cause))
+      return false
     } finally {
       saving.value = false
     }
@@ -1734,6 +2143,35 @@ export const useRecordsStore = defineStore('records', () => {
     error.value = null
   }
 
+  function showNotice(message: string): void {
+    const normalized = message.trim()
+    if (!normalized) {
+      return
+    }
+    transientNotice.value = normalized
+    transientNoticeSeq.value += 1
+  }
+
+  function clearNotice(): void {
+    transientNotice.value = null
+  }
+
+  // Silent schema refreshes (live sync, field edits) replace `workspace.fields` without calling
+  // loadForActiveTable; reconcile the live Kanban state as soon as the new schema arrives.
+  watch(
+    () => [workspace.schema, workspace.fields] as const,
+    ([schemaSnapshot, fields]) => {
+      if (
+        schemaSnapshot === null ||
+        !workspace.activeTableId ||
+        loadedTableId !== workspace.activeTableId
+      ) {
+        return
+      }
+      reconcileActiveQueryWithSchema(fields)
+    }
+  )
+
   return {
     records,
     totalCount,
@@ -1752,6 +2190,8 @@ export const useRecordsStore = defineStore('records', () => {
     selectedRecordIds,
     lastSelectedRecordId,
     frozenColumns,
+    viewType,
+    kanbanConfig,
     views,
     activeViewId,
     loading,
@@ -1767,6 +2207,8 @@ export const useRecordsStore = defineStore('records', () => {
     error,
     errorRevision,
     viewNotice,
+    transientNotice,
+    transientNoticeSeq,
     selectedRecords,
     nonNullableUniqueFields,
     duplicateBlockingUniqueFields,
@@ -1801,6 +2243,11 @@ export const useRecordsStore = defineStore('records', () => {
     resetViewState,
     setFrozenColumns,
     toggleFreezeFirstColumn,
+    setViewType,
+    setKanbanGroupField,
+    toggleKanbanCardField,
+    setKanbanCardFields,
+    setKanbanHideEmptyColumns,
     setError,
     createRecord,
     updateRecordFields,
@@ -1809,6 +2256,7 @@ export const useRecordsStore = defineStore('records', () => {
     undoLastEdit,
     duplicateRecords,
     deleteSelectedRecords,
+    deleteRecord,
     saveCurrentAsView,
     updateActiveView,
     revertActiveView,
@@ -1820,6 +2268,8 @@ export const useRecordsStore = defineStore('records', () => {
     nextPage,
     previousPage,
     clearError,
+    showNotice,
+    clearNotice,
     dismissViewNotice
   }
 

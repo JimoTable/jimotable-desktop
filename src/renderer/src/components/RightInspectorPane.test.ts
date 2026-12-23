@@ -9,6 +9,7 @@ import { useInspectorStore } from '../stores/inspector-store'
 import { useRecordsStore } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
 import { JimoError } from '@shared/errors/jimo-error'
+import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
 
 const { fakeRuntimeApi } = vi.hoisted(() => ({
   fakeRuntimeApi: {
@@ -49,7 +50,10 @@ const RecordDrawerStub = defineComponent({
     fieldsByTableId: { type: Object, default: () => ({}) },
     tableId: { type: String, default: '' },
     backlinkRefreshToken: { type: Number, default: 0 },
-    saving: { type: Boolean, default: false }
+    saving: { type: Boolean, default: false },
+    creating: { type: Boolean, default: false },
+    initialFields: { type: Object, default: null },
+    shortcutDisabled: { type: Boolean, default: false }
   },
   emits: ['save', 'dirty-change', 'navigate-relation', 'update:visible'],
   template: '<div class="record-drawer-stub"><slot /></div>'
@@ -941,5 +945,227 @@ describe('RightInspectorPane delayed fallback save monotonicity', () => {
       fields: { fld_name: 'External version 4' }
     })
     wrapper.unmount()
+  })
+})
+
+describe('RightInspectorPane dirty create guard', () => {
+  it('prompts before discarding a dirty draft for a prefilled create and preserves it on cancel', async () => {
+    const inspector = useInspectorStore()
+    inspector.openRecord('rec_a')
+    const wrapper = mountPane()
+    await nextTick()
+    inspector.setRecordDirty(true)
+    await nextTick()
+
+    expect(inspector.startCreateRecord({ fld_name: '来自看板列' })).toBe(false)
+    await nextTick()
+    expect(inspector.creatingRecord).toBe(false)
+    expect(inspector.selectedRecordId).toBe('rec_a')
+    expect(inspector.recordDirty).toBe(true)
+    expect(inspector.initialFields).toBeNull()
+    expect(inspector.pendingNavigation).toMatchObject({
+      mode: 'create',
+      initialFields: { fld_name: '来自看板列' }
+    })
+    const dialog = wrapper.find('.navigation-confirm-dialog')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('放弃修改并新建记录')
+    expect(dialog.find('.confirm-discard').text()).toBe('放弃并新建')
+
+    await wrapper.find('.confirm-cancel').trigger('click')
+    await nextTick()
+    expect(inspector.pendingNavigation).toBeNull()
+    expect(inspector.creatingRecord).toBe(false)
+    expect(inspector.selectedRecordId).toBe('rec_a')
+    expect(inspector.recordDirty).toBe(true)
+    expect(wrapper.find('.navigation-confirm-dialog').exists()).toBe(false)
+
+    expect(inspector.startCreateRecord({ fld_name: '来自看板列' })).toBe(false)
+    await nextTick()
+    await wrapper.find('.confirm-discard').trigger('click')
+    await nextTick()
+    expect(inspector.pendingNavigation).toBeNull()
+    expect(inspector.creatingRecord).toBe(true)
+    expect(inspector.selectedRecordId).toBeNull()
+    expect(inspector.recordDirty).toBe(false)
+    expect(inspector.initialFields).toEqual({ fld_name: '来自看板列' })
+    const drawer = wrapper.findComponent(RecordDrawer)
+    expect(drawer.props('creating')).toBe(true)
+    expect(drawer.props('initialFields')).toEqual({ fld_name: '来自看板列' })
+    wrapper.unmount()
+
+    inspector.clearRecord()
+    expect(inspector.startCreateRecord({ fld_name: '直接新建' })).toBe(true)
+    expect(inspector.creatingRecord).toBe(true)
+    expect(inspector.initialFields).toEqual({ fld_name: '直接新建' })
+  })
+
+  it('confirms a dirty create trigger without initial fields with an empty prefill', async () => {
+    const inspector = useInspectorStore()
+    inspector.openRecord('rec_a')
+    inspector.setRecordDirty(true)
+    expect(inspector.startCreateRecord()).toBe(false)
+    expect(inspector.pendingNavigation).toMatchObject({ mode: 'create' })
+    expect(inspector.pendingNavigation).not.toHaveProperty('initialFields')
+    inspector.confirmPendingNavigation()
+    expect(inspector.creatingRecord).toBe(true)
+    expect(inspector.initialFields).toBeNull()
+    expect(inspector.recordDirty).toBe(false)
+  })
+})
+
+describe('RightInspectorPane save feedback', () => {
+  const recordA: DataRecord = {
+    id: 'rec_a',
+    version: 1,
+    fields: { fld_name: 'Ada' },
+    createdAt: now,
+    updatedAt: now,
+    deletedAt: null
+  }
+  const recordB: DataRecord = {
+    ...recordA,
+    id: 'rec_b',
+    fields: { fld_name: 'Bob' }
+  }
+
+  function seedRecord(record: DataRecord) {
+    const records = useRecordsStore()
+    const inspector = useInspectorStore()
+    records.records = [record]
+    inspector.openRecord(record.id)
+    return { records, inspector }
+  }
+
+  it('shows 未保存 for dirty existing records and clears it after save', async () => {
+    const { records, inspector } = seedRecord(recordA)
+    const wrapper = mountPane()
+    await nextTick()
+    expect(wrapper.find('.record-dirty-pill').exists()).toBe(false)
+
+    inspector.setRecordDirty(true)
+    await nextTick()
+    const pill = wrapper.find('.record-dirty-pill')
+    expect(pill.exists()).toBe(true)
+    expect(pill.text()).toContain('未保存')
+    expect(pill.find('.record-dirty-dot').exists()).toBe(true)
+
+    fakeRuntimeApi.commitChangeSet.mockResolvedValue({
+      records: [{ ...recordA, version: 2, fields: { fld_name: 'Saved' } }],
+      deletedRecordIds: []
+    })
+    const drawer = wrapper.findComponent(RecordDrawer)
+    drawer.vm.$emit('save', { fld_name: 'Saved' }, { expectedVersion: 1 })
+    await flushPromises()
+    expect(records.transientNotice).toBe('记录已保存')
+    drawer.vm.$emit('dirty-change', false)
+    await nextTick()
+    expect(wrapper.find('.record-dirty-pill').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows in-place saved feedback, auto-clears, and clears on edit or record switch', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const { records, inspector } = seedRecord(recordA)
+      const wrapper = mountPane()
+      await nextTick()
+      fakeRuntimeApi.commitChangeSet.mockResolvedValue({
+        records: [{ ...recordA, version: 2, fields: { fld_name: 'Saved 1' } }],
+        deletedRecordIds: []
+      })
+      const drawer = wrapper.findComponent(RecordDrawer)
+      drawer.vm.$emit('save', { fld_name: 'Saved 1' }, { expectedVersion: 1 })
+      await flushPromises()
+      expect(records.transientNotice).toBe('记录已保存')
+      expect(wrapper.find('.record-saved-feedback').text()).toBe('✓ 已保存')
+
+      vi.advanceTimersByTime(1799)
+      await nextTick()
+      expect(wrapper.find('.record-saved-feedback').exists()).toBe(true)
+      vi.advanceTimersByTime(1)
+      await nextTick()
+      expect(wrapper.find('.record-saved-feedback').exists()).toBe(false)
+
+      fakeRuntimeApi.commitChangeSet.mockResolvedValue({
+        records: [{ ...recordA, version: 3, fields: { fld_name: 'Saved 2' } }],
+        deletedRecordIds: []
+      })
+      drawer.vm.$emit('save', { fld_name: 'Saved 2' }, { expectedVersion: 2 })
+      await flushPromises()
+      expect(wrapper.find('.record-saved-feedback').exists()).toBe(true)
+      drawer.vm.$emit('dirty-change', true)
+      await nextTick()
+      expect(wrapper.find('.record-saved-feedback').exists()).toBe(false)
+      drawer.vm.$emit('dirty-change', false)
+      await nextTick()
+
+      fakeRuntimeApi.commitChangeSet.mockResolvedValue({
+        records: [{ ...recordA, version: 4, fields: { fld_name: 'Saved 3' } }],
+        deletedRecordIds: []
+      })
+      drawer.vm.$emit('save', { fld_name: 'Saved 3' }, { expectedVersion: 3 })
+      await flushPromises()
+      expect(wrapper.find('.record-saved-feedback').exists()).toBe(true)
+      records.records = [recordA, recordB]
+      inspector.openRecord('rec_b')
+      await nextTick()
+      expect(wrapper.find('.record-saved-feedback').exists()).toBe(false)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows create success feedback and never flashes success on create/update failure', async () => {
+    const records = useRecordsStore()
+    const inspector = useInspectorStore()
+    inspector.startCreateRecord()
+    const wrapper = mountPane()
+    await nextTick()
+    fakeRuntimeApi.commitChangeSet.mockResolvedValue({
+      records: [
+        {
+          ...recordA,
+          id: 'rec_new',
+          version: 1,
+          fields: { fld_name: 'New' }
+        }
+      ],
+      deletedRecordIds: []
+    })
+    wrapper.findComponent(RecordDrawer).vm.$emit('save', { fld_name: 'New' })
+    await flushPromises()
+    expect(records.transientNotice).toBe('记录已创建')
+    expect(wrapper.find('.record-saved-feedback').text()).toBe('✓ 已创建')
+    expect(inspector.selectedRecordId).toBe('rec_new')
+
+    records.clearNotice()
+    inspector.startCreateRecord()
+    await nextTick()
+    const createSpy = vi.spyOn(records, 'createRecord').mockResolvedValue(null)
+    wrapper
+      .findComponent(RecordDrawer)
+      .vm.$emit('save', { fld_name: 'Bad create' })
+    await flushPromises()
+    expect(wrapper.find('.record-saved-feedback').exists()).toBe(false)
+    expect(records.transientNotice).toBeNull()
+    createSpy.mockRestore()
+    wrapper.unmount()
+
+    const updateSeed = seedRecord(recordA)
+    const updateWrapper = mountPane()
+    await nextTick()
+    const updateSpy = vi
+      .spyOn(updateSeed.records, 'updateRecordFields')
+      .mockResolvedValue(false)
+    updateWrapper
+      .findComponent(RecordDrawer)
+      .vm.$emit('save', { fld_name: 'Bad update' }, { expectedVersion: 1 })
+    await flushPromises()
+    expect(updateWrapper.find('.record-saved-feedback').exists()).toBe(false)
+    expect(updateSeed.records.transientNotice).toBeNull()
+    updateSpy.mockRestore()
+    updateWrapper.unmount()
   })
 })

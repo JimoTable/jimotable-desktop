@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import type { CatalogField } from '@shared/catalog/catalog-types'
+import {
+  MAX_KANBAN_CARD_FIELDS,
+  type CatalogField,
+  type KanbanViewConfig,
+  type NamedViewType
+} from '@shared/catalog/catalog-types'
 import type {
   QueryFilterNode,
   QueryGroupSpec,
@@ -10,15 +15,23 @@ import { isGroupableField, pickDefaultGroupField } from '../query/group-field-st
 import FilterBuilderPopover from './FilterBuilderPopover.vue'
 import SortBuilderPopover from './SortBuilderPopover.vue'
 
-const props = defineProps<{
-  fields: CatalogField[]
-  searchKeyword: string
-  filter: QueryFilterNode
-  sorts: QuerySortSpec[]
-  groups: QueryGroupSpec[]
-  hiddenFieldIds: string[]
-  loading: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    fields: CatalogField[]
+    searchKeyword: string
+    filter: QueryFilterNode
+    sorts: QuerySortSpec[]
+    groups: QueryGroupSpec[]
+    hiddenFieldIds: string[]
+    loading: boolean
+    viewType?: NamedViewType
+    kanbanConfig?: KanbanViewConfig | null
+  }>(),
+  {
+    viewType: 'grid',
+    kanbanConfig: null
+  }
+)
 
 const emit = defineEmits<{
   'update:searchKeyword': [value: string]
@@ -28,11 +41,16 @@ const emit = defineEmits<{
   'toggle-field': [fieldId: string]
   'show-all-fields': []
   'reorder-field': [payload: { fieldId: string; targetOrdinal: number }]
+  'update:viewType': [viewType: NamedViewType]
+  'set-kanban-group-field': [fieldId: string]
+  'toggle-kanban-card-field': [fieldId: string]
+  'set-kanban-hide-empty-columns': [hide: boolean]
   refresh: []
 }>()
 
 const groupVisible = ref(false)
 const fieldsVisible = ref(false)
+const kanbanSettingsVisible = ref(false)
 const localSearch = ref(props.searchKeyword)
 const fieldSearch = ref('')
 const draggedFieldId = ref<string | null>(null)
@@ -301,6 +319,53 @@ const canHideNonPrimary = computed(() => {
   return !(primaryVisible && restHidden)
 })
 
+const singleSelectFields = computed(() =>
+  props.fields.filter((field) => field.fieldType === 'single_select')
+)
+
+const kanbanGroupFieldId = computed(() => props.kanbanConfig?.groupFieldId ?? '')
+
+const kanbanCardFieldIds = computed(() => props.kanbanConfig?.cardFieldIds ?? [])
+
+const kanbanGroupFieldOptions = computed(() =>
+  singleSelectFields.value.map((field) => ({
+    label: field.displayName,
+    value: field.fieldId
+  }))
+)
+
+const kanbanCardCandidateFields = computed(() =>
+  props.fields.filter((field) => field.fieldId !== kanbanGroupFieldId.value)
+)
+
+const kanbanHideEmptyColumns = computed(() => props.kanbanConfig?.hideEmptyColumns === true)
+
+function setViewType(nextType: NamedViewType): void {
+  if (props.viewType !== nextType) {
+    emit('update:viewType', nextType)
+  }
+}
+
+function changeKanbanGroupField(value: unknown): void {
+  const fieldId = String(value ?? '')
+  if (fieldId && fieldId !== kanbanGroupFieldId.value) {
+    emit('set-kanban-group-field', fieldId)
+  }
+}
+
+function toggleKanbanCardField(field: CatalogField): void {
+  const checked = kanbanCardFieldIds.value.includes(field.fieldId)
+  if (!checked && kanbanCardFieldIds.value.length >= MAX_KANBAN_CARD_FIELDS) {
+    return
+  }
+  emit('toggle-kanban-card-field', field.fieldId)
+}
+
+function changeKanbanHideEmptyColumns(event: Event): void {
+  const target = event.target as HTMLInputElement | null
+  emit('set-kanban-hide-empty-columns', target?.checked === true)
+}
+
 watch(
   () => props.searchKeyword,
   (value) => {
@@ -342,6 +407,31 @@ watch(fieldsVisible, (open) => {
     </div>
 
     <span class="ghost-divider" aria-hidden="true" />
+    <div class="view-type-switcher" role="radiogroup" aria-label="视图形态">
+      <button
+        type="button"
+        role="radio"
+        class="view-type-option"
+        :class="{ active: viewType === 'grid' }"
+        :aria-checked="viewType === 'grid'"
+        data-view-type="grid"
+        @click="setViewType('grid')"
+      >
+        表格
+      </button>
+      <button
+        type="button"
+        role="radio"
+        class="view-type-option"
+        :class="{ active: viewType === 'kanban' }"
+        :aria-checked="viewType === 'kanban'"
+        data-view-type="kanban"
+        @click="setViewType('kanban')"
+      >
+        看板
+      </button>
+    </div>
+    <span class="ghost-divider" aria-hidden="true" />
     <FilterBuilderPopover
       :fields="fields"
       :filter="filter"
@@ -354,6 +444,7 @@ watch(fieldsVisible, (open) => {
     />
 
     <a-popover
+      v-if="viewType !== 'kanban'"
       v-model:popup-visible="groupVisible"
       trigger="click"
       position="bl"
@@ -449,6 +540,7 @@ watch(fieldsVisible, (open) => {
     </a-popover>
 
     <a-popover
+      v-if="viewType !== 'kanban'"
       v-model:popup-visible="fieldsVisible"
       trigger="click"
       position="bl"
@@ -571,6 +663,88 @@ watch(fieldsVisible, (open) => {
               重置
             </button>
           </footer>
+        </div>
+      </template>
+    </a-popover>
+
+    <a-popover
+      v-if="viewType === 'kanban'"
+      v-model:popup-visible="kanbanSettingsVisible"
+      trigger="click"
+      position="bl"
+      :content-style="{ padding: '0' }"
+    >
+      <button
+        type="button"
+        class="ghost-tool"
+        :class="{ active: kanbanCardFieldIds.length > 0 || kanbanHideEmptyColumns }"
+        aria-label="看板设置"
+      >
+        看板设置
+        <span v-if="kanbanCardFieldIds.length > 0" class="ghost-count">
+          {{ kanbanCardFieldIds.length }}
+        </span>
+      </button>
+      <template #content>
+        <div class="jt-popover-panel kanban-settings-panel">
+          <header class="jt-popover-header">
+            <strong class="jt-popover-title">看板设置</strong>
+          </header>
+          <div class="kanban-settings-section">
+            <span class="kanban-settings-label">分列字段</span>
+            <p v-if="singleSelectFields.length === 0" class="jt-popover-empty">
+              当前数据表没有单选字段，请先新建一个单选字段。
+            </p>
+            <a-select
+              v-else
+              :model-value="kanbanGroupFieldId"
+              size="mini"
+              :options="kanbanGroupFieldOptions"
+              class="kanban-group-select"
+              aria-label="看板分列字段"
+              @change="changeKanbanGroupField"
+            />
+          </div>
+          <div class="kanban-settings-section">
+            <div class="kanban-settings-heading">
+              <span class="kanban-settings-label">卡片展示字段</span>
+              <span class="group-limit">
+                {{ kanbanCardFieldIds.length }}/{{ MAX_KANBAN_CARD_FIELDS }}
+              </span>
+            </div>
+            <div class="kanban-card-fields-list">
+              <label
+                v-for="field in kanbanCardCandidateFields"
+                :key="field.fieldId"
+                class="kanban-card-field-row"
+                :class="{ disabled: !kanbanCardFieldIds.includes(field.fieldId) && kanbanCardFieldIds.length >= MAX_KANBAN_CARD_FIELDS }"
+                :data-field-id="field.fieldId"
+              >
+                <input
+                  type="checkbox"
+                  :checked="kanbanCardFieldIds.includes(field.fieldId)"
+                  :disabled="!kanbanCardFieldIds.includes(field.fieldId) && kanbanCardFieldIds.length >= MAX_KANBAN_CARD_FIELDS"
+                  @change="toggleKanbanCardField(field)"
+                />
+                <span class="field-toggle-name">{{ field.displayName }}</span>
+                <span class="field-toggle-type">{{ field.fieldType }}</span>
+              </label>
+              <p v-if="kanbanCardCandidateFields.length === 0" class="jt-popover-empty">
+                没有可展示的字段。
+              </p>
+            </div>
+          </div>
+          <div class="kanban-settings-section">
+            <label class="kanban-card-field-row">
+              <input
+                type="checkbox"
+                :checked="kanbanHideEmptyColumns"
+                aria-label="隐藏空列"
+                @change="changeKanbanHideEmptyColumns"
+              />
+              <span class="field-toggle-name">隐藏空列</span>
+            </label>
+          </div>
         </div>
       </template>
     </a-popover>
@@ -839,5 +1013,112 @@ watch(fieldsVisible, (open) => {
   color: var(--muted-foreground);
   font-family: var(--jt-font-mono);
   font-size: 10px;
+}
+
+.view-type-switcher {
+  display: inline-flex;
+  height: 24px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--jt-radius-md);
+  background: color-mix(in srgb, var(--foreground) 3%, var(--background));
+}
+
+.view-type-option {
+  height: 18px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--jt-radius-sm);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-family: var(--jt-font-ui);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.view-type-option:hover {
+  color: var(--foreground);
+}
+
+.view-type-option.active {
+  background: var(--background);
+  box-shadow: var(--jt-shadow-low);
+  color: var(--foreground);
+  font-weight: 550;
+}
+
+.view-type-option:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
+.kanban-settings-panel {
+  width: 340px;
+}
+
+.kanban-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.kanban-settings-section + .kanban-settings-section {
+  border-top: 1px solid var(--border);
+}
+
+.kanban-settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.kanban-settings-label {
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 550;
+}
+
+.kanban-group-select {
+  width: 100%;
+}
+
+.kanban-card-fields-list {
+  display: flex;
+  max-height: 240px;
+  flex-direction: column;
+  gap: 1px;
+  overflow-y: auto;
+}
+
+.kanban-card-field-row {
+  display: flex;
+  height: 26px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px;
+  border-radius: var(--jt-radius-sm);
+  cursor: pointer;
+}
+
+.kanban-card-field-row:hover {
+  background: var(--accent);
+}
+
+.kanban-card-field-row.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.kanban-card-field-row input {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
 }
 </style>

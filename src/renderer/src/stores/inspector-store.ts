@@ -13,10 +13,11 @@ export interface RecordNavigationEntry {
 }
 
 export interface PendingRecordNavigation {
-  mode: 'push' | 'pop'
+  mode: 'push' | 'pop' | 'create'
   targetTableId: string
   targetRecordId: string
   origin: RecordNavigationEntry | null
+  initialFields?: Record<string, unknown>
 }
 
 const INSPECTOR_VISIBLE_KEY = 'jimo.inspector.visible'
@@ -35,6 +36,7 @@ export const useInspectorStore = defineStore('inspector', () => {
   const activeTab = ref<InspectorTab>('record')
   const selectedRecordId = ref<string | null>(null)
   const creatingRecord = ref(false)
+  const initialFields = ref<Record<string, unknown> | null>(null)
   const fieldFormRequest = ref<{ fieldId: string | null; token: number } | null>(null)
   const contextGeneration = ref(0)
   const navigationStack = ref<RecordNavigationEntry[]>([])
@@ -51,6 +53,7 @@ export const useInspectorStore = defineStore('inspector', () => {
   function resetTableContext(): void {
     selectedRecordId.value = null
     creatingRecord.value = false
+    initialFields.value = null
     fieldFormRequest.value = null
     bumpContext()
   }
@@ -78,6 +81,7 @@ export const useInspectorStore = defineStore('inspector', () => {
       pendingNavigation.value = null
       if (jump && jump.tableId === next[1] && selectedRecordId.value === jump.recordId) {
         creatingRecord.value = false
+        initialFields.value = null
         return
       }
       recordDirty.value = false
@@ -106,22 +110,45 @@ export const useInspectorStore = defineStore('inspector', () => {
   function openRecord(recordId: string): void {
     selectedRecordId.value = recordId
     creatingRecord.value = false
+    initialFields.value = null
     recordDirty.value = false
     bumpContext()
     setTab('record')
   }
 
-  function startCreateRecord(): void {
+  function performStartCreateRecord(fields?: Record<string, unknown>): void {
+    pendingNavigation.value = null
     selectedRecordId.value = null
     creatingRecord.value = true
+    initialFields.value = fields ? { ...fields } : null
     recordDirty.value = false
     bumpContext()
     setTab('record')
+  }
+
+  /**
+   * Starts a new draft, but never discards a dirty draft without explicit confirmation.
+   * Returns true when the create flow started immediately or false when it awaits confirmation.
+   */
+  function startCreateRecord(fields?: Record<string, unknown>): boolean {
+    if (recordDirty.value) {
+      pendingNavigation.value = {
+        mode: 'create',
+        targetTableId: '',
+        targetRecordId: '',
+        origin: null,
+        ...(fields ? { initialFields: { ...fields } } : {})
+      }
+      return false
+    }
+    performStartCreateRecord(fields)
+    return true
   }
 
   function clearRecord(): void {
     selectedRecordId.value = null
     creatingRecord.value = false
+    initialFields.value = null
     recordDirty.value = false
     bumpContext()
   }
@@ -191,6 +218,7 @@ export const useInspectorStore = defineStore('inspector', () => {
     pendingNavigation.value = null
     recordDirty.value = false
     creatingRecord.value = false
+    initialFields.value = null
     fieldFormRequest.value = null
     selectedRecordId.value = targetRecordId
     activeTab.value = 'record'
@@ -268,6 +296,11 @@ export const useInspectorStore = defineStore('inspector', () => {
     if (!pending) {
       return
     }
+    if (pending.mode === 'create') {
+      pendingNavigation.value = null
+      performStartCreateRecord(pending.initialFields)
+      return
+    }
     performNavigation(
       pending.targetTableId,
       pending.targetRecordId,
@@ -316,6 +349,7 @@ export const useInspectorStore = defineStore('inspector', () => {
     activeTab,
     selectedRecordId,
     creatingRecord,
+    initialFields,
     fieldFormRequest,
     contextGeneration,
     navigationStack,

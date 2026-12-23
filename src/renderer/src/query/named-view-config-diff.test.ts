@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { CatalogField, NamedViewConfig } from '@shared/catalog/catalog-types'
+import {
+  MAX_KANBAN_CARD_FIELDS,
+  type CatalogField,
+  type NamedViewConfig
+} from '@shared/catalog/catalog-types'
 import type { QueryFilterNode } from '@shared/query-dsl/query-dsl-types'
 import {
   buildNamedViewConfigFromWorkingState,
@@ -611,5 +615,249 @@ describe('frozenColumns view config', () => {
     expect(isNamedViewConfigDirty(savedWithout, workingState({ frozenColumns: 1 }), orderedTableFields)).toBe(true)
     expect(isNamedViewConfigDirty(savedOne, workingState({ frozenColumns: 1 }), orderedTableFields)).toBe(false)
     expect(isNamedViewConfigDirty(savedOne, workingState({ frozenColumns: 0 }), orderedTableFields)).toBe(true)
+  })
+})
+
+describe('Kanban view config build/reconcile/dirty', () => {
+  const secondSelect: CatalogField = {
+    ...viewField('fld_stage', '阶段', 2),
+    fieldType: 'single_select',
+    definition: {
+      type: 'single_select',
+      config: { options: [{ key: 's1', label: '阶段一', color: 'green' }] },
+      nullable: true,
+      defaultValue: null
+    }
+  }
+  const notesField = viewField('fld_notes', '备注', 3)
+  const numberField = viewField('fld_num', '数量', 4)
+  const manyFields = Array.from({ length: 10 }, (_, index) =>
+    viewField(`fld_many_${index}`, `字段 ${index}`, index + 10)
+  )
+  const kanbanFields = [
+    titleField,
+    statusField,
+    secondSelect,
+    notesField,
+    numberField,
+    ...manyFields
+  ]
+
+  it('omits viewType/kanban for grid views and normalizes Kanban card fields', () => {
+    const gridConfig = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'grid',
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: [notesField.fieldId],
+          hideEmptyColumns: true
+        }
+      }),
+      kanbanFields
+    )
+    expect(gridConfig).not.toHaveProperty('viewType')
+    expect(gridConfig).not.toHaveProperty('kanban')
+
+    const kanbanConfig = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: [
+            statusField.fieldId,
+            notesField.fieldId,
+            notesField.fieldId,
+            'fld_deleted',
+            ...manyFields.map((field) => field.fieldId)
+          ],
+          hideEmptyColumns: false
+        }
+      }),
+      kanbanFields
+    )
+    expect(kanbanConfig.viewType).toBe('kanban')
+    expect(kanbanConfig.kanban?.groupFieldId).toBe(statusField.fieldId)
+    expect(kanbanConfig.kanban?.cardFieldIds).toEqual([
+      notesField.fieldId,
+      ...manyFields.slice(0, MAX_KANBAN_CARD_FIELDS - 1).map((field) => field.fieldId)
+    ])
+    expect(kanbanConfig.kanban).not.toHaveProperty('hideEmptyColumns')
+
+    const withHiddenEmpty = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: statusField.fieldId,
+          cardFieldIds: [],
+          hideEmptyColumns: true
+        }
+      }),
+      kanbanFields
+    )
+    expect(withHiddenEmpty.kanban).toEqual({
+      groupFieldId: statusField.fieldId,
+      hideEmptyColumns: true
+    })
+  })
+
+  it('omits viewType/kanban when the grouping field is missing or not single_select', () => {
+    const missing = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'kanban',
+        kanban: { groupFieldId: 'fld_deleted' }
+      }),
+      kanbanFields
+    )
+    expect(missing).not.toHaveProperty('viewType')
+    expect(missing).not.toHaveProperty('kanban')
+
+    const notSelect = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'kanban',
+        kanban: { groupFieldId: titleField.fieldId }
+      }),
+      kanbanFields
+    )
+    expect(notSelect).not.toHaveProperty('viewType')
+    expect(notSelect).not.toHaveProperty('kanban')
+  })
+
+  it('falls back to the first single_select field with a notice and prunes card fields', () => {
+    const reconciled = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'kanban',
+        kanban: {
+          groupFieldId: 'fld_deleted',
+          cardFieldIds: [
+            notesField.fieldId,
+            'fld_deleted',
+            notesField.fieldId,
+            secondSelect.fieldId,
+            numberField.fieldId
+          ],
+          hideEmptyColumns: true
+        }
+      },
+      kanbanFields
+    )
+    expect(reconciled.config.viewType).toBe('kanban')
+    expect(reconciled.config.kanban).toEqual({
+      groupFieldId: statusField.fieldId,
+      cardFieldIds: [notesField.fieldId, secondSelect.fieldId, numberField.fieldId],
+      hideEmptyColumns: true
+    })
+    expect(reconciled.kanbanFallbackNotice).toContain(statusField.displayName)
+  })
+
+  it('falls back to grid with a notice when no single_select field remains', () => {
+    const reconciled = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'kanban',
+        kanban: { groupFieldId: statusField.fieldId, cardFieldIds: [notesField.fieldId] }
+      },
+      [titleField, notesField]
+    )
+    expect(reconciled.config).not.toHaveProperty('viewType')
+    expect(reconciled.config).not.toHaveProperty('kanban')
+    expect(reconciled.kanbanFallbackNotice).toBeTruthy()
+    expect(reconciled.kanbanFallbackNotice).toContain('表格视图')
+  })
+
+  it('keeps a valid Kanban config clean and flags real Kanban setting changes', () => {
+    const saved: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {},
+      viewType: 'kanban',
+      kanban: {
+        groupFieldId: statusField.fieldId,
+        cardFieldIds: [notesField.fieldId],
+        hideEmptyColumns: true
+      }
+    }
+    const current = workingState({
+      viewType: 'kanban',
+      kanban: {
+        groupFieldId: statusField.fieldId,
+        cardFieldIds: [notesField.fieldId],
+        hideEmptyColumns: true
+      }
+    })
+    expect(isNamedViewConfigDirty(saved, current, kanbanFields)).toBe(false)
+
+    // false/[] are equivalent to omitted in both saved and current configs.
+    const savedMinimal: NamedViewConfig = {
+      ...saved,
+      kanban: { groupFieldId: statusField.fieldId }
+    }
+    expect(
+      isNamedViewConfigDirty(
+        savedMinimal,
+        workingState({
+          viewType: 'kanban',
+          kanban: {
+            groupFieldId: statusField.fieldId,
+            cardFieldIds: [],
+            hideEmptyColumns: false
+          }
+        }),
+        kanbanFields
+      )
+    ).toBe(false)
+    // An explicit viewType: 'grid' is clean against the default grid working state.
+    expect(
+      isNamedViewConfigDirty(
+        { ...saved, viewType: 'grid', kanban: undefined },
+        workingState(),
+        kanbanFields
+      )
+    ).toBe(false)
+
+    expect(
+      isNamedViewConfigDirty(
+        saved,
+        workingState({
+          viewType: 'kanban',
+          kanban: { groupFieldId: secondSelect.fieldId, cardFieldIds: [notesField.fieldId] }
+        }),
+        kanbanFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        saved,
+        workingState({
+          viewType: 'kanban',
+          kanban: {
+            groupFieldId: statusField.fieldId,
+            cardFieldIds: [notesField.fieldId],
+            hideEmptyColumns: false
+          }
+        }),
+        kanbanFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        saved,
+        workingState({
+          viewType: 'kanban',
+          kanban: { groupFieldId: statusField.fieldId }
+        }),
+        kanbanFields
+      )
+    ).toBe(true)
+    expect(isNamedViewConfigDirty(saved, workingState({ viewType: 'grid' }), kanbanFields)).toBe(
+      true
+    )
   })
 })
