@@ -25,12 +25,15 @@ import type {
 } from '../query-dsl/query-dsl-types'
 import type { JimoErrorPayload } from '../errors/jimo-error'
 import type {
+  CleanupStorageInput,
+  CleanupStorageResult,
   DetectedMcpClientStatus,
   McpClientAgentId,
   McpDiagnosticsReport,
   McpTransportMode,
   RuntimeStatusSnapshot,
-  UpdateLocalAccessConfigInput
+  UpdateLocalAccessConfigInput,
+  WorkspaceStorageStats
 } from '../runtime-config/access-config-types'
 
 export interface CreateBaseInput {
@@ -157,6 +160,8 @@ export interface JimoBackendApi {
   diagnoseMcpSetup(): Promise<McpDiagnosticsReport>
   exportWorkspaceBackup(destinationFilePath: string): Promise<{ exportedPath: string }>
   importWorkspaceBackup(sourceFilePath: string): Promise<{ restoredBasesCount: number }>
+  getStorageStats(): Promise<WorkspaceStorageStats>
+  cleanupStorage(input: CleanupStorageInput): Promise<CleanupStorageResult>
 
   // Catalog & Schema (Synchronous SQLite DDL under the hood)
   listBases(): Promise<CatalogBase[]>
@@ -217,3 +222,56 @@ export interface JimoBackendApi {
     bytesBase64: string
   }>
 }
+
+/**
+ * The renderer bridge names every method in the frozen backend contract. Keeping this
+ * list explicit lets main register the same handlers before any window loads.
+ */
+export const JIMO_BACKEND_RPC_METHODS = [
+  'getRuntimeStatus',
+  'updateAccessConfig',
+  'injectMcpClientConfig',
+  'removeMcpClientConfig',
+  'diagnoseMcpSetup',
+  'exportWorkspaceBackup',
+  'importWorkspaceBackup',
+  'getStorageStats',
+  'cleanupStorage',
+  'listBases',
+  'createBase',
+  'updateBase',
+  'deleteBase',
+  'getBaseSchema',
+  'createTable',
+  'renameTable',
+  'reorderTable',
+  'duplicateTable',
+  'softDeleteTable',
+  'restoreTable',
+  'purgeTable',
+  'createField',
+  'updateField',
+  'deleteField',
+  'listViews',
+  'saveView',
+  'deleteView',
+  'queryRecords',
+  'getRecord',
+  'listRecordBacklinks',
+  'commitChangeSet',
+  'listTrashTables',
+  'listTrashRecords',
+  'purgeRecord',
+  'emptyBaseTrash',
+  'previewTabularImport',
+  'executeTabularImport',
+  'exportTabular',
+  'saveAttachment',
+  'readAttachmentBytes'
+] as const satisfies readonly (keyof JimoBackendApi)[]
+
+type AssertNever<T extends never> = T
+export type JimoBackendRpcMethod = (typeof JIMO_BACKEND_RPC_METHODS)[number]
+export type AssertAllJimoBackendRpcMethodsRegistered = AssertNever<
+  Exclude<keyof JimoBackendApi, JimoBackendRpcMethod>
+>

@@ -584,6 +584,96 @@ export class TableEngine {
     return this.tabularTransfer.exportTabular(input)
   }
 
+  /**
+   * Collects every attachment id referenced by an attachment column across all tables,
+   * including soft-deleted tables and soft-deleted records. Corrupted values fail closed.
+   */
+  collectReferencedAttachmentIds(): Set<string> {
+    const referenced = new Set<string>()
+    const fieldRows = this.database.all<{ field_id: string; table_id: string }>(
+      "SELECT field_id, table_id FROM jt_fields WHERE field_type = 'attachment'"
+    )
+    for (const row of fieldRows) {
+      const physicalTable = toPhysicalTableName(row.table_id)
+      const physicalColumn = toPhysicalColumnName(row.field_id)
+      if (!physicalTableExists(this.database, row.table_id)) {
+        throw new JimoError(
+          'STORAGE_ERROR',
+          'Attachment field references a missing physical table; refusing to purge attachments',
+          { tableId: row.table_id, fieldId: row.field_id, physicalTable, physicalColumn }
+        )
+      }
+      const quotedTable = quoteSqliteIdentifier(physicalTable)
+      const quotedColumn = quoteSqliteIdentifier(physicalColumn)
+      const columns = this.database.all<{ name: string }>(
+        `PRAGMA table_info(${quotedTable})`
+      )
+      if (!columns.some((column) => column.name === physicalColumn)) {
+        throw new JimoError(
+          'STORAGE_ERROR',
+          'Attachment field references a missing physical column; refusing to purge attachments',
+          { tableId: row.table_id, fieldId: row.field_id, physicalTable, physicalColumn }
+        )
+      }
+      const rows = this.database.all<{ raw_value: unknown }>(
+        `SELECT ${quotedColumn} AS raw_value FROM ${quotedTable} WHERE ${quotedColumn} IS NOT NULL`
+      )
+      for (const valueRow of rows) {
+        const rawValue = valueRow.raw_value
+        if (typeof rawValue !== 'string') {
+          throw new JimoError(
+            'STORAGE_ERROR',
+            'Attachment column contains a non-JSON value; refusing to purge attachments',
+            { tableId: row.table_id, fieldId: row.field_id }
+          )
+        }
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(rawValue)
+        } catch (error) {
+          throw new JimoError(
+            'STORAGE_ERROR',
+            'Attachment column contains corrupted JSON; refusing to purge attachments',
+            {
+              tableId: row.table_id,
+              fieldId: row.field_id,
+              cause: error instanceof Error ? error.message : String(error)
+            }
+          )
+        }
+        if (!Array.isArray(parsed)) {
+          throw new JimoError(
+            'STORAGE_ERROR',
+            'Attachment column value must be an array; refusing to purge attachments',
+            { tableId: row.table_id, fieldId: row.field_id }
+          )
+        }
+        for (const element of parsed) {
+          if (
+            typeof element !== 'object' ||
+            element === null ||
+            Array.isArray(element) ||
+            typeof (element as { attachmentId?: unknown }).attachmentId !== 'string' ||
+            (element as { attachmentId: string }).attachmentId.length === 0
+          ) {
+            throw new JimoError(
+              'STORAGE_ERROR',
+              'Attachment column entry is malformed; refusing to purge attachments',
+              { tableId: row.table_id, fieldId: row.field_id }
+            )
+          }
+          referenced.add((element as { attachmentId: string }).attachmentId)
+        }
+      }
+    }
+    return referenced
+  }
+
+  /** Reclaims free SQLite pages; forwards to the shared connection wrapper. */
+  vacuum(): void {
+    this.database.vacuum()
+  }
+
   // Workspace backup
   async exportBackup(destinationFilePath: string): Promise<{ exportedPath: string }> {
     if (!destinationFilePath || typeof destinationFilePath !== 'string') {

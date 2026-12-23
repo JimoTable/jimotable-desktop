@@ -260,6 +260,14 @@ export const SETTINGS_CATALOG_ITEMS: readonly SettingsCatalogItem[] = [
     keywords: 'attachments files 附件 目录 文件',
   },
   {
+    key: 'storage-maintenance',
+    sectionId: 'storage',
+    anchorId: 'settings-group-storage-maintenance',
+    title: '空间占用与维护',
+    description: '查看数据库与附件占用、清理孤儿附件并压缩数据库',
+    keywords: 'storage maintenance vacuum orphan attachment cleanup 空间 占用 维护 清理 孤儿 附件 压缩 数据库',
+  },
+  {
     key: 'runtime-environment',
     sectionId: 'storage',
     anchorId: 'settings-group-runtime',

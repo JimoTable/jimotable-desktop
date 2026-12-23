@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -422,6 +422,149 @@ describe('MCP stdio command CLI entry resolution', () => {
     })
     expect(fallback.args[0]).not.toBe(mainOnly)
     expect(fallback.command).toBe('jimotable')
+  })
+
+  it('prefers app.asar.unpacked/out/cli/index.cjs for packed and unpacked main layouts', () => {
+    const root = createTempDirectory()
+    const packedRoot = join(root, 'resources', 'app.asar')
+    const unpackedRoot = join(root, 'resources', 'app.asar.unpacked')
+    mkdirSync(join(packedRoot, 'out', 'main'), { recursive: true })
+    mkdirSync(join(packedRoot, 'out', 'cli'), { recursive: true })
+    mkdirSync(join(unpackedRoot, 'out', 'main'), { recursive: true })
+    mkdirSync(join(unpackedRoot, 'out', 'cli'), { recursive: true })
+    const packedMain = join(packedRoot, 'out', 'main', 'index.cjs')
+    const packedCli = join(packedRoot, 'out', 'cli', 'index.cjs')
+    const unpackedMain = join(unpackedRoot, 'out', 'main', 'index.cjs')
+    const unpackedCli = join(unpackedRoot, 'out', 'cli', 'index.cjs')
+    writeFileSync(packedMain, '// packed main\n', 'utf8')
+    writeFileSync(packedCli, '// packed cli\n', 'utf8')
+    writeFileSync(unpackedMain, '// unpacked main\n', 'utf8')
+    writeFileSync(unpackedCli, '// unpacked cli\n', 'utf8')
+
+    const fromPackedMain = resolveMcpStdioCommandForContext({
+      userDataDir: join(root, 'data'),
+      moduleDir: join(packedRoot, 'out', 'main'),
+      argvEntry: packedMain,
+      cwd: join(root, 'unrelated-cwd')
+    })
+    expect(fromPackedMain.args[0]).toBe(unpackedCli)
+
+    const fromUnpackedMain = resolveMcpStdioCommandForContext({
+      userDataDir: join(root, 'data'),
+      moduleDir: join(unpackedRoot, 'out', 'main'),
+      argvEntry: unpackedMain,
+      cwd: join(root, 'unrelated-cwd')
+    })
+    expect(fromUnpackedMain.args[0]).toBe(unpackedCli)
+
+    const fromEnvPackedCli = resolveMcpStdioCommandForContext({
+      userDataDir: join(root, 'data'),
+      envEntry: packedCli,
+      cwd: join(root, 'unrelated-cwd')
+    })
+    expect(fromEnvPackedCli.args[0]).toBe(unpackedCli)
+  })
+})
+
+describe('storage stats and cleanup', () => {
+  it('reports storage stats and purges orphan attachments with vacuum end-to-end', async () => {
+    const directory = createTempDirectory()
+    const nowMs = Date.parse('2026-06-01T12:00:00.000Z')
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      orphanAttachmentGraceMs: 10 * 60 * 1000,
+      nowProvider: () => nowMs
+    })
+    cores.push(core)
+    const base = await core.createBase({ displayName: 'Storage' })
+    const table = await core.createTable({ baseId: base.baseId, displayName: 'Files' })
+    const field = await core.createField({
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Attachments',
+      fieldType: 'attachment'
+    })
+    const referenced = await core.saveAttachment({
+      fileName: 'kept.txt',
+      mimeType: 'text/plain',
+      bytesBase64: Buffer.from('kept-bytes').toString('base64')
+    })
+    const orphan = await core.saveAttachment({
+      fileName: 'orphan.txt',
+      mimeType: 'text/plain',
+      bytesBase64: Buffer.from('orphan-bytes-123').toString('base64')
+    })
+    const pending = await core.saveAttachment({
+      fileName: 'pending.txt',
+      mimeType: 'text/plain',
+      bytesBase64: Buffer.from('pending').toString('base64')
+    })
+    await core.commitChangeSet(base.baseId, table.tableId, {
+      operations: [{ kind: 'CREATE', fields: { [field.fieldId]: [referenced] } }]
+    })
+    core.engine.database.run(
+      'UPDATE jt_attachments SET created_at = ? WHERE attachment_id = ?',
+      new Date(nowMs - 20 * 60 * 1000).toISOString(),
+      orphan.attachmentId
+    )
+    core.engine.database.run(
+      'UPDATE jt_attachments SET created_at = ? WHERE attachment_id = ?',
+      new Date(nowMs - 5 * 60 * 1000).toISOString(),
+      pending.attachmentId
+    )
+
+    const stats = await core.getStorageStats()
+    expect(stats.sqliteBytes).toBeGreaterThan(0)
+    expect(stats.attachmentCount).toBe(3)
+    expect(stats.attachmentBytes).toBe(
+      referenced.sizeBytes + orphan.sizeBytes + pending.sizeBytes
+    )
+    expect(stats.orphanAttachmentCount).toBe(1)
+    expect(stats.orphanAttachmentBytes).toBe(orphan.sizeBytes)
+    expect(stats.protectedPendingAttachmentCount).toBe(1)
+    expect(stats.orphanGraceMinutes).toBe(10)
+
+    await expect(core.cleanupStorage({})).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+    await expect(core.cleanupStorage({ vacuum: false })).rejects.toMatchObject({
+      code: 'INVALID_PAYLOAD'
+    })
+    await expect(
+      core.cleanupStorage({ purgeOrphanAttachments: 'yes' } as never)
+    ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+
+    const result = await core.cleanupStorage({
+      purgeOrphanAttachments: true,
+      vacuum: true
+    })
+    expect(result).toMatchObject({
+      purgedAttachmentCount: 1,
+      reclaimedAttachmentBytes: orphan.sizeBytes,
+      vacuumed: true
+    })
+    expect(result.sqliteBytesBefore).toBeGreaterThan(0)
+    expect(result.sqliteBytesAfter).toBeGreaterThan(0)
+    expect(result.walBytesBefore).toBeGreaterThanOrEqual(0)
+    expect(result.walBytesAfter).toBeGreaterThanOrEqual(0)
+    expect(
+      core.engine.database.get(
+        'SELECT attachment_id FROM jt_attachments WHERE attachment_id = ?',
+        orphan.attachmentId
+      )
+    ).toBeUndefined()
+    expect(existsSync(join(core.attachmentsDir, orphan.attachmentId))).toBe(false)
+    expect(
+      core.engine.database.get(
+        'SELECT attachment_id FROM jt_attachments WHERE attachment_id = ?',
+        referenced.attachmentId
+      )
+    ).toBeDefined()
+    expect(existsSync(join(core.attachmentsDir, referenced.attachmentId))).toBe(true)
+    expect(existsSync(join(core.attachmentsDir, pending.attachmentId))).toBe(true)
+
+    const after = await core.getStorageStats()
+    expect(after.attachmentCount).toBe(2)
+    expect(after.orphanAttachmentCount).toBe(0)
   })
 })
 

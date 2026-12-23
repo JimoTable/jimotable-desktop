@@ -4,9 +4,11 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { DEFAULT_APPEARANCE_SETTINGS } from '@shared/appearance/appearance-settings-types'
 import type {
+  CleanupStorageResult,
   DetectedMcpClientStatus,
   McpDiagnosticsReport,
   RuntimeStatusSnapshot,
+  WorkspaceStorageStats,
 } from '@shared/runtime-config/access-config-types'
 import { presetsForBase } from '../../appearance/theme-preset-catalog'
 import {
@@ -24,6 +26,8 @@ const { fakeApi } = vi.hoisted(() => ({
     diagnoseMcpSetup: vi.fn(),
     exportWorkspaceBackup: vi.fn(),
     importWorkspaceBackup: vi.fn(),
+    getStorageStats: vi.fn(),
+    cleanupStorage: vi.fn(),
   },
 }))
 
@@ -182,6 +186,38 @@ function diagnosticsReport(
   }
 }
 
+function storageStats(
+  overrides: Partial<WorkspaceStorageStats> = {}
+): WorkspaceStorageStats {
+  return {
+    sqliteBytes: 3 * 1024 * 1024,
+    walBytes: 512 * 1024,
+    shmBytes: 32 * 1024,
+    attachmentCount: 3,
+    attachmentBytes: 2 * 1024,
+    orphanAttachmentCount: 1,
+    orphanAttachmentBytes: 1024,
+    protectedPendingAttachmentCount: 0,
+    orphanGraceMinutes: 10,
+    ...overrides,
+  }
+}
+
+function cleanupResult(
+  overrides: Partial<CleanupStorageResult> = {}
+): CleanupStorageResult {
+  return {
+    purgedAttachmentCount: 1,
+    reclaimedAttachmentBytes: 1024,
+    vacuumed: false,
+    sqliteBytesBefore: 3 * 1024 * 1024,
+    sqliteBytesAfter: 3 * 1024 * 1024,
+    walBytesBefore: 512 * 1024,
+    walBytesAfter: 0,
+    ...overrides,
+  }
+}
+
 function mcpClientsFixture(): DetectedMcpClientStatus[] {
   return [
     {
@@ -318,6 +354,8 @@ beforeEach(() => {
   fakeApi.injectMcpClientConfig.mockResolvedValue({ ok: true })
   fakeApi.removeMcpClientConfig.mockResolvedValue({ ok: true })
   fakeApi.diagnoseMcpSetup.mockResolvedValue(diagnosticsReport())
+  fakeApi.getStorageStats.mockResolvedValue(storageStats())
+  fakeApi.cleanupStorage.mockResolvedValue(cleanupResult())
 })
 
 describe('SettingsView', () => {
@@ -1385,6 +1423,140 @@ describe('SettingsView MCP diagnostics', () => {
     await flushPromises()
     expect(fakeApi.diagnoseMcpSetup).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('本机回环专用诊断')
+    wrapper.unmount()
+  })
+})
+
+describe('SettingsView storage maintenance', () => {
+  async function openStorage(wrapper: VueWrapper): Promise<void> {
+    await navItem(wrapper, SECTION_NAV_LABELS.storage).trigger('click')
+    await flushPromises()
+  }
+
+  function maintenanceButton(wrapper: VueWrapper, label: string) {
+    const button = wrapper.find(`button[aria-label="${label}"]`)
+    if (!button.exists()) {
+      throw new Error(`storage maintenance button not found: ${label}`)
+    }
+    return button
+  }
+
+  it('renders storage metrics and the grace-period hint', async () => {
+    fakeApi.getStorageStats.mockResolvedValue(
+      storageStats({
+        protectedPendingAttachmentCount: 2,
+        orphanGraceMinutes: 10,
+      })
+    )
+    const { wrapper } = mountView()
+    await openStorage(wrapper)
+
+    expect(fakeApi.getStorageStats).toHaveBeenCalledTimes(1)
+    const group = wrapper.find('#settings-group-storage-maintenance')
+    expect(group.exists()).toBe(true)
+    const text = group.text()
+    expect(text).toContain('SQLite 数据库')
+    expect(text).toContain('3.00 MB')
+    expect(text).toContain('WAL: 512.0 KB')
+    expect(text).toContain('本地附件')
+    expect(text).toContain('3 个文件 · 2.00 KB')
+    expect(text).toContain('孤儿附件')
+    expect(text).toContain('1 个可清理（1.00 KB）')
+    expect(text).toContain(
+      '另有 2 个刚上传的附件处于 10 分钟保护期内，暂不清理'
+    )
+    expect(maintenanceButton(wrapper, '清理孤儿附件').attributes('disabled')).toBeUndefined()
+    expect(maintenanceButton(wrapper, '压缩数据库（VACUUM）').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('cleans orphan attachments, vacuums the database and refreshes stats', async () => {
+    fakeApi.getStorageStats
+      .mockResolvedValueOnce(storageStats())
+      .mockResolvedValueOnce(
+        storageStats({ orphanAttachmentCount: 0, orphanAttachmentBytes: 0 })
+      )
+      .mockResolvedValueOnce(
+        storageStats({ orphanAttachmentCount: 0, orphanAttachmentBytes: 0 })
+      )
+    fakeApi.cleanupStorage
+      .mockResolvedValueOnce(
+        cleanupResult({
+          purgedAttachmentCount: 1,
+          reclaimedAttachmentBytes: 1024,
+        })
+      )
+      .mockResolvedValueOnce(
+        cleanupResult({
+          purgedAttachmentCount: 0,
+          reclaimedAttachmentBytes: 0,
+          vacuumed: true,
+          sqliteBytesBefore: 3 * 1024 * 1024,
+          sqliteBytesAfter: 2 * 1024 * 1024,
+        })
+      )
+    const { wrapper } = mountView()
+    await openStorage(wrapper)
+
+    await maintenanceButton(wrapper, '清理孤儿附件').trigger('click')
+    await flushPromises()
+    expect(fakeApi.cleanupStorage).toHaveBeenNthCalledWith(1, {
+      purgeOrphanAttachments: true,
+    })
+    expect(fakeApi.getStorageStats).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.section-banner.success').text()).toContain(
+      '已清理 1 个孤儿附件，释放 1.00 KB'
+    )
+    expect(maintenanceButton(wrapper, '清理孤儿附件').attributes('disabled')).toBeDefined()
+
+    await maintenanceButton(wrapper, '压缩数据库（VACUUM）').trigger('click')
+    await flushPromises()
+    expect(fakeApi.cleanupStorage).toHaveBeenNthCalledWith(2, { vacuum: true })
+    expect(fakeApi.getStorageStats).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('.section-banner.success').text()).toContain(
+      '数据库已压缩：3.00 MB → 2.00 MB'
+    )
+    wrapper.unmount()
+  })
+
+  it('shows readable errors when storage cleanup fails', async () => {
+    fakeApi.cleanupStorage.mockRejectedValueOnce(new Error('磁盘只读'))
+    const { wrapper } = mountView()
+    await openStorage(wrapper)
+
+    await maintenanceButton(wrapper, '压缩数据库（VACUUM）').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.section-banner.error').text()).toContain('磁盘只读')
+    wrapper.unmount()
+  })
+
+  it('disables orphan cleanup when there are no orphan attachments', async () => {
+    fakeApi.getStorageStats.mockResolvedValue(
+      storageStats({ orphanAttachmentCount: 0, orphanAttachmentBytes: 0 })
+    )
+    const { wrapper } = mountView()
+    await openStorage(wrapper)
+
+    expect(maintenanceButton(wrapper, '清理孤儿附件').attributes('disabled')).toBeDefined()
+    expect(maintenanceButton(wrapper, '压缩数据库（VACUUM）').attributes('disabled')).toBeUndefined()
+    expect(maintenanceButton(wrapper, '刷新存储统计').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('degrades to read-only on LAN and never calls the loopback storage API', async () => {
+    const { wrapper } = mountView({
+      runtimeStatus: statusSnapshot({ userDataDir: '' }),
+    })
+    await openStorage(wrapper)
+
+    expect(fakeApi.getStorageStats).not.toHaveBeenCalled()
+    expect(fakeApi.cleanupStorage).not.toHaveBeenCalled()
+    expect(wrapper.find('.section-banner.warning').text()).toContain(
+      '当前通过局域网访问，空间占用与维护仅允许在本机客户端中执行。'
+    )
+    expect(maintenanceButton(wrapper, '刷新存储统计').attributes('disabled')).toBeDefined()
+    expect(maintenanceButton(wrapper, '清理孤儿附件').attributes('disabled')).toBeDefined()
+    expect(maintenanceButton(wrapper, '压缩数据库（VACUUM）').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 })

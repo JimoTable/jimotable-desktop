@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-23
+
+### Added
+- Local storage health, safe orphan attachment GC, and SQLite `VACUUM`: added `getStorageStats` and `cleanupStorage` across shared contracts (`WorkspaceStorageStats`, `CleanupStorageInput`, `CleanupStorageResult`), `SyncDatabase.vacuum()` (clearing the prepared-statement cache and verifying `PRAGMA wal_checkpoint(TRUNCATE)` `busy === 0` before `VACUUM`, with actionable `STORAGE_ERROR` feedback when external CLI/MCP processes hold a WAL lock), `TableEngine.collectReferencedAttachmentIds()` (scanning all active and soft-deleted tables and records fail-closed on missing tables/columns or corrupted JSON), `LocalAttachmentStorage` (`inspectStorage` / `purgeOrphanAttachments` with a 10-minute grace period, finite/non-negative window validation, `BEGIN IMMEDIATE` reference re-scan to prevent TOCTOU races, strict path containment and symlink guards, and actual unlinked byte accounting), loopback-only REST endpoints (`GET /api/v1/runtime/storage-stats` and `POST /api/v1/runtime/storage-cleanup`, returning `403 FORBIDDEN` on LAN and intentionally omitted from MCP), HTTP/IPC transport, and a "空间占用与维护" section in `SettingsStorageSection.vue` (with LAN read-only degradation, protected-pending notice, and settings search catalog entry).
+- Exhaustive RPC & HTTP anti-drift guards: moved `JIMO_BACKEND_RPC_METHODS` (40 methods) into `src/shared/rpc/backend-rpc-contract.ts` with a constrained compile-time `AssertNever` exhaustiveness check, extracted the shared pure HTTP route descriptor (`src/shared/rpc/backend-http-route-map.ts`), and added `Record<keyof JimoBackendApi, ...>` coverage tests across Electron IPC, HTTP transport, and a real `HttpApiServer` route table (zero 404s).
+
+### Changed
+- Removed the unused `@fastify/multipart` dependency from `package.json` and `pnpm-lock.yaml`; zero database schema migrations (`catalog_schema_version` remains `1`, 100% compatible with `v0.1.0–v0.1.5` backups).
+
+### Fixed
+- Hardened packaged MCP stdio CLI entry resolution (`resolveMcpStdioCommandForContext` in `core-runtime.ts`) to prioritize `app.asar.unpacked/out/cli/index.cjs` ahead of `app.asar` paths across both `app.asar/out/main` and `app.asar.unpacked/out/main` layouts.
+
 ## [0.1.5] - 2026-12-16
 
 ### Added

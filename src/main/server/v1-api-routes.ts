@@ -16,7 +16,10 @@ import type {
   SaveViewInput,
   UpdateFieldInput
 } from '@shared/rpc/backend-rpc-contract'
-import type { UpdateLocalAccessConfigInput } from '@shared/runtime-config/access-config-types'
+import type {
+  CleanupStorageInput,
+  UpdateLocalAccessConfigInput
+} from '@shared/runtime-config/access-config-types'
 import type {
   ExportTabularInput,
   TabularExportValueMode
@@ -237,6 +240,30 @@ export function registerV1ApiRoutes(
   app.post('/api/v1/runtime/mcp-diagnostics', mutation(async (request) => {
     assertLoopback(request, context, 'FORBIDDEN')
     return api.diagnoseMcpSetup()
+  }))
+
+  app.get('/api/v1/runtime/storage-stats', async (request) => {
+    assertLoopback(request, context, 'FORBIDDEN')
+    return api.getStorageStats()
+  })
+
+  app.post('/api/v1/runtime/storage-cleanup', mutation(async (request) => {
+    assertLoopback(request, context, 'FORBIDDEN')
+    const body = bodyObject(request)
+    const input: CleanupStorageInput = {}
+    if (body.purgeOrphanAttachments !== undefined) {
+      if (typeof body.purgeOrphanAttachments !== 'boolean') {
+        throw new JimoError('INVALID_PAYLOAD', 'purgeOrphanAttachments must be a boolean')
+      }
+      input.purgeOrphanAttachments = body.purgeOrphanAttachments
+    }
+    if (body.vacuum !== undefined) {
+      if (typeof body.vacuum !== 'boolean') {
+        throw new JimoError('INVALID_PAYLOAD', 'vacuum must be a boolean')
+      }
+      input.vacuum = body.vacuum
+    }
+    return api.cleanupStorage(input)
   }))
 
   const exportBackup = mutation(async (request: FastifyRequest) => {

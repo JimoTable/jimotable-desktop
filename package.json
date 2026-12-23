@@ -1,6 +1,6 @@
 {
   "name": "jimotable-desktop",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "packageManager": "pnpm@11.22.0",
   "description": "JimoTable — local-first high-density data table desktop client with built-in MCP Server and LAN API",
@@ -58,7 +58,6 @@
   "dependencies": {
     "@arco-design/web-vue": "^2.57.0",
     "@fastify/cors": "^11.0.0",
-    "@fastify/multipart": "^9.0.3",
     "@fastify/static": "^10.1.12",
     "@modelcontextprotocol/sdk": "^1.27.0",
     "decimal.js": "^10.6.0",

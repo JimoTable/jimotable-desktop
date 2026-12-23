@@ -47,7 +47,9 @@ describe('backend RPC bridge', () => {
     expect(JIMO_BACKEND_RPC_METHODS).toContain('listRecordBacklinks')
     expect(JIMO_BACKEND_RPC_METHODS).toContain('reorderTable')
     expect(JIMO_BACKEND_RPC_METHODS).toContain('duplicateTable')
-    expect(JIMO_BACKEND_RPC_METHODS.length).toBe(38)
+    expect(JIMO_BACKEND_RPC_METHODS).toContain('getStorageStats')
+    expect(JIMO_BACKEND_RPC_METHODS).toContain('cleanupStorage')
+    expect(JIMO_BACKEND_RPC_METHODS.length).toBe(40)
   })
 
   it('dispatches methods against BackendCore', async () => {
@@ -61,6 +63,16 @@ describe('backend RPC bridge', () => {
       base: { baseId: string }
     }
     expect(schema.base.baseId).toBe(base.baseId)
+    const stats = (await dispatchBackendRpc(core, 'getStorageStats', [])) as {
+      attachmentCount: number
+      orphanGraceMinutes: number
+    }
+    expect(stats.attachmentCount).toBe(0)
+    expect(stats.orphanGraceMinutes).toBe(10)
+    const cleanup = (await dispatchBackendRpc(core, 'cleanupStorage', [
+      { vacuum: true }
+    ])) as { vacuumed: boolean }
+    expect(cleanup.vacuumed).toBe(true)
   })
 
   it('serializes JimoError with code and details across the bridge', async () => {

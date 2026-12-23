@@ -2,6 +2,9 @@
 import { reactive } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { JimoError } from '@shared/errors/jimo-error'
+import { JIMO_BACKEND_RPC_METHODS } from '@shared/rpc/backend-rpc-contract'
+import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
+import { buildBackendHttpRequestDescriptor } from '@shared/rpc/backend-http-route-map'
 import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import {
   createRuntimeTransport,
@@ -14,6 +17,75 @@ const base = {
   schemaVersion: 1,
   createdAt: '2026-01-01T00:00:00.000Z',
   updatedAt: '2026-01-01T00:00:00.000Z'
+}
+
+const sampleArgs: Record<keyof JimoBackendApi, readonly unknown[]> = {
+  getRuntimeStatus: [],
+  updateAccessConfig: [{ httpPort: 18420 }],
+  injectMcpClientConfig: ['cursor', 'http'],
+  removeMcpClientConfig: ['cursor'],
+  diagnoseMcpSetup: [],
+  exportWorkspaceBackup: ['/tmp/jimo-backup.jimo.sqlite'],
+  importWorkspaceBackup: ['/tmp/jimo-backup.jimo.sqlite'],
+  getStorageStats: [],
+  cleanupStorage: [{ purgeOrphanAttachments: true, vacuum: true }],
+  listBases: [],
+  createBase: [{ displayName: 'Base' }],
+  updateBase: [{ baseId: 'base_1', displayName: 'Base 2' }],
+  deleteBase: ['base_1'],
+  getBaseSchema: ['base_1'],
+  createTable: [{ baseId: 'base_1', displayName: 'Table', initialFields: [] }],
+  renameTable: ['base_1', 'tbl_1', 'Renamed'],
+  reorderTable: ['base_1', 'tbl_1', 0],
+  duplicateTable: [
+    { baseId: 'base_1', sourceTableId: 'tbl_1', displayName: 'Copy', includeRecords: false }
+  ],
+  softDeleteTable: ['base_1', 'tbl_1'],
+  restoreTable: ['base_1', 'tbl_1'],
+  purgeTable: ['base_1', 'tbl_1'],
+  createField: [
+    {
+      baseId: 'base_1',
+      tableId: 'tbl_1',
+      displayName: 'Field',
+      fieldType: 'short_text'
+    }
+  ],
+  updateField: [
+    { baseId: 'base_1', tableId: 'tbl_1', fieldId: 'fld_1', displayName: 'Field 2' }
+  ],
+  deleteField: ['base_1', 'tbl_1', 'fld_1'],
+  listViews: ['base_1', 'tbl_1'],
+  saveView: [
+    {
+      baseId: 'base_1',
+      tableId: 'tbl_1',
+      displayName: 'View',
+      config: { filter: { kind: 'matchAll' }, sorts: [], hiddenFieldIds: [], columnWidths: {} }
+    }
+  ],
+  deleteView: ['base_1', 'tbl_1', 'view_1'],
+  queryRecords: ['base_1', 'tbl_1', { filter: { kind: 'matchAll' } }],
+  getRecord: ['base_1', 'tbl_1', 'rec_1'],
+  listRecordBacklinks: ['base_1', 'tbl_1', 'rec_1', { limitPerField: 5 }],
+  commitChangeSet: ['base_1', 'tbl_1', { operations: [] }],
+  listTrashTables: ['base_1'],
+  listTrashRecords: ['base_1', 'tbl_1'],
+  purgeRecord: ['base_1', 'tbl_1', 'rec_1'],
+  emptyBaseTrash: ['base_1'],
+  previewTabularImport: ['csv', 'YSxi'],
+  executeTabularImport: [
+    {
+      baseId: 'base_1',
+      tableId: 'tbl_1',
+      format: 'csv',
+      fileBytesBase64: 'YSxi',
+      mappings: []
+    }
+  ],
+  exportTabular: [{ baseId: 'base_1', tableId: 'tbl_1', format: 'csv' }],
+  saveAttachment: [{ fileName: 'a.txt', mimeType: 'text/plain', bytesBase64: 'aGk=' }],
+  readAttachmentBytes: ['att_1']
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -52,6 +124,64 @@ afterEach(() => {
 })
 
 describe('runtime transport', () => {
+  it('exhaustively covers every RPC method in Electron IPC mode', async () => {
+    expect(Object.keys(sampleArgs).sort()).toEqual([...JIMO_BACKEND_RPC_METHODS].sort())
+    const invoke = vi.fn().mockResolvedValue({ ok: true, result: {} })
+    setDesktopBridge({ isElectron: true, invoke: invoke as never })
+    const transport = createRuntimeTransport()
+    const callable = transport as unknown as Record<
+      string,
+      (...args: unknown[]) => Promise<unknown>
+    >
+    for (const method of JIMO_BACKEND_RPC_METHODS) {
+      expect(typeof callable[method], method).toBe('function')
+    }
+    for (const method of JIMO_BACKEND_RPC_METHODS) {
+      invoke.mockClear()
+      await callable[method]!(...sampleArgs[method])
+      expect(invoke).toHaveBeenCalledTimes(1)
+      expect(invoke).toHaveBeenCalledWith(method, ...sampleArgs[method])
+    }
+  })
+
+  it('exhaustively covers every RPC method over explicit HTTP routes', async () => {
+    Reflect.deleteProperty(window, 'jimoDesktop')
+    const fetchMock = vi.fn(
+      async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const target = String(url)
+        if (target === '/api/v1/attachments/att_1') {
+          return new Response(new Uint8Array([104, 105]))
+        }
+        return jsonResponse({ ok: true, method: init?.method ?? 'GET' })
+      }
+    )
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+    const callable = transport as unknown as Record<
+      string,
+      (...args: unknown[]) => Promise<unknown>
+    >
+    for (const method of JIMO_BACKEND_RPC_METHODS) {
+      fetchMock.mockClear()
+      const args = sampleArgs[method]
+      await callable[method]!(...args)
+      const calls = fetchMock.mock.calls
+      expect(calls.length, method).toBeGreaterThan(0)
+      const [url, init] = calls[0] as [string, RequestInit]
+      expect(String(url).startsWith('/api/v1/'), `${method}: ${String(url)}`).toBe(true)
+      if (method === 'readAttachmentBytes') {
+        expect(calls).toHaveLength(2)
+        expect(String(calls[0]?.[0])).toBe('/api/v1/attachments/att_1/metadata')
+        expect(String(calls[1]?.[0])).toBe('/api/v1/attachments/att_1')
+      } else {
+        const descriptor = buildBackendHttpRequestDescriptor(method, args)
+        expect(String(url)).toBe(descriptor.path)
+        expect(init.method).toBe(descriptor.method)
+      }
+    }
+  })
+
   it('uses Electron IPC directly when the desktop bridge is available', async () => {
     const invoke = vi.fn().mockResolvedValue([base])
     setDesktopBridge({ isElectron: true, invoke: invoke as never })

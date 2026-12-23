@@ -1,4 +1,7 @@
-import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
+import {
+  JIMO_BACKEND_RPC_METHODS,
+  type JimoBackendApi
+} from '@shared/rpc/backend-rpc-contract'
 import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import {
   JIMO_ERROR_CODES,
@@ -73,50 +76,7 @@ export type BackendChildMessage =
   | BackendStoppedMessage
   | BackendWorkspaceChangedMessage
 
-/**
- * The renderer bridge names every method in the frozen backend contract. Keeping this
- * list explicit lets main register the same handlers before any window loads.
- */
-export const JIMO_BACKEND_RPC_METHODS = [
-  'getRuntimeStatus',
-  'updateAccessConfig',
-  'injectMcpClientConfig',
-  'removeMcpClientConfig',
-  'diagnoseMcpSetup',
-  'exportWorkspaceBackup',
-  'importWorkspaceBackup',
-  'listBases',
-  'createBase',
-  'updateBase',
-  'deleteBase',
-  'getBaseSchema',
-  'createTable',
-  'renameTable',
-  'reorderTable',
-  'duplicateTable',
-  'softDeleteTable',
-  'restoreTable',
-  'purgeTable',
-  'createField',
-  'updateField',
-  'deleteField',
-  'listViews',
-  'saveView',
-  'deleteView',
-  'queryRecords',
-  'getRecord',
-  'listRecordBacklinks',
-  'commitChangeSet',
-  'listTrashTables',
-  'listTrashRecords',
-  'purgeRecord',
-  'emptyBaseTrash',
-  'previewTabularImport',
-  'executeTabularImport',
-  'exportTabular',
-  'saveAttachment',
-  'readAttachmentBytes'
-] as const satisfies readonly (keyof JimoBackendApi)[]
+export { JIMO_BACKEND_RPC_METHODS }
 
 export function serializeBackendError(error: unknown): JimoErrorPayload {
   if (error instanceof JimoError) {

@@ -251,6 +251,15 @@ function isMissingSavepointError(error: unknown): boolean {
   return /no such savepoint/i.test(message)
 }
 
+function isSqliteBusyError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  if (/busy|locked/i.test(message)) {
+    return true
+  }
+  const errcode = (error as { errcode?: unknown } | null)?.errcode
+  return errcode === 5 || errcode === 6
+}
+
 // Node 22 exposes node:sqlite lazily; keep the builtin import out of module top-level code.
 function loadDatabaseSync(): DatabaseSyncConstructor {
   if (typeof process.getBuiltinModule !== 'function') {
@@ -674,6 +683,54 @@ export class SyncDatabase {
     } catch (error) {
       throw new JimoError('STORAGE_ERROR', 'Failed to export SQLite backup', {
         destinationPath: target,
+        cause: error instanceof Error ? error.message : String(error)
+      })
+    }
+  }
+
+  /** Reclaims free pages after checkpointing the WAL; refuses while a transaction is open. */
+  vacuum(): void {
+    this.assertUsable()
+    if (this.readOnly) {
+      throw new JimoError('STORAGE_ERROR', 'Cannot vacuum a read-only database')
+    }
+    if (this.inTransaction) {
+      throw new JimoError('STORAGE_ERROR', 'Cannot vacuum a database while a transaction is open')
+    }
+    this.clearStatementCache()
+    try {
+      const checkpoint = this.db
+        .prepare('PRAGMA wal_checkpoint(TRUNCATE)')
+        .get() as
+        | { busy?: number | bigint; log?: number | bigint; checkpointed?: number | bigint }
+        | undefined
+      const busy = Number(checkpoint?.busy ?? 0)
+      if (busy !== 0) {
+        throw new JimoError(
+          'STORAGE_ERROR',
+          '数据库正被其他进程占用，请稍后重试或关闭外部 CLI/MCP 连接后再压缩',
+          {
+            checkpoint: {
+              busy,
+              log: Number(checkpoint?.log ?? 0),
+              checkpointed: Number(checkpoint?.checkpointed ?? 0)
+            }
+          }
+        )
+      }
+      this.db.exec('VACUUM')
+    } catch (error) {
+      if (error instanceof JimoError) {
+        throw error
+      }
+      if (isSqliteBusyError(error)) {
+        throw new JimoError(
+          'STORAGE_ERROR',
+          '数据库正被其他进程占用，请稍后重试或关闭外部 CLI/MCP 连接后再压缩',
+          { cause: error instanceof Error ? error.message : String(error) }
+        )
+      }
+      throw new JimoError('STORAGE_ERROR', 'Failed to vacuum SQLite database', {
         cause: error instanceof Error ? error.message : String(error)
       })
     }

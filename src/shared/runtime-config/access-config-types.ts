@@ -135,3 +135,30 @@ export interface RuntimeStatusSnapshot {
   mcpClients: DetectedMcpClientStatus[]
   mcpEnvironment: McpRuntimeEnvironmentHint
 }
+
+export interface WorkspaceStorageStats {
+  sqliteBytes: number
+  walBytes: number
+  shmBytes: number
+  attachmentCount: number
+  attachmentBytes: number
+  orphanAttachmentCount: number
+  orphanAttachmentBytes: number
+  protectedPendingAttachmentCount: number
+  orphanGraceMinutes: number
+}
+
+export interface CleanupStorageInput {
+  purgeOrphanAttachments?: boolean
+  vacuum?: boolean
+}
+
+export interface CleanupStorageResult {
+  purgedAttachmentCount: number
+  reclaimedAttachmentBytes: number
+  vacuumed: boolean
+  sqliteBytesBefore: number
+  sqliteBytesAfter: number
+  walBytesBefore: number
+  walBytesAfter: number
+}

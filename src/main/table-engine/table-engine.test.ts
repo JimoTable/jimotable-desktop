@@ -15,6 +15,7 @@ import {
 } from '@shared/catalog/catalog-types'
 import type { JimoErrorCode } from '@shared/errors/jimo-error'
 import {
+  quoteSqliteIdentifier,
   toPhysicalColumnName,
   toPhysicalTableName
 } from '@shared/identifiers/sql-identifier-guard'
@@ -4295,5 +4296,119 @@ describe('TableEngine table reorder and duplicate', () => {
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'jtd_%'"
       ).length
     ).toBe(beforePhysical)
+  })
+})
+
+describe('attachment reference scanning and vacuum', () => {
+  it('preserves active, soft-deleted record and soft-deleted table attachment refs', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const files = await addField(engine, fixture, 'Files', 'attachment')
+    await createRecord(engine, fixture, {
+      [files.fieldId]: [{ ...ATTACHMENT, attachmentId: 'att_active' }]
+    })
+    const trashedRecord = await createRecord(engine, fixture, {
+      [files.fieldId]: [{ ...ATTACHMENT, attachmentId: 'att_trashed_record' }]
+    })
+    await engine.commitChangeSet(fixture.baseId, fixture.tableId, {
+      operations: [
+        {
+          kind: 'DELETE',
+          recordId: trashedRecord.id,
+          expectedVersion: trashedRecord.version
+        }
+      ]
+    })
+
+    const trashedTable = await engine.createTable({
+      baseId: fixture.baseId,
+      displayName: 'Trashed Table'
+    })
+    const trashedFixture = { baseId: fixture.baseId, tableId: trashedTable.tableId }
+    const trashedFiles = await addField(engine, trashedFixture, 'Files', 'attachment')
+    await createRecord(engine, trashedFixture, {
+      [trashedFiles.fieldId]: [{ ...ATTACHMENT, attachmentId: 'att_trashed_table' }]
+    })
+    await engine.softDeleteTable(fixture.baseId, trashedTable.tableId)
+
+    expect(engine.collectReferencedAttachmentIds()).toEqual(
+      new Set(['att_active', 'att_trashed_record', 'att_trashed_table'])
+    )
+  })
+
+  it('fails closed on corrupted or malformed attachment column values', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const files = await addField(engine, fixture, 'Files', 'attachment')
+    await createRecord(engine, fixture, {
+      [files.fieldId]: [{ ...ATTACHMENT, attachmentId: 'att_active' }]
+    })
+    const physicalTable = quoteSqliteIdentifier(toPhysicalTableName(fixture.tableId))
+    const physicalColumn = quoteSqliteIdentifier(toPhysicalColumnName(files.fieldId))
+    engine.database.run(`UPDATE ${physicalTable} SET ${physicalColumn} = ?`, '{not-json')
+    expect(() => engine.collectReferencedAttachmentIds()).toThrowError(/corrupted JSON/i)
+
+    engine.database.run(
+      `UPDATE ${physicalTable} SET ${physicalColumn} = ?`,
+      JSON.stringify([{ attachmentId: '' }])
+    )
+    expect(() => engine.collectReferencedAttachmentIds()).toThrowError(/malformed/i)
+
+    engine.database.run(
+      `UPDATE ${physicalTable} SET ${physicalColumn} = ?`,
+      JSON.stringify({ attachmentId: 'att_object' })
+    )
+    expect(() => engine.collectReferencedAttachmentIds()).toThrowError(/array/i)
+  })
+
+  it.each(['column', 'table'] as const)(
+    'fails closed with STORAGE_ERROR when an attachment field is missing its physical %s',
+    async (drift) => {
+      const engine = createEngine()
+      const fixture = await createBaseWithTable(engine)
+      const files = await addField(engine, fixture, 'Files', 'attachment')
+      await createRecord(engine, fixture, {
+        [files.fieldId]: [{ ...ATTACHMENT, attachmentId: 'att_drift' }]
+      })
+      const physicalTable = quoteSqliteIdentifier(toPhysicalTableName(fixture.tableId))
+      const physicalColumn = quoteSqliteIdentifier(toPhysicalColumnName(files.fieldId))
+      if (drift === 'column') {
+        engine.database.run(
+          `ALTER TABLE ${physicalTable} RENAME COLUMN ${physicalColumn} TO renamed_attachment_column`
+        )
+      } else {
+        engine.database.run(`DROP TABLE ${physicalTable}`)
+      }
+
+      let caught: unknown
+      try {
+        engine.collectReferencedAttachmentIds()
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toMatchObject({
+        code: 'STORAGE_ERROR',
+        details: {
+          tableId: fixture.tableId,
+          fieldId: files.fieldId,
+          physicalTable: toPhysicalTableName(fixture.tableId),
+          physicalColumn: toPhysicalColumnName(files.fieldId)
+        }
+      })
+    }
+  )
+
+  it('forwards vacuum to the database connection', async () => {
+    const engine = createEngine()
+    const fixture = await createBaseWithTable(engine)
+    const title = await addField(engine, fixture, 'Title', 'short_text')
+    await createRecord(engine, fixture, { [title.fieldId]: 'row' })
+    engine.database.get('SELECT count(*) AS total FROM jt_bases')
+    expect(engine.database.cachedStatementCount).toBeGreaterThan(0)
+
+    engine.vacuum()
+
+    expect(engine.database.cachedStatementCount).toBe(0)
+    expect(engine.database.all('SELECT base_id FROM jt_bases')).toHaveLength(1)
   })
 })

@@ -816,6 +816,77 @@ describe('HTTP API server', () => {
     expect(stillLocal.status).toBe(200)
   })
 
+  it('serves storage stats and cleanup on loopback and rejects LAN callers with 403', async () => {
+    const directory = createTempDirectory()
+    let spoofedRemote: string | undefined
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      resolveRemoteAddress: () => spoofedRemote
+    })
+    const status = await core.start()
+    const statsUrl = `${status.loopbackApiUrl}/api/v1/runtime/storage-stats`
+    const cleanupUrl = `${status.loopbackApiUrl}/api/v1/runtime/storage-cleanup`
+
+    const stats = await jsonRequest<{
+      sqliteBytes: number
+      attachmentCount: number
+      orphanAttachmentCount: number
+      orphanGraceMinutes: number
+    }>(statsUrl)
+    expect(stats.status).toBe(200)
+    expect(stats.body.sqliteBytes).toBeGreaterThan(0)
+    expect(stats.body.attachmentCount).toBe(0)
+    expect(stats.body.orphanAttachmentCount).toBe(0)
+    expect(stats.body.orphanGraceMinutes).toBe(10)
+
+    const cleanup = await jsonRequest<{
+      purgedAttachmentCount: number
+      vacuumed: boolean
+      sqliteBytesBefore: number
+      sqliteBytesAfter: number
+    }>(cleanupUrl, {
+      method: 'POST',
+      ...jsonBody({ purgeOrphanAttachments: true, vacuum: true })
+    })
+    expect(cleanup.status).toBe(200)
+    expect(cleanup.body.purgedAttachmentCount).toBe(0)
+    expect(cleanup.body.vacuumed).toBe(true)
+    expect(cleanup.body.sqliteBytesBefore).toBeGreaterThan(0)
+    expect(cleanup.body.sqliteBytesAfter).toBeGreaterThan(0)
+
+    const invalid = await jsonRequest<{ error: { code: string } }>(cleanupUrl, {
+      method: 'POST',
+      ...jsonBody({ vacuum: 'yes' })
+    })
+    expect(invalid.status).toBe(400)
+    expect(invalid.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const lan = await core.updateAccessConfig({ lanEnabled: true })
+    const lanKey = lan.accessConfig.lanAccessKey
+    spoofedRemote = '203.0.113.10'
+    const rejectedStats = await jsonRequest<{ error: { code: string } }>(statsUrl, {
+      headers: { 'x-jimo-access-key': lanKey }
+    })
+    expect(rejectedStats.status).toBe(403)
+    expect(rejectedStats.body.error.code).toBe('FORBIDDEN')
+
+    const rejectedCleanup = await jsonRequest<{ error: { code: string } }>(cleanupUrl, {
+      method: 'POST',
+      headers: {
+        'x-jimo-access-key': lanKey,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({ vacuum: true })
+    })
+    expect(rejectedCleanup.status).toBe(403)
+    expect(rejectedCleanup.body.error.code).toBe('FORBIDDEN')
+
+    spoofedRemote = undefined
+    const stillLocal = await jsonRequest(statsUrl)
+    expect(stillLocal.status).toBe(200)
+  })
+
   it('hot rebinds the listener when LAN mode toggles', async () => {
     const directory = createTempDirectory()
     const core = createCore({

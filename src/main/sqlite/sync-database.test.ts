@@ -729,6 +729,99 @@ describe('SyncDatabase', () => {
     )
   })
 
+  it('vacuum clears cached statements and reclaims free pages after bulk deletes', () => {
+    const { db } = openDatabase()
+    db.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+    db.transaction(() => {
+      for (let index = 0; index < 300; index += 1) {
+        db.run('INSERT INTO blobs (payload) VALUES (?)', 'x'.repeat(1024))
+      }
+    })
+    db.run('DELETE FROM blobs')
+    db.get('SELECT count(*) AS total FROM blobs')
+    expect(db.cachedStatementCount).toBeGreaterThan(0)
+    expect(Number(db.pragmaValue('freelist_count'))).toBeGreaterThan(0)
+
+    db.vacuum()
+
+    expect(db.cachedStatementCount).toBe(0)
+    expect(Number(db.pragmaValue('freelist_count'))).toBe(0)
+    expect(db.all('SELECT id FROM blobs')).toEqual([])
+  })
+
+  it('vacuum rejects read-only handles and open transactions', () => {
+    const { db, path } = openDatabase()
+    const readOnly = new SyncDatabase(path, { readOnly: true })
+    openDatabases.push(readOnly)
+    expect(() => readOnly.vacuum()).toThrowError(/read-only database/i)
+
+    db.transaction(() => {
+      expect(() => db.vacuum()).toThrowError(/while a transaction is open/i)
+    })
+    expect(db.isTransaction).toBe(false)
+  })
+
+  it('vacuum maps SQLITE_BUSY/locked errors to an actionable STORAGE_ERROR', () => {
+    const { db, path } = openDatabase()
+    db.exec('CREATE TABLE notes (value TEXT)')
+    db.exec('PRAGMA busy_timeout = 0')
+    const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite')
+    const blocker = new sqlite.DatabaseSync(path)
+    try {
+      blocker.exec('BEGIN EXCLUSIVE')
+      let caught: unknown
+      try {
+        db.vacuum()
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(JimoError)
+      expect(caught).toMatchObject({
+        code: 'STORAGE_ERROR',
+        message: expect.stringContaining('数据库正被其他进程占用')
+      })
+    } finally {
+      try {
+        blocker.exec('ROLLBACK')
+      } catch {
+        // The blocker may not have an open transaction if BEGIN failed.
+      }
+      blocker.close()
+    }
+  })
+
+  it('vacuum refuses with STORAGE_ERROR while another connection holds a WAL read snapshot', () => {
+    const { db, path } = openDatabase()
+    db.exec('CREATE TABLE notes (value TEXT)')
+    db.exec('PRAGMA busy_timeout = 0')
+    db.run('INSERT INTO notes (value) VALUES (?)', 'held-in-wal')
+    const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite')
+    const reader = new sqlite.DatabaseSync(path)
+    try {
+      reader.exec('BEGIN')
+      expect(reader.prepare('SELECT count(*) AS total FROM notes').get()).toEqual({ total: 1 })
+
+      let caught: unknown
+      try {
+        db.vacuum()
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(JimoError)
+      expect(caught).toMatchObject({
+        code: 'STORAGE_ERROR',
+        message: expect.stringContaining('数据库正被其他进程占用'),
+        details: { checkpoint: expect.objectContaining({ busy: 1 }) }
+      })
+      reader.exec('COMMIT')
+    } finally {
+      reader.close()
+    }
+
+    expect(() => db.vacuum()).not.toThrow()
+    expect(db.all('SELECT value FROM notes')).toEqual([{ value: 'held-in-wal' }])
+  })
+
   it('invalidates the statement cache from prepare/run DDL entrances', () => {
     const { db } = openDatabase()
     db.exec('CREATE TABLE notes (title TEXT)')

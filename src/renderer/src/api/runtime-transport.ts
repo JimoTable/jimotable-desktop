@@ -3,7 +3,7 @@ import { JIMO_ERROR_CODES, type JimoErrorCode, type JimoErrorPayload } from '@sh
 import type { JimoBackendApi } from '@shared/rpc/backend-rpc-contract'
 import type { WorkspaceChangeEvent } from '@shared/rpc/workspace-change-event'
 import type { AttachmentItemMetadata, TabularFormat } from '@shared/catalog/catalog-types'
-import type { McpTransportMode } from '@shared/runtime-config/access-config-types'
+import { buildBackendHttpRequestDescriptor } from '@shared/rpc/backend-http-route-map'
 
 export const LAN_ACCESS_KEY_STORAGE_KEY = 'jimo.lanAccessKey'
 
@@ -441,245 +441,11 @@ export class RuntimeTransport implements JimoBackendApi {
   }
 
   private async callHttp<T>(method: keyof JimoBackendApi, args: unknown[]): Promise<T> {
-    switch (method) {
-      case 'getRuntimeStatus':
-        return this.request<T>('GET', '/api/v1/runtime/status')
-      case 'updateAccessConfig':
-        return this.request<T>('PATCH', '/api/v1/runtime/access-config', args[0])
-      case 'injectMcpClientConfig': {
-        const transport = args[1] as McpTransportMode | undefined
-        return this.request<T>(
-          'POST',
-          `/api/v1/runtime/mcp-clients/${encodeSegment(String(args[0]))}/inject`,
-          transport === undefined ? undefined : { transport }
-        )
-      }
-      case 'removeMcpClientConfig':
-        return this.request<T>(
-          'DELETE',
-          `/api/v1/runtime/mcp-clients/${encodeSegment(String(args[0]))}`
-        )
-      case 'diagnoseMcpSetup':
-        return this.request<T>('POST', '/api/v1/runtime/mcp-diagnostics')
-      case 'exportWorkspaceBackup':
-        return this.request<T>('POST', '/api/v1/runtime/backup/export', {
-          destinationFilePath: args[0]
-        })
-      case 'importWorkspaceBackup':
-        return this.request<T>('POST', '/api/v1/runtime/backup/import', {
-          sourceFilePath: args[0]
-        })
-      case 'listBases':
-        return this.request<T>('GET', '/api/v1/bases')
-      case 'createBase':
-        return this.request<T>('POST', '/api/v1/bases', args[0])
-      case 'updateBase': {
-        const input = args[0] as { baseId: string; displayName: string }
-        return this.request<T>('PATCH', `/api/v1/bases/${encodeSegment(input.baseId)}`, {
-          displayName: input.displayName
-        })
-      }
-      case 'deleteBase':
-        return this.request<T>('DELETE', `/api/v1/bases/${encodeSegment(String(args[0]))}`)
-      case 'getBaseSchema':
-        return this.request<T>('GET', `/api/v1/bases/${encodeSegment(String(args[0]))}/schema`)
-      case 'createTable': {
-        const input = args[0] as { baseId: string }
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(input.baseId)}/tables`,
-          args[0]
-        )
-      }
-      case 'renameTable': {
-        const [baseId, tableId, displayName] = args as [string, string, string]
-        return this.request<T>(
-          'PATCH',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}`,
-          { displayName }
-        )
-      }
-      case 'reorderTable': {
-        const [baseId, tableId, targetOrder] = args as [string, string, number]
-        return this.request<T>(
-          'PATCH',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/order`,
-          { targetOrder }
-        )
-      }
-      case 'duplicateTable': {
-        const input = args[0] as {
-          baseId: string
-          sourceTableId: string
-          displayName: string
-          includeRecords?: boolean
-        }
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(input.baseId)}/tables/${encodeSegment(input.sourceTableId)}/duplicate`,
-          {
-            displayName: input.displayName,
-            ...(input.includeRecords === undefined
-              ? {}
-              : { includeRecords: input.includeRecords })
-          }
-        )
-      }
-      case 'softDeleteTable': {
-        const [baseId, tableId] = args as [string, string]
-        return this.request<T>(
-          'DELETE',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}`
-        )
-      }
-      case 'restoreTable': {
-        const [baseId, tableId] = args as [string, string]
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/restore`
-        )
-      }
-      case 'purgeTable': {
-        const [baseId, tableId] = args as [string, string]
-        return this.request<T>(
-          'DELETE',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/purge`
-        )
-      }
-      case 'createField': {
-        const input = args[0] as { baseId: string; tableId: string }
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(input.baseId)}/tables/${encodeSegment(input.tableId)}/fields`,
-          input
-        )
-      }
-      case 'updateField': {
-        const input = args[0] as { baseId: string; tableId: string; fieldId: string }
-        return this.request<T>(
-          'PATCH',
-          `/api/v1/bases/${encodeSegment(input.baseId)}/tables/${encodeSegment(input.tableId)}/fields/${encodeSegment(input.fieldId)}`,
-          input
-        )
-      }
-      case 'deleteField': {
-        const [baseId, tableId, fieldId] = args as [string, string, string]
-        return this.request<T>(
-          'DELETE',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/fields/${encodeSegment(fieldId)}`
-        )
-      }
-      case 'listViews': {
-        const [baseId, tableId] = args as [string, string]
-        return this.request<T>(
-          'GET',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/views`
-        )
-      }
-      case 'saveView': {
-        const input = args[0] as { baseId: string; tableId: string }
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(input.baseId)}/tables/${encodeSegment(input.tableId)}/views`,
-          input
-        )
-      }
-      case 'deleteView': {
-        const [baseId, tableId, viewId] = args as [string, string, string]
-        return this.request<T>(
-          'DELETE',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/views/${encodeSegment(viewId)}`
-        )
-      }
-      case 'queryRecords': {
-        const [baseId, tableId, query] = args as [string, string, unknown]
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/records/query`,
-          query
-        )
-      }
-      case 'getRecord': {
-        const [baseId, tableId, recordId] = args as [string, string, string]
-        return this.request<T>(
-          'GET',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/records/${encodeSegment(recordId)}`
-        )
-      }
-      case 'listRecordBacklinks': {
-        const [baseId, tableId, recordId, options] = args as [
-          string,
-          string,
-          string,
-          { limitPerField?: number } | undefined
-        ]
-        const query =
-          options?.limitPerField === undefined
-            ? ''
-            : `?limitPerField=${encodeURIComponent(String(options.limitPerField))}`
-        return this.request<T>(
-          'GET',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/records/${encodeSegment(recordId)}/backlinks${query}`
-        )
-      }
-      case 'commitChangeSet': {
-        const [baseId, tableId, request] = args as [string, string, unknown]
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/records/change-sets:commit`,
-          request
-        )
-      }
-      case 'listTrashTables':
-        return this.request<T>(
-          'GET',
-          `/api/v1/bases/${encodeSegment(String(args[0]))}/trash/tables`
-        )
-      case 'listTrashRecords': {
-        const [baseId, tableId] = args as [string, string | undefined]
-        const query = tableId ? `?tableId=${encodeURIComponent(tableId)}` : ''
-        return this.request<T>(
-          'GET',
-          `/api/v1/bases/${encodeSegment(baseId)}/trash/records${query}`
-        )
-      }
-      case 'purgeRecord': {
-        const [baseId, tableId, recordId] = args as [string, string, string]
-        return this.request<T>(
-          'DELETE',
-          `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/trash/${encodeSegment(recordId)}`
-        )
-      }
-      case 'emptyBaseTrash':
-        return this.request<T>('DELETE', `/api/v1/bases/${encodeSegment(String(args[0]))}/trash`)
-      case 'previewTabularImport':
-        return this.request<T>('POST', '/api/v1/tabular/preview', {
-          format: args[0],
-          fileBytesBase64: args[1]
-        })
-      case 'executeTabularImport': {
-        const input = args[0] as { baseId: string; tableId: string }
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(input.baseId)}/tables/${encodeSegment(input.tableId)}/tabular/import`,
-          input
-        )
-      }
-      case 'exportTabular': {
-        const input = args[0] as { baseId: string; tableId: string }
-        return this.request<T>(
-          'POST',
-          `/api/v1/bases/${encodeSegment(input.baseId)}/tables/${encodeSegment(input.tableId)}/tabular/export`,
-          input
-        )
-      }
-      case 'saveAttachment':
-        return this.request<T>('POST', '/api/v1/attachments', args[0])
-      case 'readAttachmentBytes': {
-        const attachmentId = String(args[0])
-        return this.readAttachmentBytesHttp(attachmentId) as Promise<T>
-      }
+    if (method === 'readAttachmentBytes') {
+      return this.readAttachmentBytesHttp(String(args[0])) as Promise<T>
     }
+    const descriptor = buildBackendHttpRequestDescriptor(method, args)
+    return this.request<T>(descriptor.method, descriptor.path, descriptor.body)
   }
 
   private async readAttachmentBytesHttp(
@@ -771,6 +537,14 @@ export class RuntimeTransport implements JimoBackendApi {
     sourceFilePath: string
   ): ReturnType<JimoBackendApi['importWorkspaceBackup']> {
     return this.call('importWorkspaceBackup', [sourceFilePath])
+  }
+  async getStorageStats(): ReturnType<JimoBackendApi['getStorageStats']> {
+    return this.call('getStorageStats', [])
+  }
+  async cleanupStorage(
+    input: Parameters<JimoBackendApi['cleanupStorage']>[0]
+  ): ReturnType<JimoBackendApi['cleanupStorage']> {
+    return this.call('cleanupStorage', [input])
   }
   async listBases(): ReturnType<JimoBackendApi['listBases']> {
     return this.call('listBases', [])

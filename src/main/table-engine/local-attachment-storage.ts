@@ -2,13 +2,16 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { resolve, sep } from 'node:path'
+import { dirname, resolve, sep } from 'node:path'
 import type { AttachmentItemMetadata } from '@shared/catalog/catalog-types'
 import { JimoError } from '@shared/errors/jimo-error'
 import { assertValidLogicalId, generateEntityId } from '@shared/identifiers/sql-identifier-guard'
@@ -17,6 +20,7 @@ import { stripControlCharacters } from './control-character-filter'
 import type { UploadAttachmentInput } from '@shared/rpc/backend-rpc-contract'
 
 export const DEFAULT_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
+export const DEFAULT_ORPHAN_ATTACHMENT_GRACE_MS = 10 * 60 * 1000
 
 interface AttachmentRow {
   attachment_id: string
@@ -30,6 +34,40 @@ interface AttachmentRow {
 
 export interface LocalAttachmentStorageOptions {
   maxBytes?: number
+}
+
+export interface StorageInspection {
+  attachmentCount: number
+  attachmentBytes: number
+  orphanAttachmentCount: number
+  orphanAttachmentBytes: number
+  protectedPendingAttachmentCount: number
+  orphanGraceMinutes: number
+}
+
+export interface OrphanPurgeResult {
+  purgedAttachmentCount: number
+  reclaimedAttachmentBytes: number
+}
+
+export interface OrphanScanOptions {
+  nowMs?: number
+  graceMs?: number
+}
+
+function resolveOrphanScanWindow(options: OrphanScanOptions): {
+  nowMs: number
+  graceMs: number
+} {
+  const nowMs = options.nowMs ?? Date.now()
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+    throw new JimoError('INVALID_PAYLOAD', 'nowMs must be a finite number')
+  }
+  const graceMs = options.graceMs ?? DEFAULT_ORPHAN_ATTACHMENT_GRACE_MS
+  if (typeof graceMs !== 'number' || !Number.isFinite(graceMs) || graceMs < 0) {
+    throw new JimoError('INVALID_PAYLOAD', 'graceMs must be a finite non-negative number')
+  }
+  return { nowMs, graceMs }
 }
 
 function decodeBase64(value: string): Buffer {
@@ -149,11 +187,7 @@ export class LocalAttachmentStorage {
       throw new JimoError('NOT_FOUND', `Attachment not found: ${attachmentId}`)
     }
     const storagePath = row.storage_path || row.attachment_id
-    const targetPath = resolve(this.attachmentsDir, storagePath)
-    const root = resolve(this.attachmentsDir)
-    if (targetPath !== root && !targetPath.startsWith(`${root}${sep}`)) {
-      throw new JimoError('STORAGE_ERROR', 'Attachment storage path escapes the attachment directory')
-    }
+    const targetPath = this.resolveAttachmentFilePath(storagePath)
     if (!existsSync(targetPath)) {
       throw new JimoError('NOT_FOUND', `Attachment bytes not found: ${attachmentId}`)
     }
@@ -176,6 +210,155 @@ export class LocalAttachmentStorage {
       },
       bytes
     }
+  }
+
+  /**
+   * Resolves a stored attachment path strictly inside the attachment root and rejects any
+   * existing symlink or non-regular file so reads and purges cannot escape via links.
+   */
+  private resolveAttachmentFilePath(storagePath: string): string {
+    if (typeof storagePath !== 'string' || storagePath.length === 0) {
+      throw new JimoError('STORAGE_ERROR', 'Attachment storage path is empty')
+    }
+    const root = resolve(this.attachmentsDir)
+    const targetPath = resolve(root, storagePath)
+    if (!targetPath.startsWith(`${root}${sep}`)) {
+      throw new JimoError('STORAGE_ERROR', 'Attachment storage path escapes the attachment directory')
+    }
+    let stats: ReturnType<typeof lstatSync>
+    try {
+      stats = lstatSync(targetPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return targetPath
+      }
+      throw new JimoError('STORAGE_ERROR', 'Failed to inspect attachment storage path', {
+        cause: error instanceof Error ? error.message : String(error)
+      })
+    }
+    if (stats.isSymbolicLink()) {
+      throw new JimoError('STORAGE_ERROR', 'Attachment storage path must not be a symbolic link')
+    }
+    if (!stats.isFile()) {
+      throw new JimoError('STORAGE_ERROR', 'Attachment storage path must be a regular file')
+    }
+    const rootReal = realpathSync(root)
+    const parentReal = realpathSync(dirname(targetPath))
+    if (parentReal !== rootReal && !parentReal.startsWith(`${rootReal}${sep}`)) {
+      throw new JimoError('STORAGE_ERROR', 'Attachment storage path escapes the attachment directory')
+    }
+    return targetPath
+  }
+
+  inspectStorage(
+    referencedIds: ReadonlySet<string>,
+    options: OrphanScanOptions = {}
+  ): StorageInspection {
+    const { nowMs, graceMs } = resolveOrphanScanWindow(options)
+    const rows = this.db.all<AttachmentRow>('SELECT * FROM jt_attachments')
+    let attachmentBytes = 0
+    let orphanAttachmentCount = 0
+    let orphanAttachmentBytes = 0
+    let protectedPendingAttachmentCount = 0
+    for (const row of rows) {
+      const sizeBytes = Number(row.size_bytes)
+      attachmentBytes += sizeBytes
+      if (referencedIds.has(row.attachment_id)) {
+        continue
+      }
+      const createdAtMs = Date.parse(row.created_at)
+      if (!Number.isFinite(createdAtMs) || nowMs - createdAtMs < graceMs) {
+        protectedPendingAttachmentCount += 1
+      } else {
+        orphanAttachmentCount += 1
+        orphanAttachmentBytes += sizeBytes
+      }
+    }
+    return {
+      attachmentCount: rows.length,
+      attachmentBytes,
+      orphanAttachmentCount,
+      orphanAttachmentBytes,
+      protectedPendingAttachmentCount,
+      orphanGraceMinutes: graceMs / 60_000
+    }
+  }
+
+  purgeOrphanAttachments(
+    collectReferencedIds: () => ReadonlySet<string>,
+    options: OrphanScanOptions = {}
+  ): OrphanPurgeResult {
+    const { nowMs, graceMs } = resolveOrphanScanWindow(options)
+    const deleted = this.db.transaction(() => {
+      // Reference scan runs inside BEGIN IMMEDIATE so a concurrent bind cannot race the purge.
+      const referencedIds = collectReferencedIds()
+      const rows = this.db.all<AttachmentRow>('SELECT * FROM jt_attachments')
+      const candidates: Array<{
+        attachmentId: string
+        targetPath: string
+      }> = []
+      for (const row of rows) {
+        if (referencedIds.has(row.attachment_id)) {
+          continue
+        }
+        const createdAtMs = Date.parse(row.created_at)
+        if (!Number.isFinite(createdAtMs) || nowMs - createdAtMs < graceMs) {
+          continue
+        }
+        const targetPath = this.resolveAttachmentFilePath(row.storage_path || row.attachment_id)
+        candidates.push({
+          attachmentId: row.attachment_id,
+          targetPath
+        })
+      }
+      for (const candidate of candidates) {
+        this.db.run('DELETE FROM jt_attachments WHERE attachment_id = ?', candidate.attachmentId)
+      }
+      return candidates
+    })
+
+    let reclaimedAttachmentBytes = 0
+    for (const candidate of deleted) {
+      reclaimedAttachmentBytes += this.removeRegularAttachmentFile(candidate.targetPath)
+    }
+    return {
+      purgedAttachmentCount: deleted.length,
+      reclaimedAttachmentBytes
+    }
+  }
+
+  /** Post-commit file removal: re-verifies the target is a regular file inside the root. */
+  private removeRegularAttachmentFile(targetPath: string): number {
+    let stats: ReturnType<typeof lstatSync>
+    try {
+      stats = lstatSync(targetPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return 0
+      }
+      throw new JimoError('STORAGE_ERROR', 'Failed to inspect attachment storage path', {
+        cause: error instanceof Error ? error.message : String(error)
+      })
+    }
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      return 0
+    }
+    const rootReal = realpathSync(resolve(this.attachmentsDir))
+    const parentReal = realpathSync(dirname(targetPath))
+    if (parentReal !== rootReal && !parentReal.startsWith(`${rootReal}${sep}`)) {
+      return 0
+    }
+    try {
+      unlinkSync(targetPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return 0
+      }
+      throw new JimoError('STORAGE_ERROR', 'Failed to delete orphan attachment file', {
+        cause: error instanceof Error ? error.message : String(error)
+      })
+    }
+    return stats.size
   }
 
   readAttachmentBytes(attachmentId: string): {

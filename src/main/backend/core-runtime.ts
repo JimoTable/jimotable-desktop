@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { createServer } from 'node:net'
@@ -41,13 +41,16 @@ import type {
   UploadAttachmentInput
 } from '@shared/rpc/backend-rpc-contract'
 import type {
+  CleanupStorageInput,
+  CleanupStorageResult,
   DetectedMcpClientStatus,
   LocalAccessConfig,
   McpClientAgentId,
   McpDiagnosticsReport,
   McpTransportMode,
   RuntimeStatusSnapshot,
-  UpdateLocalAccessConfigInput
+  UpdateLocalAccessConfigInput,
+  WorkspaceStorageStats
 } from '@shared/runtime-config/access-config-types'
 import type {
   WorkspaceChangeOrigin
@@ -79,6 +82,10 @@ export interface BackendCoreOptions {
   resolveRemoteAddress?: (request: FastifyRequest) => string | undefined
   /** Overrides the cross-process SQLite watcher cadence (tests use a fast deterministic value). */
   externalWatchIntervalMs?: number
+  /** Overrides the orphan attachment grace period (tests use deterministic values). */
+  orphanAttachmentGraceMs?: number
+  /** Overrides the clock used for orphan attachment inspection (tests use deterministic values). */
+  nowProvider?: () => number
 }
 
 function defaultUserDataDir(): string {
@@ -97,6 +104,11 @@ function isElectronMainEntry(candidate: string): boolean {
   return /[\\/]out[\\/]main[\\/]index\.cjs$/i.test(candidate)
 }
 
+function toUnpackedAsarPath(candidate: string): string | undefined {
+  const unpacked = candidate.replace(/([\\/])app\.asar(?=[\\/])/, '$1app.asar.unpacked')
+  return unpacked !== candidate ? unpacked : undefined
+}
+
 function collectMcpCliEntryCandidates(context: McpStdioCommandContext): string[] {
   const candidates = new Set<string>()
   const add = (candidate: string | undefined): void => {
@@ -105,6 +117,10 @@ function collectMcpCliEntryCandidates(context: McpStdioCommandContext): string[]
     }
     const resolved = resolve(candidate)
     if (!isElectronMainEntry(resolved)) {
+      const unpacked = toUnpackedAsarPath(resolved)
+      if (unpacked) {
+        candidates.add(unpacked)
+      }
       candidates.add(resolved)
     }
   }
@@ -222,6 +238,17 @@ function isAddressInUse(error: unknown): boolean {
   )
 }
 
+function safeFileSize(filePath: string): number {
+  try {
+    return statSync(filePath).size
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return 0
+    }
+    throw error
+  }
+}
+
 /** Local runtime facade: workspace lifecycle, HTTP server, MCP client config and Phase 4 basics. */
 export class BackendCore implements JimoBackendApi {
   readonly version: string
@@ -241,6 +268,8 @@ export class BackendCore implements JimoBackendApi {
   private readonly runtimeControl: HttpApiRuntimeControl
   private readonly mcpStdioCommand: McpServerCommand
   private readonly ephemeralStdioPath: boolean
+  private readonly orphanAttachmentGraceMs: number | undefined
+  private readonly nowProvider: () => number
   private accessConfigQueue: Promise<unknown> = Promise.resolve()
   private pendingConfigRollback: LocalAccessConfig | undefined
   private pendingPortOverride: number | undefined
@@ -273,6 +302,8 @@ export class BackendCore implements JimoBackendApi {
       : resolveDefaultMcpStdioCommand(this.userDataDir)
     this.ephemeralStdioPath =
       options.ephemeralStdioPath ?? detectEphemeralMcpStdioPath(this.mcpStdioCommand)
+    this.orphanAttachmentGraceMs = options.orphanAttachmentGraceMs
+    this.nowProvider = options.nowProvider ?? Date.now
     this.mcpInjector = new AgentMcpConfigInjector({
       homeDir: options.homeDir,
       configMap: options.configMap,
@@ -553,6 +584,75 @@ export class BackendCore implements JimoBackendApi {
     const result = await this.engine.importBackup(sourceFilePath)
     this.workspaceChanges.emit({ scope: 'backup' })
     return result
+  }
+
+  async getStorageStats(): Promise<WorkspaceStorageStats> {
+    const referencedIds = this.engine.collectReferencedAttachmentIds()
+    const inspection = this.attachmentStorage.inspectStorage(referencedIds, {
+      nowMs: this.nowProvider(),
+      ...(this.orphanAttachmentGraceMs === undefined
+        ? {}
+        : { graceMs: this.orphanAttachmentGraceMs })
+    })
+    return {
+      sqliteBytes: safeFileSize(this.sqlitePath),
+      walBytes: safeFileSize(`${this.sqlitePath}-wal`),
+      shmBytes: safeFileSize(`${this.sqlitePath}-shm`),
+      ...inspection
+    }
+  }
+
+  async cleanupStorage(input: CleanupStorageInput): Promise<CleanupStorageResult> {
+    if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+      throw new JimoError('INVALID_PAYLOAD', 'Storage cleanup input must be a JSON object')
+    }
+    const candidate = input as Record<string, unknown>
+    if (
+      candidate.purgeOrphanAttachments !== undefined &&
+      typeof candidate.purgeOrphanAttachments !== 'boolean'
+    ) {
+      throw new JimoError('INVALID_PAYLOAD', 'purgeOrphanAttachments must be a boolean')
+    }
+    if (candidate.vacuum !== undefined && typeof candidate.vacuum !== 'boolean') {
+      throw new JimoError('INVALID_PAYLOAD', 'vacuum must be a boolean')
+    }
+    const purgeOrphanAttachments = candidate.purgeOrphanAttachments === true
+    const vacuum = candidate.vacuum === true
+    if (!purgeOrphanAttachments && !vacuum) {
+      throw new JimoError(
+        'INVALID_PAYLOAD',
+        'At least one of purgeOrphanAttachments or vacuum must be true'
+      )
+    }
+    const sqliteBytesBefore = safeFileSize(this.sqlitePath)
+    const walBytesBefore = safeFileSize(`${this.sqlitePath}-wal`)
+    let purgedAttachmentCount = 0
+    let reclaimedAttachmentBytes = 0
+    if (purgeOrphanAttachments) {
+      const result = this.attachmentStorage.purgeOrphanAttachments(
+        () => this.engine.collectReferencedAttachmentIds(),
+        {
+          nowMs: this.nowProvider(),
+          ...(this.orphanAttachmentGraceMs === undefined
+            ? {}
+            : { graceMs: this.orphanAttachmentGraceMs })
+        }
+      )
+      purgedAttachmentCount = result.purgedAttachmentCount
+      reclaimedAttachmentBytes = result.reclaimedAttachmentBytes
+    }
+    if (vacuum) {
+      this.engine.vacuum()
+    }
+    return {
+      purgedAttachmentCount,
+      reclaimedAttachmentBytes,
+      vacuumed: vacuum,
+      sqliteBytesBefore,
+      sqliteBytesAfter: safeFileSize(this.sqlitePath),
+      walBytesBefore,
+      walBytesAfter: safeFileSize(`${this.sqlitePath}-wal`)
+    }
   }
 
   async listBases(): Promise<CatalogBase[]> {
