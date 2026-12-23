@@ -76,7 +76,11 @@ async function jsonRequest<T>(
   url: string,
   init?: RequestInit
 ): Promise<{ status: number; body: T; text: string }> {
-  const response = await fetch(url, init)
+  const headers = new Headers(init?.headers)
+  if (!headers.has('connection')) {
+    headers.set('connection', 'close')
+  }
+  const response = await fetch(url, { ...init, headers })
   const text = await response.text()
   let body: T
   try {
@@ -85,6 +89,15 @@ async function jsonRequest<T>(
     body = {} as T
   }
   return { status: response.status, body, text }
+}
+
+/** Requests must not reuse keep-alive sockets across listener hot-rebinds. */
+function fetchWithConnectionClose(url: string | URL, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers)
+  if (!headers.has('connection')) {
+    headers.set('connection', 'close')
+  }
+  return fetch(url, { ...init, headers })
 }
 
 function jsonBody(value: unknown): RequestInit {
@@ -283,13 +296,13 @@ describe('HTTP API server', () => {
     expect(openApi.text).toContain('text/event-stream')
 
     if (hasBuiltWeb) {
-      const rootPage = await fetch(`${baseUrl}/`)
+      const rootPage = await fetchWithConnectionClose(`${baseUrl}/`)
       expect(rootPage.status).toBe(200)
       expect(rootPage.headers.get('content-type')).toContain('text/html')
       const html = await rootPage.text()
       const assetMatch = /src="\.\/(assets\/[^"]+)"/.exec(html)
       if (assetMatch?.[1]) {
-        const asset = await fetch(`${baseUrl}/${assetMatch[1]}`)
+        const asset = await fetchWithConnectionClose(`${baseUrl}/${assetMatch[1]}`)
         expect(asset.status).toBe(200)
         await asset.arrayBuffer()
       }
@@ -416,7 +429,7 @@ describe('HTTP API server', () => {
     expect(metadata.status).toBe(200)
     expect(metadata.body.sizeBytes).toBe(15)
 
-    const download = await fetch(
+    const download = await fetchWithConnectionClose(
       `${baseUrl}/api/v1/attachments/${uploaded.body.attachmentId}`
     )
     expect(download.status).toBe(200)
@@ -534,7 +547,7 @@ describe('HTTP API server', () => {
     const lanKey = lan.accessConfig.lanAccessKey
     const baseUrl = lan.loopbackApiUrl
 
-    const rootPage = await fetch(`${baseUrl}/`)
+    const rootPage = await fetchWithConnectionClose(`${baseUrl}/`)
     expect(rootPage.status).toBe(200)
     expect(rootPage.headers.get('content-type')).toContain('text/html')
     expect(rootPage.headers.get('content-security-policy')).toBeTruthy()
@@ -543,17 +556,17 @@ describe('HTTP API server', () => {
     expect(rootPage.headers.get('referrer-policy')).toBe('no-referrer')
     expect(await rootPage.text()).not.toContain(lanKey)
 
-    const indexPage = await fetch(`${baseUrl}/web-index.html?from=lan`)
+    const indexPage = await fetchWithConnectionClose(`${baseUrl}/web-index.html?from=lan`)
     expect(indexPage.status).toBe(200)
     await indexPage.text()
 
-    const asset = await fetch(`${baseUrl}/assets/lan-shell-test-asset.js`)
+    const asset = await fetchWithConnectionClose(`${baseUrl}/assets/lan-shell-test-asset.js`)
     expect(asset.status).toBe(200)
     expect(asset.headers.get('content-security-policy')).toBeTruthy()
     expect(asset.headers.get('x-content-type-options')).toBe('nosniff')
     await asset.text()
 
-    const headPage = await fetch(`${baseUrl}/`, { method: 'HEAD' })
+    const headPage = await fetchWithConnectionClose(`${baseUrl}/`, { method: 'HEAD' })
     expect(headPage.status).toBe(200)
     await headPage.arrayBuffer()
 
@@ -604,14 +617,14 @@ describe('HTTP API server', () => {
     const baseUrl = status.loopbackApiUrl
     const attacker = 'https://attacker.example'
 
-    const statusResponse = await fetch(`${baseUrl}/api/v1/runtime/status`, {
+    const statusResponse = await fetchWithConnectionClose(`${baseUrl}/api/v1/runtime/status`, {
       headers: { origin: attacker }
     })
     expect(statusResponse.status).toBe(403)
     expect(statusResponse.headers.get('access-control-allow-origin')).not.toBe(attacker)
     await statusResponse.arrayBuffer()
 
-    const injectResponse = await fetch(
+    const injectResponse = await fetchWithConnectionClose(
       `${baseUrl}/api/v1/runtime/mcp-clients/cursor/inject`,
       {
         method: 'POST',
@@ -624,7 +637,7 @@ describe('HTTP API server', () => {
     await injectResponse.arrayBuffer()
     expect(existsSync(join(homeDir, '.cursor', 'mcp.json'))).toBe(false)
 
-    const trustedResponse = await fetch(`${baseUrl}/api/v1/runtime/status`, {
+    const trustedResponse = await fetchWithConnectionClose(`${baseUrl}/api/v1/runtime/status`, {
       headers: { origin: baseUrl }
     })
     expect(trustedResponse.status).toBe(200)
@@ -660,9 +673,9 @@ describe('HTTP API server', () => {
       const recovered = await core.getRuntimeStatus()
       expect(recovered.httpListening).toBe(true)
       expect(recovered.httpPort).toBe(started.httpPort)
-      expect((await fetch(`${oldUrl}/api/v1/health`)).status).toBe(200)
+      expect((await fetchWithConnectionClose(`${oldUrl}/api/v1/health`)).status).toBe(200)
 
-      const patchResponse = await fetch(`${oldUrl}/api/v1/runtime/access-config`, {
+      const patchResponse = await fetchWithConnectionClose(`${oldUrl}/api/v1/runtime/access-config`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ httpPort: occupied.port })
@@ -674,7 +687,7 @@ describe('HTTP API server', () => {
         readFileSync(join(dataDir, 'access-config.json'), 'utf8')
       ) as { httpPort: number }
       expect(afterPatch.httpPort).toBe(started.httpPort)
-      expect((await fetch(`${oldUrl}/api/v1/health`)).status).toBe(200)
+      expect((await fetchWithConnectionClose(`${oldUrl}/api/v1/health`)).status).toBe(200)
     } finally {
       await closeServer(occupied.server)
     }
@@ -953,7 +966,7 @@ describe('workspace event stream', () => {
     })
     const initial = await core.start()
 
-    const untrusted = await fetch(`${initial.loopbackApiUrl}/api/v1/events`, {
+    const untrusted = await fetchWithConnectionClose(`${initial.loopbackApiUrl}/api/v1/events`, {
       headers: { accept: 'text/event-stream', origin: 'https://attacker.example' }
     })
     expect(untrusted.status).toBe(403)
@@ -961,14 +974,14 @@ describe('workspace event stream', () => {
 
     const lan = await core.updateAccessConfig({ lanEnabled: true })
     spoofedRemote = '203.0.113.10'
-    const denied = await fetch(`${lan.loopbackApiUrl}/api/v1/events`, {
+    const denied = await fetchWithConnectionClose(`${lan.loopbackApiUrl}/api/v1/events`, {
       headers: { accept: 'text/event-stream' }
     })
     expect(denied.status).toBe(401)
     const deniedBody = (await denied.json()) as { error: { code: string } }
     expect(deniedBody.error.code).toBe('UNAUTHORIZED_LAN')
 
-    const queryKey = await fetch(
+    const queryKey = await fetchWithConnectionClose(
       `${lan.loopbackApiUrl}/api/v1/events?accessKey=${encodeURIComponent(lan.accessConfig.lanAccessKey)}`,
       { headers: { accept: 'text/event-stream' } }
     )
@@ -1034,7 +1047,7 @@ describe('workspace event stream', () => {
     expect(stream.status).toBe(200)
 
     const eventPromise = readSseEvent(stream)
-    const response = await fetch(
+    const response = await fetchWithConnectionClose(
       `${status.loopbackApiUrl}/api/v1/bases/${base.baseId}/tables/${table.tableId}/records/change-sets:commit`,
       {
         method: 'POST',
@@ -1070,7 +1083,9 @@ describe('workspace event stream', () => {
     const eventPromise = readSseEvent(stream)
     const client = new Client({ name: 'sse-origin-mcp', version: '1.0.0' })
     await client.connect(
-      new StreamableHTTPClientTransport(new URL(`${status.loopbackApiUrl}/mcp`))
+      new StreamableHTTPClientTransport(new URL(`${status.loopbackApiUrl}/mcp`), {
+        fetch: fetchWithConnectionClose
+      })
     )
     const created = await client.callTool({
       name: 'jimo_create_base',
@@ -1126,7 +1141,9 @@ describe('HTTP MCP local file guard', () => {
 
     const loopbackClient = new Client({ name: 'loopback-mcp', version: '1.0.0' })
     await loopbackClient.connect(
-      new StreamableHTTPClientTransport(new URL(`${started.loopbackApiUrl}/mcp`))
+      new StreamableHTTPClientTransport(new URL(`${started.loopbackApiUrl}/mcp`), {
+        fetch: fetchWithConnectionClose
+      })
     )
     const preview = await loopbackClient.callTool({
       name: 'jimo_preview_tabular_import',
@@ -1143,6 +1160,7 @@ describe('HTTP MCP local file guard', () => {
     const lanClient = new Client({ name: 'lan-mcp', version: '1.0.0' })
     await lanClient.connect(
       new StreamableHTTPClientTransport(new URL(`${lanStatus.loopbackApiUrl}/mcp`), {
+        fetch: fetchWithConnectionClose,
         requestInit: {
           headers: { 'x-jimo-access-key': lanStatus.accessConfig.lanAccessKey }
         }
@@ -1629,7 +1647,9 @@ describe('HTTP MCP resources under LAN auth', () => {
 
     const loopbackClient = new Client({ name: 'loopback-resource', version: '1.0.0' })
     await loopbackClient.connect(
-      new StreamableHTTPClientTransport(new URL(`${started.loopbackApiUrl}/mcp`))
+      new StreamableHTTPClientTransport(new URL(`${started.loopbackApiUrl}/mcp`), {
+        fetch: fetchWithConnectionClose
+      })
     )
     const loopbackRead = await loopbackClient.readResource({ uri: schemaUri })
     const loopbackText = (loopbackRead.contents[0] as { text?: string }).text ?? ''
@@ -1640,7 +1660,7 @@ describe('HTTP MCP resources under LAN auth', () => {
     expect(lanStatus.accessConfig.lanAccessKeyEnabled).toBe(true)
     spoofedRemote = '203.0.113.30'
 
-    const denied = await fetch(`${lanStatus.loopbackApiUrl}/mcp`, {
+    const denied = await fetchWithConnectionClose(`${lanStatus.loopbackApiUrl}/mcp`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -1659,7 +1679,9 @@ describe('HTTP MCP resources under LAN auth', () => {
     const missingKeyClient = new Client({ name: 'missing-key-mcp', version: '1.0.0' })
     await expect(
       missingKeyClient.connect(
-        new StreamableHTTPClientTransport(new URL(`${lanStatus.loopbackApiUrl}/mcp`))
+        new StreamableHTTPClientTransport(new URL(`${lanStatus.loopbackApiUrl}/mcp`), {
+          fetch: fetchWithConnectionClose
+        })
       )
     ).rejects.toThrow()
     await missingKeyClient.close().catch(() => {})
@@ -1667,6 +1689,7 @@ describe('HTTP MCP resources under LAN auth', () => {
     const lanClient = new Client({ name: 'lan-resource-mcp', version: '1.0.0' })
     await lanClient.connect(
       new StreamableHTTPClientTransport(new URL(`${lanStatus.loopbackApiUrl}/mcp`), {
+        fetch: fetchWithConnectionClose,
         requestInit: {
           headers: { 'x-jimo-access-key': lanStatus.accessConfig.lanAccessKey }
         }

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-23
+
+### Fixed
+- Stabilized HTTP API server tests on Node 22 Linux by sending `Connection: close` from `jsonRequest()` and non-SSE `fetch()` calls so undici keep-alive sockets cannot be reused across Fastify listener hot-rebinds, eliminating the `UND_ERR_SOCKET` ("other side closed") race in the storage stats test.
+
 ## [0.1.6] - 2026-12-23
 
 ### Added
