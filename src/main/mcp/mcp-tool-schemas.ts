@@ -351,6 +351,30 @@ const kanbanConfigSchema = z.preprocess(
   })
 )
 
+const calendarFieldIdSchema = z
+  .string()
+  .min(1)
+  .refine((fieldId) => fieldId.trim().length > 0, {
+    message: 'calendar field ids must be non-empty'
+  })
+  .refine((fieldId) => !FORBIDDEN_CONFIG_KEYS.has(fieldId), {
+    message: 'calendar field ids must not be prototype-sensitive keys'
+  })
+
+const calendarConfigSchema = z.preprocess(
+  rejectForbiddenConfigKeys,
+  z.object({
+    dateFieldId: calendarFieldIdSchema.describe('date or datetime field placing records on days'),
+    colorFieldId: calendarFieldIdSchema
+      .optional()
+      .describe('Optional single_select field used for event chip colors'),
+    weekStartsOn: z
+      .union([z.literal(0), z.literal(1)])
+      .optional()
+      .describe('First day of week: 1 = Monday (default), 0 = Sunday')
+  })
+)
+
 export const namedViewConfigSchema = z.object({
   filter: queryFilterNodeSchema.describe('Saved filter tree'),
   sorts: z
@@ -375,13 +399,21 @@ export const namedViewConfigSchema = z.object({
     .enum([...NAMED_VIEW_TYPES])
     .optional()
     .describe('View form; omitted or grid uses the data grid'),
-  kanban: kanbanConfigSchema.optional().describe('Kanban board configuration')
+  kanban: kanbanConfigSchema.optional().describe('Kanban board configuration'),
+  calendar: calendarConfigSchema.optional().describe('Calendar view configuration')
 }).superRefine((value, ctx) => {
   if (value.viewType === 'kanban' && value.kanban === undefined) {
     ctx.addIssue({
       code: 'custom',
       path: ['kanban'],
       message: 'kanban config is required when viewType is kanban'
+    })
+  }
+  if (value.viewType === 'calendar' && value.calendar === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['calendar'],
+      message: 'calendar config is required when viewType is calendar'
     })
   }
 })

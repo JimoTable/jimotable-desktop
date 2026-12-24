@@ -160,6 +160,17 @@ export function remapNamedViewConfigFieldIds(
         : {})
     }
   }
+  if (config.calendar !== undefined) {
+    remapped.calendar = {
+      dateFieldId: remapId(config.calendar.dateFieldId),
+      ...(config.calendar.colorFieldId !== undefined
+        ? { colorFieldId: remapId(config.calendar.colorFieldId) }
+        : {}),
+      ...(config.calendar.weekStartsOn !== undefined
+        ? { weekStartsOn: config.calendar.weekStartsOn }
+        : {})
+    }
+  }
   return remapped
 }
 
@@ -303,7 +314,7 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   }
   if (config.viewType !== undefined) {
     if (typeof config.viewType !== 'string' || !VIEW_TYPES.has(config.viewType)) {
-      throw new JimoError('INVALID_PAYLOAD', 'View viewType must be grid or kanban')
+      throw new JimoError('INVALID_PAYLOAD', 'View viewType must be grid, kanban, or calendar')
     }
   }
   if (config.viewType === 'kanban' && config.kanban === undefined) {
@@ -311,6 +322,12 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   }
   if (config.kanban !== undefined) {
     validateKanbanConfig(config.kanban)
+  }
+  if (config.viewType === 'calendar' && config.calendar === undefined) {
+    throw new JimoError('INVALID_PAYLOAD', 'Calendar views require a calendar config')
+  }
+  if (config.calendar !== undefined) {
+    validateCalendarConfig(config.calendar)
   }
   if (config.columnSummaries !== undefined) {
     if (!isPlainObject(config.columnSummaries)) {
@@ -346,6 +363,24 @@ function validateViewConfig(config: unknown): NamedViewConfig {
     throw new JimoError('INVALID_PAYLOAD', 'View config exceeds the maximum size')
   }
   return config as unknown as NamedViewConfig
+}
+
+function validateCalendarConfig(value: unknown): void {
+  if (!isPlainObject(value)) {
+    throw new JimoError('INVALID_PAYLOAD', 'View calendar config must be an object')
+  }
+  assertNoForbiddenKeys(value, 'View calendar')
+  assertFieldIdReference(value.dateFieldId, 'View calendar dateFieldId')
+  if (value.colorFieldId !== undefined) {
+    assertFieldIdReference(value.colorFieldId, 'View calendar colorFieldId')
+  }
+  if (
+    value.weekStartsOn !== undefined &&
+    value.weekStartsOn !== 0 &&
+    value.weekStartsOn !== 1
+  ) {
+    throw new JimoError('INVALID_PAYLOAD', 'View calendar weekStartsOn must be 0 or 1')
+  }
 }
 
 /** Stores per-table named views and keeps a single default view per table. */

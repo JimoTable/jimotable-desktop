@@ -11,6 +11,8 @@ const props = defineProps<{
   lastSavedAt: string | null
   lastSyncedAt?: string | null
   lastSyncedOrigin?: WorkspaceChangeOrigin | null
+  /** Calendar mode keeps sync/saved status but hides grid pagination controls. */
+  calendarMode?: boolean
 }>()
 const emit = defineEmits<{
   previous: []
@@ -67,11 +69,12 @@ function updateLimit(event: Event): void {
 
 <template>
   <footer class="status-bar">
-    <span class="status-range">{{ rangeLabel }}</span>
+    <span v-if="!calendarMode" class="status-range">{{ rangeLabel }}</span>
     <span class="status-spacer" />
     <span class="status-saved">{{ savedLabel }}</span>
-    <span class="status-divider" aria-hidden="true">|</span>
+    <span v-if="!calendarMode" class="status-divider" aria-hidden="true">|</span>
     <select
+      v-if="!calendarMode"
       class="limit-select"
       :value="limit"
       aria-label="每页记录数"
@@ -81,8 +84,8 @@ function updateLimit(event: Event): void {
         {{ value }} / 页
       </option>
     </select>
-    <span class="status-divider" aria-hidden="true">|</span>
-    <div class="pager" role="group" aria-label="分页">
+    <span v-if="!calendarMode" class="status-divider" aria-hidden="true">|</span>
+    <div v-if="!calendarMode" class="pager" role="group" aria-label="分页">
       <button
         type="button"
         class="page-ghost"

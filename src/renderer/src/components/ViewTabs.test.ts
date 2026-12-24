@@ -310,3 +310,27 @@ describe('ViewTabs Kanban view indicator', () => {
     expect(groups[2]?.text()).toContain('看板视图')
   })
 })
+
+describe('ViewTabs Calendar view indicator', () => {
+  it('shows a subtle calendar icon only on saved Calendar views', () => {
+    const gridView = namedView('view_grid', '网格视图')
+    const calendarView: NamedView = {
+      ...namedView('view_calendar', '日历视图'),
+      config: {
+        ...namedView('view_calendar', '日历视图').config,
+        viewType: 'calendar',
+        calendar: { dateFieldId: 'fld_due' }
+      }
+    }
+    const { wrapper } = mountViewTabs({
+      views: [gridView, calendarView],
+      activeViewId: 'view_grid'
+    })
+    const groups = wrapper.findAll('.view-tab-group')
+    expect(groups[1]?.find('.view-type-icon').exists()).toBe(false)
+    expect(groups[2]?.find('.view-type-icon').exists()).toBe(true)
+    expect(groups[2]?.find('.view-type-icon').attributes('title')).toBe('日历视图')
+    expect(groups[2]?.find('.calendar-view-icon').exists()).toBe(true)
+    expect(groups[2]?.text()).toContain('日历视图')
+  })
+})

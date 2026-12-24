@@ -177,10 +177,13 @@ export function isColumnSummaryOpSupported(
 /** Payload cap shared by the table engine and the MCP schema for `NamedViewConfig.fieldOrder`. */
 export const MAX_NAMED_VIEW_FIELD_ORDER = 500
 
-export const NAMED_VIEW_TYPES = ['grid', 'kanban'] as const
+export const NAMED_VIEW_TYPES = ['grid', 'kanban', 'calendar'] as const
 export type NamedViewType = (typeof NAMED_VIEW_TYPES)[number]
 
 export const MAX_KANBAN_CARD_FIELDS = 8
+
+export const CALENDAR_WEEK_STARTS = [0, 1] as const
+export type CalendarWeekStartsOn = (typeof CALENDAR_WEEK_STARTS)[number]
 
 export interface KanbanViewConfig {
   /** `single_select` field whose options define board columns. */
@@ -189,6 +192,15 @@ export interface KanbanViewConfig {
   cardFieldIds?: string[]
   /** Hide columns that currently contain zero matching cards. */
   hideEmptyColumns?: boolean
+}
+
+export interface CalendarViewConfig {
+  /** `date` or `datetime` field placing records on day cells. */
+  dateFieldId: string
+  /** Optional `single_select` field used to color-code event chips. */
+  colorFieldId?: string
+  /** First day of week: 1 = Monday (default), 0 = Sunday. */
+  weekStartsOn?: CalendarWeekStartsOn
 }
 
 export interface NamedViewConfig {
@@ -211,6 +223,8 @@ export interface NamedViewConfig {
   viewType?: NamedViewType
   /** Kanban-only configuration; omitted for grid views. */
   kanban?: KanbanViewConfig
+  /** Calendar-only configuration; omitted for grid and kanban views. */
+  calendar?: CalendarViewConfig
 }
 
 export interface NamedView {

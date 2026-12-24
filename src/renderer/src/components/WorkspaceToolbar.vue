@@ -2,6 +2,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import {
   MAX_KANBAN_CARD_FIELDS,
+  type CalendarViewConfig,
+  type CalendarWeekStartsOn,
   type CatalogField,
   type KanbanViewConfig,
   type NamedViewType
@@ -12,6 +14,7 @@ import type {
   QuerySortSpec
 } from '@shared/query-dsl/query-dsl-types'
 import { isGroupableField, pickDefaultGroupField } from '../query/group-field-strategy'
+import { isCalendarDateField } from '../query/calendar-view-model'
 import FilterBuilderPopover from './FilterBuilderPopover.vue'
 import SortBuilderPopover from './SortBuilderPopover.vue'
 
@@ -26,10 +29,12 @@ const props = withDefaults(
     loading: boolean
     viewType?: NamedViewType
     kanbanConfig?: KanbanViewConfig | null
+    calendarConfig?: CalendarViewConfig | null
   }>(),
   {
     viewType: 'grid',
-    kanbanConfig: null
+    kanbanConfig: null,
+    calendarConfig: null
   }
 )
 
@@ -45,12 +50,16 @@ const emit = defineEmits<{
   'set-kanban-group-field': [fieldId: string]
   'toggle-kanban-card-field': [fieldId: string]
   'set-kanban-hide-empty-columns': [hide: boolean]
+  'set-calendar-date-field': [fieldId: string]
+  'set-calendar-color-field': [fieldId: string | null]
+  'set-calendar-week-starts-on': [weekStartsOn: CalendarWeekStartsOn]
   refresh: []
 }>()
 
 const groupVisible = ref(false)
 const fieldsVisible = ref(false)
 const kanbanSettingsVisible = ref(false)
+const calendarSettingsVisible = ref(false)
 const localSearch = ref(props.searchKeyword)
 const fieldSearch = ref('')
 const draggedFieldId = ref<string | null>(null)
@@ -340,6 +349,33 @@ const kanbanCardCandidateFields = computed(() =>
 
 const kanbanHideEmptyColumns = computed(() => props.kanbanConfig?.hideEmptyColumns === true)
 
+const calendarDateFields = computed(() =>
+  props.fields.filter((field) => isCalendarDateField(field))
+)
+
+const calendarDateFieldId = computed(() => props.calendarConfig?.dateFieldId ?? '')
+
+const calendarColorFieldId = computed(() => props.calendarConfig?.colorFieldId ?? '')
+
+const calendarWeekStartsOn = computed<CalendarWeekStartsOn>(() =>
+  props.calendarConfig?.weekStartsOn === 0 ? 0 : 1
+)
+
+const calendarDateFieldOptions = computed(() =>
+  calendarDateFields.value.map((field) => ({
+    label: field.displayName,
+    value: field.fieldId
+  }))
+)
+
+const calendarColorFieldOptions = computed(() => [
+  { label: '无配色', value: '' },
+  ...singleSelectFields.value.map((field) => ({
+    label: field.displayName,
+    value: field.fieldId
+  }))
+])
+
 function setViewType(nextType: NamedViewType): void {
   if (props.viewType !== nextType) {
     emit('update:viewType', nextType)
@@ -364,6 +400,26 @@ function toggleKanbanCardField(field: CatalogField): void {
 function changeKanbanHideEmptyColumns(event: Event): void {
   const target = event.target as HTMLInputElement | null
   emit('set-kanban-hide-empty-columns', target?.checked === true)
+}
+
+function changeCalendarDateField(value: unknown): void {
+  const fieldId = String(value ?? '')
+  if (fieldId && fieldId !== calendarDateFieldId.value) {
+    emit('set-calendar-date-field', fieldId)
+  }
+}
+
+function changeCalendarColorField(value: unknown): void {
+  const fieldId = String(value ?? '')
+  if (fieldId !== calendarColorFieldId.value) {
+    emit('set-calendar-color-field', fieldId || null)
+  }
+}
+
+function setCalendarWeekStartsOn(value: CalendarWeekStartsOn): void {
+  if (value !== calendarWeekStartsOn.value) {
+    emit('set-calendar-week-starts-on', value)
+  }
 }
 
 watch(
@@ -430,6 +486,17 @@ watch(fieldsVisible, (open) => {
       >
         看板
       </button>
+      <button
+        type="button"
+        role="radio"
+        class="view-type-option"
+        :class="{ active: viewType === 'calendar' }"
+        :aria-checked="viewType === 'calendar'"
+        data-view-type="calendar"
+        @click="setViewType('calendar')"
+      >
+        日历
+      </button>
     </div>
     <span class="ghost-divider" aria-hidden="true" />
     <FilterBuilderPopover
@@ -444,7 +511,7 @@ watch(fieldsVisible, (open) => {
     />
 
     <a-popover
-      v-if="viewType !== 'kanban'"
+      v-if="viewType === 'grid'"
       v-model:popup-visible="groupVisible"
       trigger="click"
       position="bl"
@@ -540,7 +607,7 @@ watch(fieldsVisible, (open) => {
     </a-popover>
 
     <a-popover
-      v-if="viewType !== 'kanban'"
+      v-if="viewType === 'grid'"
       v-model:popup-visible="fieldsVisible"
       trigger="click"
       position="bl"
@@ -744,6 +811,79 @@ watch(fieldsVisible, (open) => {
               />
               <span class="field-toggle-name">隐藏空列</span>
             </label>
+          </div>
+        </div>
+      </template>
+    </a-popover>
+
+    <a-popover
+      v-if="viewType === 'calendar'"
+      v-model:popup-visible="calendarSettingsVisible"
+      trigger="click"
+      position="bl"
+      :content-style="{ padding: '0' }"
+    >
+      <button
+        type="button"
+        class="ghost-tool"
+        :class="{ active: calendarColorFieldId !== '' || calendarWeekStartsOn === 0 }"
+        aria-label="日历设置"
+      >
+        日历设置
+      </button>
+      <template #content>
+        <div class="jt-popover-panel calendar-settings-panel">
+          <header class="jt-popover-header">
+            <strong class="jt-popover-title">日历设置</strong>
+          </header>
+          <div class="calendar-settings-section">
+            <span class="kanban-settings-label">日期字段</span>
+            <p v-if="calendarDateFields.length === 0" class="jt-popover-empty">
+              当前数据表没有日期或日期时间字段，请先新建一个日期字段。
+            </p>
+            <a-select
+              v-else
+              :model-value="calendarDateFieldId"
+              size="mini"
+              :options="calendarDateFieldOptions"
+              class="calendar-date-select"
+              aria-label="日历日期字段"
+              @change="changeCalendarDateField"
+            />
+          </div>
+          <div class="calendar-settings-section">
+            <span class="kanban-settings-label">配色字段</span>
+            <a-select
+              :model-value="calendarColorFieldId"
+              size="mini"
+              :options="calendarColorFieldOptions"
+              class="calendar-color-select"
+              aria-label="日历配色字段"
+              @change="changeCalendarColorField"
+            />
+          </div>
+          <div class="calendar-settings-section">
+            <span class="kanban-settings-label">每周起始日</span>
+            <div class="jt-segment" role="group" aria-label="每周起始日">
+              <button
+                type="button"
+                class="jt-segment-button calendar-week-start-button"
+                :class="{ active: calendarWeekStartsOn === 1 }"
+                :aria-pressed="calendarWeekStartsOn === 1"
+                @click="setCalendarWeekStartsOn(1)"
+              >
+                周一
+              </button>
+              <button
+                type="button"
+                class="jt-segment-button calendar-week-start-button"
+                :class="{ active: calendarWeekStartsOn === 0 }"
+                :aria-pressed="calendarWeekStartsOn === 0"
+                @click="setCalendarWeekStartsOn(0)"
+              >
+                周日
+              </button>
+            </div>
           </div>
         </div>
       </template>
@@ -1056,18 +1196,21 @@ watch(fieldsVisible, (open) => {
   box-shadow: var(--jt-focus-ring);
 }
 
-.kanban-settings-panel {
+.kanban-settings-panel,
+.calendar-settings-panel {
   width: 340px;
 }
 
-.kanban-settings-section {
+.kanban-settings-section,
+.calendar-settings-section {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px;
 }
 
-.kanban-settings-section + .kanban-settings-section {
+.kanban-settings-section + .kanban-settings-section,
+.calendar-settings-section + .calendar-settings-section {
   border-top: 1px solid var(--border);
 }
 
@@ -1084,6 +1227,11 @@ watch(fieldsVisible, (open) => {
 }
 
 .kanban-group-select {
+  width: 100%;
+}
+
+.calendar-date-select,
+.calendar-color-select {
   width: 100%;
 }
 

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import type {
+  CalendarViewConfig,
   CatalogField,
   FieldDefinition,
   FieldType,
@@ -146,6 +147,7 @@ function mountToolbar(
     fields: CatalogField[]
     viewType: NamedViewType
     kanbanConfig: KanbanViewConfig | null
+    calendarConfig: CalendarViewConfig | null
   }> = {},
   listeners: Record<string, unknown> = {}
 ) {
@@ -161,7 +163,8 @@ function mountToolbar(
       hiddenFieldIds: overrides.hiddenFieldIds ?? [],
       loading: false,
       viewType: overrides.viewType ?? 'grid',
-      kanbanConfig: overrides.kanbanConfig ?? null
+      kanbanConfig: overrides.kanbanConfig ?? null,
+      calendarConfig: overrides.calendarConfig ?? null
     },
     global: {
       components: {
@@ -489,15 +492,19 @@ describe('WorkspaceToolbar view type switcher and Kanban settings', () => {
     const group = wrapper.find('[role="radiogroup"]')
     expect(group.exists()).toBe(true)
     const options = group.findAll('[role="radio"]')
-    expect(options.map((option) => option.text())).toEqual(['表格', '看板'])
+    expect(options.map((option) => option.text())).toEqual(['表格', '看板', '日历'])
     expect(options[0]?.attributes('aria-checked')).toBe('true')
     expect(options[1]?.attributes('aria-checked')).toBe('false')
+    expect(options[2]?.attributes('aria-checked')).toBe('false')
 
     await options[1]?.trigger('click')
     expect(updateViewType).toHaveBeenCalledWith('kanban')
 
     await options[0]?.trigger('click')
     expect(updateViewType).toHaveBeenCalledTimes(1)
+
+    await options[2]?.trigger('click')
+    expect(updateViewType).toHaveBeenLastCalledWith('calendar')
     wrapper.unmount()
   })
 
@@ -587,5 +594,93 @@ describe('WorkspaceToolbar view type switcher and Kanban settings', () => {
     await firstRow?.find('input[type="checkbox"]').trigger('change')
     expect(toggleCardField).toHaveBeenCalledWith(candidateFields[0]!.fieldId)
     wrapper.unmount()
+  })
+
+  it('hides grid and Kanban controls in Calendar mode and exposes calendar settings', async () => {
+    const setDateField = vi.fn()
+    const setColorField = vi.fn()
+    const setWeekStarts = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: [nameField, roleField, noteField, createdField],
+        viewType: 'calendar',
+        calendarConfig: {
+          dateFieldId: createdField.fieldId,
+          colorFieldId: roleField.fieldId,
+          weekStartsOn: 1
+        }
+      },
+      {
+        onSetCalendarDateField: setDateField,
+        onSetCalendarColorField: setColorField,
+        onSetCalendarWeekStartsOn: setWeekStarts
+      }
+    )
+    const buttonTexts = wrapper.findAll('button').map((button) => button.text())
+    expect(buttonTexts.some((text) => text.includes('分组'))).toBe(false)
+    expect(buttonTexts.some((text) => text === '字段')).toBe(false)
+    expect(buttonTexts.some((text) => text.includes('看板设置'))).toBe(false)
+    expect(buttonTexts.some((text) => text.includes('日历设置'))).toBe(true)
+
+    const panel = wrapper.find('.calendar-settings-panel')
+    expect(panel.exists()).toBe(true)
+    const dateSelect = panel.find('.calendar-date-select')
+    const dateOptionValues = dateSelect
+      .findAll('option')
+      .map((option) => option.element.value)
+    expect(dateOptionValues).toEqual([createdField.fieldId])
+    await dateSelect.setValue(createdField.fieldId)
+
+    const colorSelect = panel.find('.calendar-color-select')
+    const colorOptions = colorSelect
+      .findAll('option')
+      .map((option) => ({ label: option.text(), value: option.element.value }))
+    expect(colorOptions).toEqual([
+      { label: '无配色', value: '' },
+      { label: roleField.displayName, value: roleField.fieldId }
+    ])
+    await colorSelect.setValue('')
+    expect(setColorField).toHaveBeenLastCalledWith(null)
+    await wrapper.setProps({
+      calendarConfig: {
+        dateFieldId: createdField.fieldId,
+        weekStartsOn: 1
+      }
+    })
+    await colorSelect.setValue(roleField.fieldId)
+    expect(setColorField).toHaveBeenLastCalledWith(roleField.fieldId)
+
+    const weekButtons = panel.findAll('.calendar-week-start-button')
+    expect(weekButtons.map((button) => button.text())).toEqual(['周一', '周日'])
+    expect(weekButtons[0]?.classes()).toContain('active')
+    await weekButtons[1]?.trigger('click')
+    expect(setWeekStarts).toHaveBeenCalledWith(0)
+    wrapper.unmount()
+  })
+
+  it('emits calendar date field changes and handles missing date fields', async () => {
+    const setDateField = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: [nameField, createdField],
+        viewType: 'calendar',
+        calendarConfig: { dateFieldId: 'fld_deleted' }
+      },
+      { onSetCalendarDateField: setDateField }
+    )
+    const dateSelect = wrapper.find('.calendar-date-select')
+    await dateSelect.setValue(createdField.fieldId)
+    expect(setDateField).toHaveBeenCalledWith(createdField.fieldId)
+    wrapper.unmount()
+
+    const emptyWrapper = mountToolbar({
+      fields: [nameField, noteField],
+      viewType: 'calendar',
+      calendarConfig: null
+    })
+    expect(emptyWrapper.find('.calendar-settings-panel .jt-popover-empty').text()).toContain(
+      '没有日期'
+    )
+    emptyWrapper.unmount()
   })
 })

@@ -861,3 +861,222 @@ describe('Kanban view config build/reconcile/dirty', () => {
     )
   })
 })
+
+describe('Calendar view config build/reconcile/dirty', () => {
+  const dateField: CatalogField = {
+    ...viewField('fld_due', '截止日期', 2),
+    fieldType: 'date',
+    definition: { type: 'date', config: {}, nullable: true, defaultValue: null }
+  }
+  const meetingField: CatalogField = {
+    ...viewField('fld_meeting', '会议时间', 3),
+    fieldType: 'datetime',
+    definition: { type: 'datetime', config: {}, nullable: true, defaultValue: null }
+  }
+  const calendarFields = [titleField, statusField, dateField, meetingField]
+
+  it('emits calendar viewType/calendar only when the date field is valid and normalizes defaults', () => {
+    const gridWithCalendar = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'grid',
+        calendar: { dateFieldId: dateField.fieldId, colorFieldId: statusField.fieldId }
+      }),
+      calendarFields
+    )
+    expect(gridWithCalendar).not.toHaveProperty('viewType')
+    expect(gridWithCalendar).not.toHaveProperty('calendar')
+
+    const defaultMonday = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: dateField.fieldId,
+          colorFieldId: statusField.fieldId,
+          weekStartsOn: 1
+        }
+      }),
+      calendarFields
+    )
+    expect(defaultMonday.viewType).toBe('calendar')
+    expect(defaultMonday.calendar).toEqual({
+      dateFieldId: dateField.fieldId,
+      colorFieldId: statusField.fieldId
+    })
+    expect(defaultMonday.calendar).not.toHaveProperty('weekStartsOn')
+
+    const sundayWithInvalidColor = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: meetingField.fieldId,
+          colorFieldId: titleField.fieldId,
+          weekStartsOn: 0
+        }
+      }),
+      calendarFields
+    )
+    expect(sundayWithInvalidColor.calendar).toEqual({
+      dateFieldId: meetingField.fieldId,
+      weekStartsOn: 0
+    })
+
+    const invalidDate = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'calendar',
+        calendar: { dateFieldId: titleField.fieldId }
+      }),
+      calendarFields
+    )
+    expect(invalidDate).not.toHaveProperty('viewType')
+    expect(invalidDate).not.toHaveProperty('calendar')
+  })
+
+  it('falls back to the next date/datetime field or grid with recoverable notices', () => {
+    const fallback = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: 'fld_deleted',
+          colorFieldId: 'fld_deleted_color',
+          weekStartsOn: 0
+        }
+      },
+      calendarFields
+    )
+    expect(fallback.config.viewType).toBe('calendar')
+    expect(fallback.config.calendar).toEqual({
+      dateFieldId: dateField.fieldId,
+      weekStartsOn: 0
+    })
+    expect(fallback.calendarFallbackNotice).toContain(dateField.displayName)
+
+    const nonDateField = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'calendar',
+        calendar: { dateFieldId: titleField.fieldId }
+      },
+      calendarFields
+    )
+    expect(nonDateField.config.calendar?.dateFieldId).toBe(dateField.fieldId)
+    expect(nonDateField.calendarFallbackNotice).toBeTruthy()
+
+    const downgraded = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'calendar',
+        calendar: { dateFieldId: dateField.fieldId, colorFieldId: statusField.fieldId }
+      },
+      [titleField, statusField]
+    )
+    expect(downgraded.config).not.toHaveProperty('viewType')
+    expect(downgraded.config).not.toHaveProperty('calendar')
+    expect(downgraded.calendarFallbackNotice).toContain('表格视图')
+  })
+
+  it('silently drops a deleted or non-single_select color field without a fallback notice', () => {
+    const reconciled = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: dateField.fieldId,
+          colorFieldId: titleField.fieldId
+        }
+      },
+      calendarFields
+    )
+    expect(reconciled.config.calendar).toEqual({ dateFieldId: dateField.fieldId })
+    expect(reconciled.calendarFallbackNotice).toBeUndefined()
+  })
+
+  it('treats weekStartsOn: 1 as equal to omitted and flags real calendar setting changes', () => {
+    const savedDefault: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {},
+      viewType: 'calendar',
+      calendar: { dateFieldId: dateField.fieldId, colorFieldId: statusField.fieldId }
+    }
+    const savedExplicitMonday: NamedViewConfig = {
+      ...savedDefault,
+      calendar: {
+        dateFieldId: dateField.fieldId,
+        colorFieldId: statusField.fieldId,
+        weekStartsOn: 1
+      }
+    }
+    const currentExplicitMonday = workingState({
+      viewType: 'calendar',
+      calendar: {
+        dateFieldId: dateField.fieldId,
+        colorFieldId: statusField.fieldId,
+        weekStartsOn: 1
+      }
+    })
+    expect(isNamedViewConfigDirty(savedDefault, currentExplicitMonday, calendarFields)).toBe(
+      false
+    )
+    expect(
+      isNamedViewConfigDirty(
+        savedExplicitMonday,
+        workingState({
+          viewType: 'calendar',
+          calendar: { dateFieldId: dateField.fieldId, colorFieldId: statusField.fieldId }
+        }),
+        calendarFields
+      )
+    ).toBe(false)
+    expect(isNamedViewConfigDirty(savedDefault, currentExplicitMonday, calendarFields)).toBe(
+      false
+    )
+    expect(
+      isNamedViewConfigDirty(
+        savedDefault,
+        workingState({
+          viewType: 'calendar',
+          calendar: {
+            dateFieldId: dateField.fieldId,
+            colorFieldId: statusField.fieldId,
+            weekStartsOn: 0
+          }
+        }),
+        calendarFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        savedDefault,
+        workingState({
+          viewType: 'calendar',
+          calendar: { dateFieldId: meetingField.fieldId, colorFieldId: statusField.fieldId }
+        }),
+        calendarFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        savedDefault,
+        workingState({
+          viewType: 'calendar',
+          calendar: { dateFieldId: dateField.fieldId }
+        }),
+        calendarFields
+      )
+    ).toBe(true)
+  })
+})

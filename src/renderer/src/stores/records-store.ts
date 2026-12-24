@@ -2,6 +2,8 @@ import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import {
   MAX_KANBAN_CARD_FIELDS,
+  type CalendarViewConfig,
+  type CalendarWeekStartsOn,
   type CatalogField,
   type ColumnSummaryOp,
   type KanbanViewConfig,
@@ -41,9 +43,18 @@ import {
   type NamedViewWorkingState
 } from '../query/named-view-config-diff'
 import { resolveKanbanTitleField } from '../query/kanban-board-model'
+import {
+  buildCalendarMonthGrid,
+  buildCalendarWindowFilter,
+  formatLocalYmd,
+  isCalendarDateField,
+  mergeCalendarWindowFilterWithMeta
+} from '../query/calendar-view-model'
 import { useWorkspaceStore } from './workspace-store'
 
 export const MAX_UNDO_ENTRIES = 20
+const CALENDAR_WINDOW_BLOCKED_REASON =
+  '当前筛选条件过于复杂，无法在日历视图中按月精准筛选（匹配记录超过 500 条）；请精简筛选条件或切换回表格视图。'
 
 export type BatchFieldPatch =
   | { mode: 'set'; value: unknown }
@@ -91,6 +102,12 @@ export const useRecordsStore = defineStore('records', () => {
   const frozenColumns = ref<0 | 1>(0)
   const viewType = ref<NamedViewType>('grid')
   const kanbanConfig = ref<KanbanViewConfig | null>(null)
+  const calendarConfig = ref<CalendarViewConfig | null>(null)
+  const initialCalendarDate = new Date()
+  const calendarYear = ref(initialCalendarDate.getFullYear())
+  const calendarMonth = ref(initialCalendarDate.getMonth())
+  const calendarWindowTruncated = ref(false)
+  const calendarWindowBlockedReason = ref<string | null>(null)
   const undoStack = ref<UndoStackEntry[]>([])
   const undoing = ref(false)
   const staleResponseDetected = ref(false)
@@ -122,6 +139,7 @@ export const useRecordsStore = defineStore('records', () => {
   let initializedTableKey: string | null = null
   let recordsRequestSeq = 0
   let viewsRequestSeq = 0
+  let pendingCalendarWindowApplied = true
   // One token per loadForActiveTable() run: a stale run must never apply a view or query.
   let loadGeneration = 0
   // A view save completing late must not reselect the view the user navigated away from.
@@ -208,6 +226,63 @@ export const useRecordsStore = defineStore('records', () => {
     }
   }
 
+  function normalizeCalendarConfig(config: CalendarViewConfig): CalendarViewConfig {
+    return {
+      dateFieldId: config.dateFieldId,
+      ...(config.colorFieldId !== undefined ? { colorFieldId: config.colorFieldId } : {}),
+      ...(config.weekStartsOn === 0 || config.weekStartsOn === 1
+        ? { weekStartsOn: config.weekStartsOn }
+        : {})
+    }
+  }
+
+  function resetCalendarMonthToToday(): void {
+    const today = new Date()
+    calendarYear.value = today.getFullYear()
+    calendarMonth.value = today.getMonth()
+  }
+
+  function resetCalendarWindowStatus(): void {
+    calendarWindowTruncated.value = false
+    calendarWindowBlockedReason.value = null
+  }
+
+  function activeCalendarDateField(): CatalogField | null {
+    if (viewType.value !== 'calendar') {
+      return null
+    }
+    const dateFieldId = calendarConfig.value?.dateFieldId
+    if (!dateFieldId) {
+      return null
+    }
+    const field = workspace.fields.find((candidate) => candidate.fieldId === dateFieldId)
+    return field && isCalendarDateField(field) ? field : null
+  }
+
+  function activeCalendarColorField(): CatalogField | null {
+    if (viewType.value !== 'calendar') {
+      return null
+    }
+    const colorFieldId = calendarConfig.value?.colorFieldId
+    if (!colorFieldId) {
+      return null
+    }
+    const field = workspace.fields.find((candidate) => candidate.fieldId === colorFieldId)
+    return field && field.fieldType === 'single_select' ? field : null
+  }
+
+  function calendarTouchedByFieldIds(fieldIds: readonly string[]): boolean {
+    if (viewType.value !== 'calendar' || fieldIds.length === 0) {
+      return false
+    }
+    const dateField = activeCalendarDateField()
+    if (dateField && fieldIds.includes(dateField.fieldId)) {
+      return true
+    }
+    const colorField = activeCalendarColorField()
+    return colorField !== null && fieldIds.includes(colorField.fieldId)
+  }
+
   function defaultKanbanCardFieldIds(
     fields: readonly CatalogField[],
     groupFieldId: string
@@ -270,6 +345,7 @@ export const useRecordsStore = defineStore('records', () => {
     const invalidFilterFieldIds = findInvalidFilterFieldIds(filter.value, [...fields])
     if (invalidFilterFieldIds.length > 0) {
       filter.value = { kind: 'matchAll' }
+      resetCalendarWindowStatus()
       changed = true
       appendViewNotice(
         `筛选条件引用了已删除字段（${invalidFilterFieldIds.join('、')}），已临时显示全部记录；请更新或还原筛选条件。`
@@ -326,6 +402,64 @@ export const useRecordsStore = defineStore('records', () => {
       changed = true
     }
 
+    if (viewType.value === 'calendar') {
+      const dateFields = fields.filter((field) => isCalendarDateField(field))
+      const current = calendarConfig.value
+      if (!current) {
+        const firstDateField = dateFields[0]
+        if (firstDateField) {
+          calendarConfig.value = { dateFieldId: firstDateField.fieldId }
+          return true
+        }
+        // An explicitly empty calendar stays on the calendar to show its create-field guidance.
+        return changed
+      }
+      const dateField = fields.find(
+        (field) => field.fieldId === current.dateFieldId && isCalendarDateField(field)
+      )
+      if (!dateField) {
+        const fallbackField = dateFields[0]
+        if (fallbackField) {
+          const colorField = current.colorFieldId
+            ? fields.find(
+                (field) =>
+                  field.fieldId === current.colorFieldId && field.fieldType === 'single_select'
+              )
+            : undefined
+          calendarConfig.value = {
+            dateFieldId: fallbackField.fieldId,
+            ...(colorField ? { colorFieldId: colorField.fieldId } : {}),
+            ...(current.weekStartsOn !== undefined
+              ? { weekStartsOn: current.weekStartsOn }
+              : {})
+          }
+          appendViewNotice(
+            `原日历日期字段已删除或不再是日期字段，已自动切换为「${fallbackField.displayName}」。`
+          )
+          return true
+        }
+        viewType.value = 'grid'
+        calendarConfig.value = null
+        appendViewNotice('当前数据表已没有日期或日期时间字段，日历视图已安全降级为表格视图。')
+        return true
+      }
+      if (current.colorFieldId) {
+        const colorField = fields.find(
+          (field) => field.fieldId === current.colorFieldId
+        )
+        if (!colorField || colorField.fieldType !== 'single_select') {
+          const nextConfig: CalendarViewConfig = {
+            dateFieldId: current.dateFieldId,
+            ...(current.weekStartsOn !== undefined
+              ? { weekStartsOn: current.weekStartsOn }
+              : {})
+          }
+          calendarConfig.value = nextConfig
+          return true
+        }
+      }
+      return changed
+    }
     if (viewType.value !== 'kanban') {
       return changed
     }
@@ -412,7 +546,8 @@ export const useRecordsStore = defineStore('records', () => {
       fieldOrder: fieldOrder.value,
       frozenColumns: frozenColumns.value,
       viewType: viewType.value,
-      kanban: kanbanConfig.value
+      kanban: kanbanConfig.value,
+      calendar: calendarConfig.value
     }
   }
 
@@ -432,6 +567,7 @@ export const useRecordsStore = defineStore('records', () => {
   function applyViewConfig(view: NamedView): void {
     const reconciled = reconcileNamedViewConfig(view.config, workspace.fields)
     const invalidFilterFieldIds = reconciled.invalidFilterFieldIds
+    resetCalendarWindowStatus()
     viewSelectionSeq += 1
     fieldOrderEditSeq += 1
     activeViewId.value = view.viewId
@@ -447,9 +583,23 @@ export const useRecordsStore = defineStore('records', () => {
       : {}
     frozenColumns.value = reconciled.config.frozenColumns === 1 ? 1 : 0
     const reconciledKanban = reconciled.config.kanban
-    viewType.value =
-      reconciled.config.viewType === 'kanban' && reconciledKanban ? 'kanban' : 'grid'
+    const reconciledCalendar = reconciled.config.calendar
+    const nextViewType: NamedViewType =
+      reconciled.config.viewType === 'kanban' && reconciledKanban
+        ? 'kanban'
+        : reconciled.config.viewType === 'calendar' && reconciledCalendar
+          ? 'calendar'
+          : 'grid'
+    const wasCalendar = viewType.value === 'calendar'
+    viewType.value = nextViewType
     kanbanConfig.value = reconciledKanban ? normalizeKanbanConfig(reconciledKanban) : null
+    calendarConfig.value =
+      nextViewType === 'calendar' && reconciledCalendar
+        ? normalizeCalendarConfig(reconciledCalendar)
+        : null
+    if (nextViewType === 'calendar' && !wasCalendar) {
+      resetCalendarMonthToToday()
+    }
     offset.value = 0
     const notices: string[] = []
     if (invalidFilterFieldIds.length > 0) {
@@ -459,6 +609,9 @@ export const useRecordsStore = defineStore('records', () => {
     }
     if (reconciled.kanbanFallbackNotice) {
       notices.push(reconciled.kanbanFallbackNotice)
+    }
+    if (reconciled.calendarFallbackNotice) {
+      notices.push(reconciled.calendarFallbackNotice)
     }
     viewNotice.value = notices.length > 0 ? notices.join(' ') : null
   }
@@ -482,6 +635,9 @@ export const useRecordsStore = defineStore('records', () => {
     frozenColumns.value = 0
     viewType.value = 'grid'
     kanbanConfig.value = null
+    calendarConfig.value = null
+    resetCalendarMonthToToday()
+    resetCalendarWindowStatus()
     undoStack.value = []
     offset.value = 0
     activeViewId.value = null
@@ -572,6 +728,7 @@ export const useRecordsStore = defineStore('records', () => {
   }
 
   function requestForPage(): RecordQueryRequest {
+    pendingCalendarWindowApplied = true
     const relationExpands = workspace.fields
       .filter((field) => field.fieldType === 'relation')
       .map((field) => ({ fieldId: field.fieldId }))
@@ -591,6 +748,39 @@ export const useRecordsStore = defineStore('records', () => {
         expands: relationExpands.length > 0 ? relationExpands : undefined,
         limit: limit.value,
         offset: offset.value
+      }
+    }
+    if (viewType.value === 'calendar') {
+      const dateField = activeCalendarDateField()
+      let calendarFilter = filter.value
+      if (dateField) {
+        const today = new Date()
+        const todayYmd = formatLocalYmd(
+          today.getFullYear(),
+          today.getMonth(),
+          today.getDate()
+        )
+        const grid = buildCalendarMonthGrid(
+          calendarYear.value,
+          calendarMonth.value,
+          calendarConfig.value?.weekStartsOn ?? 1,
+          todayYmd
+        )
+        const merged = mergeCalendarWindowFilterWithMeta(
+          filter.value,
+          buildCalendarWindowFilter(dateField, grid.rangeStartYmd, grid.rangeEndYmd)
+        )
+        calendarFilter = merged.filter
+        pendingCalendarWindowApplied = merged.windowApplied
+      }
+      return {
+        filter: calendarFilter,
+        searchKeyword: searchKeyword.value.trim() || undefined,
+        sorts: liveSorts,
+        expands: relationExpands.length > 0 ? relationExpands : undefined,
+        // The calendar always asks for one full 42-day window without mutating grid pagination.
+        limit: QUERY_DSL_LIMITS.maxPageSize,
+        offset: 0
       }
     }
     const summaries = summariesForRequest()
@@ -643,6 +833,7 @@ export const useRecordsStore = defineStore('records', () => {
       offset.value = 0
       groupBuckets.value = []
       summaryResults.value = {}
+      resetCalendarWindowStatus()
       loading.value = false
       return
     }
@@ -650,6 +841,8 @@ export const useRecordsStore = defineStore('records', () => {
     const tableId = workspace.activeTableId
     reconcileActiveQueryWithSchema(workspace.fields)
     const query = requestForPage()
+    const calendarRequest = viewType.value === 'calendar'
+    const calendarWindowApplied = pendingCalendarWindowApplied
     if (!silent) {
       loading.value = true
       clearError()
@@ -663,15 +856,33 @@ export const useRecordsStore = defineStore('records', () => {
       ) {
         return
       }
-      records.value = reconcileRecords(records.value, response.records)
+      const calendarWindowBlocked =
+        calendarRequest && !calendarWindowApplied && response.hasMore === true
+      if (!calendarRequest) {
+        resetCalendarWindowStatus()
+      } else if (calendarWindowApplied) {
+        calendarWindowBlockedReason.value = null
+        calendarWindowTruncated.value = response.totalCount > response.records.length
+      } else if (calendarWindowBlocked) {
+        calendarWindowTruncated.value = false
+        calendarWindowBlockedReason.value = CALENDAR_WINDOW_BLOCKED_REASON
+      } else {
+        calendarWindowTruncated.value = false
+        calendarWindowBlockedReason.value = null
+      }
+      const visibleRecords = calendarWindowBlocked ? [] : response.records
+      records.value = reconcileRecords(records.value, visibleRecords)
       staleResponseDetected.value = false
       totalCount.value = response.totalCount
-      limit.value = response.limit
-      offset.value = response.offset
+      // Calendar windows always request limit=500/offset=0; keep the user's grid pagination intact.
+      if (!calendarRequest) {
+        limit.value = response.limit
+        offset.value = response.offset
+      }
       groupBuckets.value = response.groupBuckets ?? []
       summaryResults.value = response.summaries ?? {}
       selectedRecordIds.value = selectedRecordIds.value.filter((id) =>
-        response.records.some((record) => record.id === id)
+        visibleRecords.some((record) => record.id === id)
       )
     } catch (cause) {
       if (
@@ -822,18 +1033,21 @@ export const useRecordsStore = defineStore('records', () => {
 
   function setFilter(next: QueryFilterNode): void {
     invalidateRecordRequests()
+    resetCalendarWindowStatus()
     filter.value = next
     offset.value = 0
   }
 
   function setSearchKeyword(next: string): void {
     invalidateRecordRequests()
+    resetCalendarWindowStatus()
     searchKeyword.value = next
     offset.value = 0
   }
 
   function setSorts(next: QuerySortSpec[]): void {
     invalidateRecordRequests()
+    resetCalendarWindowStatus()
     sorts.value = next.slice(0, 5)
     offset.value = 0
   }
@@ -855,6 +1069,7 @@ export const useRecordsStore = defineStore('records', () => {
 
   function setGroups(next: QueryGroupSpec[]): void {
     invalidateRecordRequests()
+    resetCalendarWindowStatus()
     groups.value = next.slice(0, 3)
     offset.value = 0
   }
@@ -1088,11 +1303,13 @@ export const useRecordsStore = defineStore('records', () => {
   }
 
   async function setViewType(nextType: NamedViewType): Promise<void> {
+    const previousType = viewType.value
     if (viewType.value === nextType) {
-      if (nextType === 'grid' || activeKanbanGroupField()) {
+      if (nextType === 'grid' || activeKanbanGroupField() || activeCalendarDateField()) {
         return
       }
     }
+    resetCalendarWindowStatus()
     if (nextType === 'kanban') {
       const existingGroupId = kanbanConfig.value?.groupFieldId
       const existingGroupField = existingGroupId
@@ -1123,6 +1340,38 @@ export const useRecordsStore = defineStore('records', () => {
         } else {
           kanbanConfig.value = null
         }
+      }
+    }
+    if (nextType === 'calendar') {
+      const current = calendarConfig.value
+      const currentDateField = current
+        ? workspace.fields.find(
+            (field) => field.fieldId === current.dateFieldId && isCalendarDateField(field)
+          )
+        : undefined
+      const selectedDateField =
+        currentDateField ??
+        workspace.fields.find((field) => isCalendarDateField(field)) ??
+        null
+      if (selectedDateField) {
+        const colorField = current?.colorFieldId
+          ? workspace.fields.find(
+              (field) =>
+                field.fieldId === current.colorFieldId && field.fieldType === 'single_select'
+            )
+          : undefined
+        calendarConfig.value = normalizeCalendarConfig({
+          dateFieldId: selectedDateField.fieldId,
+          ...(colorField ? { colorFieldId: colorField.fieldId } : {}),
+          ...(current?.weekStartsOn !== undefined
+            ? { weekStartsOn: current.weekStartsOn }
+            : {})
+        })
+      } else {
+        calendarConfig.value = null
+      }
+      if (previousType !== 'calendar') {
+        resetCalendarMonthToToday()
       }
     }
     viewType.value = nextType
@@ -1197,6 +1446,106 @@ export const useRecordsStore = defineStore('records', () => {
       ...kanbanConfig.value,
       hideEmptyColumns: hide === true
     }
+  }
+
+  async function setCalendarDateField(fieldId: string): Promise<void> {
+    const field = workspace.fields.find((candidate) => candidate.fieldId === fieldId)
+    if (!field || !isCalendarDateField(field)) {
+      return
+    }
+    const current = calendarConfig.value
+    const colorField = current?.colorFieldId
+      ? workspace.fields.find(
+          (candidate) =>
+            candidate.fieldId === current.colorFieldId &&
+            candidate.fieldType === 'single_select'
+        )
+      : undefined
+    calendarConfig.value = normalizeCalendarConfig({
+      dateFieldId: field.fieldId,
+      ...(colorField ? { colorFieldId: colorField.fieldId } : {}),
+      ...(current?.weekStartsOn !== undefined
+        ? { weekStartsOn: current.weekStartsOn }
+        : {})
+    })
+    resetCalendarWindowStatus()
+    if (viewType.value === 'calendar') {
+      await loadRecords()
+    }
+  }
+
+  function setCalendarColorField(fieldId: string | null): void {
+    const current = calendarConfig.value
+    if (!current) {
+      return
+    }
+    if (fieldId === null) {
+      calendarConfig.value = normalizeCalendarConfig({
+        dateFieldId: current.dateFieldId,
+        ...(current.weekStartsOn !== undefined
+          ? { weekStartsOn: current.weekStartsOn }
+          : {})
+      })
+      return
+    }
+    const field = workspace.fields.find((candidate) => candidate.fieldId === fieldId)
+    if (!field || field.fieldType !== 'single_select') {
+      return
+    }
+    calendarConfig.value = normalizeCalendarConfig({
+      ...current,
+      colorFieldId: field.fieldId
+    })
+  }
+
+  async function setCalendarWeekStartsOn(
+    weekStartsOn: CalendarWeekStartsOn
+  ): Promise<void> {
+    const current = calendarConfig.value
+    if (!current || (weekStartsOn !== 0 && weekStartsOn !== 1)) {
+      return
+    }
+    if ((current.weekStartsOn ?? 1) === weekStartsOn) {
+      return
+    }
+    calendarConfig.value = normalizeCalendarConfig({ ...current, weekStartsOn })
+    resetCalendarWindowStatus()
+    if (
+      viewType.value === 'calendar' &&
+      workspace.activeBaseId !== null &&
+      workspace.activeTableId !== null
+    ) {
+      invalidateRecordRequests()
+      await loadRecords()
+    }
+  }
+
+  async function setCalendarMonth(year: number, month: number): Promise<void> {
+    if (!Number.isFinite(year) || !Number.isFinite(month)) {
+      return
+    }
+    const normalized = new Date(Math.trunc(year), Math.trunc(month), 1)
+    calendarYear.value = normalized.getFullYear()
+    calendarMonth.value = normalized.getMonth()
+    resetCalendarWindowStatus()
+    await loadRecords()
+  }
+
+  async function shiftCalendarMonth(delta: number): Promise<void> {
+    if (!Number.isFinite(delta)) {
+      return
+    }
+    const next = new Date(
+      calendarYear.value,
+      calendarMonth.value + Math.trunc(delta),
+      1
+    )
+    await setCalendarMonth(next.getFullYear(), next.getMonth())
+  }
+
+  async function goToCalendarToday(): Promise<void> {
+    const today = new Date()
+    await setCalendarMonth(today.getFullYear(), today.getMonth())
   }
 
   function setError(message: string): void {
@@ -1320,6 +1669,7 @@ export const useRecordsStore = defineStore('records', () => {
       const kanbanGroupField = activeKanbanGroupField()
       const kanbanGroupTouched =
         kanbanGroupField !== null && Object.hasOwn(fields, kanbanGroupField.fieldId)
+      const calendarTouched = calendarTouchedByFieldIds(Object.keys(fields))
       const hasRelationLabels = Object.keys(current.expandedRelations ?? {}).length > 0
       const fallbackLabelFieldId = targetFields.find(
         (field) => field.fieldType !== 'relation' && field.fieldType !== 'attachment'
@@ -1338,6 +1688,7 @@ export const useRecordsStore = defineStore('records', () => {
       const shouldReload =
         hasActiveQuery ||
         kanbanGroupTouched ||
+        calendarTouched ||
         modifiedRelation ||
         selfRelationLabelTouched ||
         (relationFields.length > 0 && !hasRelationLabels)
@@ -1519,7 +1870,8 @@ export const useRecordsStore = defineStore('records', () => {
         Object.hasOwn(columnSummaries.value, fieldId) ||
         Object.keys(columnSummaries.value).length > 0
       const kanbanGroupTouched = activeKanbanGroupField()?.fieldId === fieldId
-      if (hasActiveQuery || summaryActive || kanbanGroupTouched) {
+      const calendarTouched = calendarTouchedByFieldIds([fieldId])
+      if (hasActiveQuery || summaryActive || kanbanGroupTouched || calendarTouched) {
         await loadRecords({ silent: true })
       }
       return true
@@ -1610,6 +1962,7 @@ export const useRecordsStore = defineStore('records', () => {
       const kanbanGroupField = activeKanbanGroupField()
       const kanbanGroupTouched =
         kanbanGroupField !== null && undoneFieldIds.includes(kanbanGroupField.fieldId)
+      const calendarTouched = calendarTouchedByFieldIds(undoneFieldIds)
       saving.value = true
       clearError()
       try {
@@ -1646,6 +1999,7 @@ export const useRecordsStore = defineStore('records', () => {
         const shouldReload =
           hasActiveQuery ||
           kanbanGroupTouched ||
+          calendarTouched ||
           modifiedRelation ||
           selfRelationLabelTouched ||
           (relationFields.length > 0 && !hasRelationLabels) ||
@@ -2192,6 +2546,11 @@ export const useRecordsStore = defineStore('records', () => {
     frozenColumns,
     viewType,
     kanbanConfig,
+    calendarConfig,
+    calendarYear,
+    calendarMonth,
+    calendarWindowTruncated,
+    calendarWindowBlockedReason,
     views,
     activeViewId,
     loading,
@@ -2248,6 +2607,12 @@ export const useRecordsStore = defineStore('records', () => {
     toggleKanbanCardField,
     setKanbanCardFields,
     setKanbanHideEmptyColumns,
+    setCalendarDateField,
+    setCalendarColorField,
+    setCalendarWeekStartsOn,
+    setCalendarMonth,
+    shiftCalendarMonth,
+    goToCalendarToday,
     setError,
     createRecord,
     updateRecordFields,

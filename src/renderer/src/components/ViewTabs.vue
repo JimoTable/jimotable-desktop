@@ -224,6 +224,14 @@ function handleViewMenu(view: NamedView, key: unknown): void {
         >
           ▦
         </span>
+        <span
+          v-else-if="view.config.viewType === 'calendar'"
+          class="view-type-icon calendar-view-icon"
+          title="日历视图"
+          aria-hidden="true"
+        >
+          ▤
+        </span>
         <span class="view-tab-name">{{ view.displayName }}</span>
         <span
           v-if="isActive(view) && activeViewDirty"

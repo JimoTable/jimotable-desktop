@@ -4592,3 +4592,639 @@ describe('records store transient notice reset', () => {
     expect(records.transientNoticeSeq).toBe(seqBefore)
   })
 })
+
+describe('records store Calendar view', () => {
+  const dueField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_due',
+    displayName: '截止日期',
+    fieldType: 'date',
+    ordinal: 2,
+    definition: { type: 'date', config: {}, nullable: true, defaultValue: null }
+  }
+  const meetingField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_meeting',
+    displayName: '会议时间',
+    fieldType: 'datetime',
+    ordinal: 3,
+    definition: { type: 'datetime', config: {}, nullable: true, defaultValue: null }
+  }
+  const calendarFields = [titleField, statusField, dueField, meetingField]
+
+  async function readyCalendar() {
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: calendarFields }
+    })
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  function lastQuery(): RecordQueryRequest | undefined {
+    return fakeApi.queryRecords.mock.calls.at(-1)?.[2] as RecordQueryRequest | undefined
+  }
+
+  function nearLimitFilter(): QueryFilterNode {
+    return {
+      kind: 'and',
+      children: Array.from({ length: 48 }, (_, index) => ({
+        kind: 'predicate' as const,
+        fieldId: titleField.fieldId,
+        operator: 'EQ' as const,
+        value: { type: 'STRING' as const, value: `value-${index}` }
+      }))
+    }
+  }
+
+  it('switches to Calendar with a default date field and isolated window query without mutating grid state', async () => {
+    const { records } = await readyCalendar()
+    records.setFilter({
+      kind: 'predicate',
+      fieldId: statusField.fieldId,
+      operator: 'EQ',
+      value: { type: 'STRING', value: 'todo' }
+    })
+    records.setGroups([{ fieldId: statusField.fieldId, direction: 'ASC' }])
+    records.setSorts([{ fieldId: titleField.fieldId, direction: 'DESC' }])
+    records.limit = 50
+    records.offset = 50
+    records.toggleRecordSelection(record.id)
+
+    await records.setViewType('calendar')
+    expect(records.viewType).toBe('calendar')
+    expect(records.calendarConfig).toEqual({ dateFieldId: dueField.fieldId })
+    expect(records.selectedRecordIds).toEqual([])
+    expect(records.groups).toEqual([{ fieldId: statusField.fieldId, direction: 'ASC' }])
+    expect(records.filter).toEqual({
+      kind: 'predicate',
+      fieldId: statusField.fieldId,
+      operator: 'EQ',
+      value: { type: 'STRING', value: 'todo' }
+    })
+
+    fakeApi.queryRecords.mockClear()
+    await records.setCalendarMonth(2026, 0)
+    const request = lastQuery()
+    expect(request).toMatchObject({
+      limit: QUERY_DSL_LIMITS.maxPageSize,
+      offset: 0,
+      sorts: [{ fieldId: titleField.fieldId, direction: 'DESC' }],
+      filter: {
+        kind: 'and',
+        children: [
+          {
+            kind: 'predicate',
+            fieldId: statusField.fieldId,
+            operator: 'EQ',
+            value: { type: 'STRING', value: 'todo' }
+          },
+          {
+            kind: 'predicate',
+            fieldId: dueField.fieldId,
+            operator: 'GTE',
+            value: { type: 'DATE', value: '2025-12-29' }
+          },
+          {
+            kind: 'predicate',
+            fieldId: dueField.fieldId,
+            operator: 'LTE',
+            value: { type: 'DATE', value: '2026-02-08' }
+          }
+        ]
+      }
+    })
+    expect(request).not.toHaveProperty('groups')
+    expect(request).not.toHaveProperty('summaries')
+    // The paginated grid state is never overwritten by the calendar window response.
+    expect(records.limit).toBe(50)
+    expect(records.offset).toBe(50)
+
+    await records.setCalendarWeekStartsOn(0)
+    fakeApi.queryRecords.mockClear()
+    await records.loadRecords()
+    expect(lastQuery()?.filter).toMatchObject({
+      kind: 'and',
+      children: [
+        expect.anything(),
+        {
+          kind: 'predicate',
+          operator: 'GTE',
+          value: { type: 'DATE', value: '2025-12-28' }
+        },
+        {
+          kind: 'predicate',
+          operator: 'LTE',
+          value: { type: 'DATE', value: '2026-02-07' }
+        }
+      ]
+    })
+
+    fakeApi.queryRecords.mockClear()
+    await records.setCalendarDateField(meetingField.fieldId)
+    expect(records.calendarConfig?.dateFieldId).toBe(meetingField.fieldId)
+    expect(lastQuery()?.filter).toMatchObject({
+      kind: 'and',
+      children: [
+        expect.anything(),
+        {
+          kind: 'predicate',
+          fieldId: meetingField.fieldId,
+          operator: 'GTE',
+          value: { type: 'DATETIME', value: '2025-12-27T00:00:00.000Z' }
+        },
+        {
+          kind: 'predicate',
+          fieldId: meetingField.fieldId,
+          operator: 'LTE',
+          value: { type: 'DATETIME', value: '2026-02-08T23:59:59.999Z' }
+        }
+      ]
+    })
+
+    // Switching back to the grid restores the original filter, sorts, grouping and pagination.
+    fakeApi.queryRecords.mockClear()
+    await records.setViewType('grid')
+    expect(records.viewType).toBe('grid')
+    expect(lastQuery()).toMatchObject({
+      limit: 50,
+      offset: 50,
+      groups: [{ fieldId: statusField.fieldId, direction: 'ASC' }],
+      sorts: [{ fieldId: titleField.fieldId, direction: 'DESC' }],
+      filter: {
+        kind: 'predicate',
+        fieldId: statusField.fieldId,
+        operator: 'EQ'
+      }
+    })
+  })
+
+  it('reloads the 42-day window when weekStartsOn changes in February 2026', async () => {
+    const { records } = await readyCalendar()
+    await records.setViewType('calendar')
+    await records.setCalendarMonth(2026, 1)
+
+    fakeApi.queryRecords.mockClear()
+    await records.setCalendarWeekStartsOn(0)
+    expect(records.calendarConfig?.weekStartsOn).toBe(0)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(lastQuery()?.filter).toEqual({
+      kind: 'and',
+      children: [
+        {
+          kind: 'predicate',
+          fieldId: dueField.fieldId,
+          operator: 'GTE',
+          value: { type: 'DATE', value: '2026-02-01' }
+        },
+        {
+          kind: 'predicate',
+          fieldId: dueField.fieldId,
+          operator: 'LTE',
+          value: { type: 'DATE', value: '2026-03-14' }
+        }
+      ]
+    })
+
+    fakeApi.queryRecords.mockClear()
+    await records.setCalendarWeekStartsOn(1)
+    expect(records.calendarConfig?.weekStartsOn).toBe(1)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+    expect(lastQuery()?.filter).toEqual({
+      kind: 'and',
+      children: [
+        {
+          kind: 'predicate',
+          fieldId: dueField.fieldId,
+          operator: 'GTE',
+          value: { type: 'DATE', value: '2026-01-26' }
+        },
+        {
+          kind: 'predicate',
+          fieldId: dueField.fieldId,
+          operator: 'LTE',
+          value: { type: 'DATE', value: '2026-03-08' }
+        }
+      ]
+    })
+
+    fakeApi.queryRecords.mockClear()
+    await records.setCalendarWeekStartsOn(1)
+    expect(fakeApi.queryRecords).not.toHaveBeenCalled()
+  })
+
+  it('exposes Calendar settings and month navigation actions with validation', async () => {
+    const { records } = await readyCalendar()
+    await records.setViewType('calendar')
+    await records.setCalendarMonth(2026, 0)
+    expect(records.calendarYear).toBe(2026)
+    expect(records.calendarMonth).toBe(0)
+
+    fakeApi.queryRecords.mockClear()
+    await records.shiftCalendarMonth(1)
+    expect(records.calendarYear).toBe(2026)
+    expect(records.calendarMonth).toBe(1)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+
+    await records.shiftCalendarMonth(-3)
+    expect(records.calendarYear).toBe(2025)
+    expect(records.calendarMonth).toBe(10)
+
+    await records.goToCalendarToday()
+    const today = new Date()
+    expect(records.calendarYear).toBe(today.getFullYear())
+    expect(records.calendarMonth).toBe(today.getMonth())
+
+    records.setCalendarColorField(statusField.fieldId)
+    expect(records.calendarConfig).toEqual({
+      dateFieldId: dueField.fieldId,
+      colorFieldId: statusField.fieldId
+    })
+    records.setCalendarColorField(titleField.fieldId)
+    expect(records.calendarConfig?.colorFieldId).toBe(statusField.fieldId)
+    records.setCalendarColorField(null)
+    expect(records.calendarConfig).toEqual({ dateFieldId: dueField.fieldId })
+
+    records.setCalendarWeekStartsOn(0)
+    expect(records.calendarConfig?.weekStartsOn).toBe(0)
+    records.setCalendarWeekStartsOn(1)
+    expect(records.calendarConfig?.weekStartsOn).toBe(1)
+
+    fakeApi.queryRecords.mockClear()
+    await records.setCalendarDateField(titleField.fieldId)
+    expect(records.calendarConfig?.dateFieldId).toBe(dueField.fieldId)
+    expect(fakeApi.queryRecords).not.toHaveBeenCalled()
+  })
+
+  it('stays in Calendar with guidance when the table has no date fields', async () => {
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: [titleField, statusField] }
+    })
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    await records.setViewType('calendar')
+
+    expect(records.viewType).toBe('calendar')
+    expect(records.calendarConfig).toBeNull()
+    expect(lastQuery()).toMatchObject({
+      filter: { kind: 'matchAll' },
+      limit: QUERY_DSL_LIMITS.maxPageSize,
+      offset: 0
+    })
+    expect(lastQuery()).not.toHaveProperty('groups')
+    expect(lastQuery()).not.toHaveProperty('summaries')
+  })
+
+  it('applies saved Calendar views cleanly and tracks real calendar setting dirtiness', async () => {
+    const { records } = await readyCalendar()
+    const savedCalendar: NamedView = {
+      ...view,
+      viewId: 'view_calendar',
+      displayName: '月历',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: dueField.fieldId,
+          colorFieldId: statusField.fieldId,
+          weekStartsOn: 1
+        }
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([savedCalendar])
+    await records.loadViews()
+    await records.applyView(savedCalendar.viewId)
+    expect(records.viewType).toBe('calendar')
+    expect(records.calendarConfig).toEqual({
+      dateFieldId: dueField.fieldId,
+      colorFieldId: statusField.fieldId
+    })
+    expect(records.isActiveViewDirty).toBe(false)
+
+    // Browsing months never dirties the named view.
+    await records.setCalendarMonth(2026, 5)
+    expect(records.isActiveViewDirty).toBe(false)
+
+    records.setCalendarWeekStartsOn(0)
+    expect(records.isActiveViewDirty).toBe(true)
+
+    fakeApi.saveView.mockResolvedValue({
+      ...savedCalendar,
+      config: {
+        ...savedCalendar.config,
+        calendar: {
+          dateFieldId: dueField.fieldId,
+          colorFieldId: statusField.fieldId,
+          weekStartsOn: 0
+        }
+      }
+    })
+    await records.saveCurrentAsView('月历副本')
+    expect(fakeApi.saveView.mock.calls.at(-1)?.[0]?.config).toMatchObject({
+      viewType: 'calendar',
+      calendar: {
+        dateFieldId: dueField.fieldId,
+        colorFieldId: statusField.fieldId,
+        weekStartsOn: 0
+      }
+    })
+  })
+
+  it('falls back to the next date field or grid and reconciles silent schema refreshes', async () => {
+    const { workspace, records } = await readyCalendar()
+    await records.setViewType('calendar')
+    expect(records.calendarConfig?.dateFieldId).toBe(dueField.fieldId)
+
+    // Deleting the active date field immediately falls back to the next date/datetime field.
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: [titleField, statusField, meetingField] }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+    expect(records.viewType).toBe('calendar')
+    expect(records.calendarConfig?.dateFieldId).toBe(meetingField.fieldId)
+    expect(records.viewNotice).toContain(meetingField.displayName)
+
+    // Deleting the color field silently drops color without blocking the calendar.
+    records.setCalendarColorField(statusField.fieldId)
+    records.dismissViewNotice()
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: [meetingField] }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+    expect(records.viewType).toBe('calendar')
+    expect(records.calendarConfig).toEqual({ dateFieldId: meetingField.fieldId })
+    expect(records.viewNotice).toBeNull()
+
+    // With no date/datetime fields left, the calendar safely downgrades to the grid.
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: [titleField, statusField] }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+    expect(records.viewType).toBe('grid')
+    expect(records.calendarConfig).toBeNull()
+    expect(records.viewNotice).toContain('表格视图')
+  })
+
+  it('applies stale saved Calendar views with notices and drops invalid color silently', async () => {
+    const { records } = await readyCalendar()
+    const staleCalendar: NamedView = {
+      ...view,
+      viewId: 'view_stale_calendar',
+      displayName: '旧日历',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: 'fld_deleted',
+          colorFieldId: 'fld_deleted_color',
+          weekStartsOn: 0
+        }
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([staleCalendar])
+    await records.loadViews()
+    await records.applyView(staleCalendar.viewId)
+    expect(records.viewType).toBe('calendar')
+    expect(records.calendarConfig).toEqual({
+      dateFieldId: dueField.fieldId,
+      weekStartsOn: 0
+    })
+    expect(records.viewNotice).toContain(dueField.displayName)
+  })
+
+  it('silently reloads calendar records when date or color fields change and after undo', async () => {
+    const { records } = await readyCalendar()
+    await records.setViewType('calendar')
+    records.setCalendarColorField(statusField.fieldId)
+    const calendarList: DataRecord = {
+      ...record,
+      fields: {
+        ...record.fields,
+        [dueField.fieldId]: '2026-01-15',
+        [statusField.fieldId]: 'todo'
+      }
+    }
+    fakeApi.queryRecords.mockResolvedValue({
+      records: [calendarList],
+      totalCount: 1,
+      limit: 500,
+      offset: 0,
+      hasMore: false
+    })
+    await records.loadRecords()
+
+    // Editing an unrelated title does not reload the calendar window.
+    fakeApi.queryRecords.mockClear()
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [
+        {
+          ...calendarList,
+          version: 2,
+          fields: { ...calendarList.fields, fld_title: '改标题' }
+        }
+      ],
+      deletedRecordIds: []
+    })
+    await records.updateRecordCell('rec_1', titleField.fieldId, '改标题')
+    expect(fakeApi.queryRecords).not.toHaveBeenCalled()
+
+    // Moving the event date reloads the window silently.
+    fakeApi.queryRecords.mockClear()
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [
+        {
+          ...calendarList,
+          version: 3,
+          fields: { ...calendarList.fields, [dueField.fieldId]: '2026-01-20' }
+        }
+      ],
+      deletedRecordIds: []
+    })
+    await records.updateRecordCell('rec_1', dueField.fieldId, '2026-01-20')
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+
+    // Undoing the date edit reloads again so the event returns to its original day.
+    fakeApi.queryRecords.mockClear()
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [
+        {
+          ...calendarList,
+          version: 4,
+          fields: { ...calendarList.fields, [dueField.fieldId]: '2026-01-15' }
+        }
+      ],
+      deletedRecordIds: []
+    })
+    await records.undoLastEdit()
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+
+    // Editing the color field and batch editing the date field also refresh silently.
+    fakeApi.queryRecords.mockClear()
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [
+        {
+          ...calendarList,
+          version: 5,
+          fields: { ...calendarList.fields, [statusField.fieldId]: 'done' }
+        }
+      ],
+      deletedRecordIds: []
+    })
+    await records.updateRecordCell('rec_1', statusField.fieldId, 'done')
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+
+    records.toggleRecordSelection('rec_1')
+    fakeApi.queryRecords.mockClear()
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [
+        {
+          ...calendarList,
+          version: 6,
+          fields: { ...calendarList.fields, [dueField.fieldId]: '2026-01-21' }
+        }
+      ],
+      deletedRecordIds: []
+    })
+    await records.batchUpdateSelectedField(dueField.fieldId, {
+      mode: 'set',
+      value: '2026-01-21'
+    })
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+  })
+
+  it('blocks an incomplete calendar when a near-limit filter cannot append the window and more than 500 records match', async () => {
+    const { records } = await readyCalendar()
+    await records.setViewType('calendar')
+    await records.setCalendarMonth(2026, 1)
+    const filter = nearLimitFilter()
+    records.setFilter(filter)
+    const earlierRecord: DataRecord = {
+      ...record,
+      id: 'rec_earlier',
+      fields: {
+        fld_title: '更早记录',
+        [dueField.fieldId]: '2025-01-01'
+      }
+    }
+    fakeApi.queryRecords.mockClear()
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [earlierRecord],
+      totalCount: 501,
+      limit: 500,
+      offset: 0,
+      hasMore: true
+    })
+
+    await records.loadRecords()
+
+    expect(records.records).toEqual([])
+    expect(records.calendarWindowTruncated).toBe(false)
+    expect(records.calendarWindowBlockedReason).toBe(
+      '当前筛选条件过于复杂，无法在日历视图中按月精准筛选（匹配记录超过 500 条）；请精简筛选条件或切换回表格视图。'
+    )
+    const query = lastQuery()
+    expect(query?.limit).toBe(QUERY_DSL_LIMITS.maxPageSize)
+    expect(query?.offset).toBe(0)
+    expect(query?.filter).toEqual(filter)
+    if (query?.filter?.kind === 'and') {
+      expect(query.filter.children).toHaveLength(48)
+      expect(
+        query.filter.children.some(
+          (child) => child.kind === 'predicate' && child.fieldId === dueField.fieldId
+        )
+      ).toBe(false)
+    }
+
+    // Changing the filter clears the blocked state immediately while the new query loads.
+    records.setFilter({ kind: 'matchAll' })
+    expect(records.calendarWindowBlockedReason).toBeNull()
+    expect(records.calendarWindowTruncated).toBe(false)
+  })
+
+  it('renders calendar records normally when the window is not applied but all matches fit in one page', async () => {
+    const { records } = await readyCalendar()
+    await records.setViewType('calendar')
+    await records.setCalendarMonth(2026, 1)
+    records.setFilter(nearLimitFilter())
+    const inMonthRecord: DataRecord = {
+      ...record,
+      id: 'rec_in_month',
+      fields: {
+        fld_title: '本月日程',
+        [dueField.fieldId]: '2026-02-10'
+      }
+    }
+    const outOfMonthRecord: DataRecord = {
+      ...record,
+      id: 'rec_out_of_month',
+      fields: {
+        fld_title: '窗口外日程',
+        [dueField.fieldId]: '2025-01-01'
+      }
+    }
+    fakeApi.queryRecords.mockClear()
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [inMonthRecord, outOfMonthRecord],
+      totalCount: 2,
+      limit: 500,
+      offset: 0,
+      hasMore: false
+    })
+
+    await records.loadRecords()
+
+    expect(records.records.map((candidate) => candidate.id)).toEqual([
+      'rec_in_month',
+      'rec_out_of_month'
+    ])
+    expect(records.calendarWindowTruncated).toBe(false)
+    expect(records.calendarWindowBlockedReason).toBeNull()
+    expect(lastQuery()?.filter).toEqual(nearLimitFilter())
+  })
+
+  it('marks the calendar window truncated only when the applied month window exceeds the page limit', async () => {
+    const { records } = await readyCalendar()
+    await records.setViewType('calendar')
+    await records.setCalendarMonth(2026, 1)
+    fakeApi.queryRecords.mockClear()
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [record],
+      totalCount: 501,
+      limit: 500,
+      offset: 0,
+      hasMore: true
+    })
+
+    await records.loadRecords()
+
+    expect(records.calendarWindowTruncated).toBe(true)
+    expect(records.calendarWindowBlockedReason).toBeNull()
+    const queryFilter = lastQuery()?.filter
+    expect(queryFilter?.kind).toBe('and')
+    if (queryFilter?.kind === 'and') {
+      expect(
+        queryFilter.children.some(
+          (child) => child.kind === 'predicate' && child.fieldId === dueField.fieldId
+        )
+      ).toBe(true)
+    }
+  })
+})

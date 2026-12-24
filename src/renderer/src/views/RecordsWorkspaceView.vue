@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { CatalogField, ColumnSummaryOp } from '@shared/catalog/catalog-types'
 import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
 import BatchEditModal from '../components/BatchEditModal.vue'
+import CalendarView from '../components/CalendarView.vue'
 import DataGrid from '../components/DataGrid.vue'
 import KanbanBoard from '../components/KanbanBoard.vue'
 import SelectionBar from '../components/SelectionBar.vue'
@@ -11,6 +12,7 @@ import TableTransferDrawer from '../components/TableTransferDrawer.vue'
 import WorkspaceHeader from '../components/WorkspaceHeader.vue'
 import WorkspaceToolbar from '../components/WorkspaceToolbar.vue'
 import { displayFieldValue } from '../query/field-query-value'
+import { buildCalendarCreateValue } from '../query/calendar-view-model'
 import { useInspectorStore } from '../stores/inspector-store'
 import { useRecordsStore, type BatchFieldPatch } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
@@ -47,6 +49,16 @@ const kanbanContextKey = computed(() =>
     recordsStore.activeViewId ?? '',
     recordsStore.kanbanConfig?.groupFieldId ?? ''
   ].join('|')
+)
+const calendarContextKey = computed(() =>
+  [
+    workspace.activeBaseId ?? '',
+    workspace.activeTableId ?? '',
+    recordsStore.activeViewId ?? '',
+    recordsStore.calendarConfig?.dateFieldId ?? '',
+    recordsStore.calendarYear,
+    recordsStore.calendarMonth
+  ].join(':')
 )
 
 watch(
@@ -445,6 +457,40 @@ function addSelectFieldFromKanban(): void {
   inspector.openFieldForm(null)
 }
 
+async function moveCalendarEvent(payload: {
+  recordId: string
+  fieldId: string
+  nextValue: string
+}): Promise<void> {
+  await recordsStore.updateRecordCell(payload.recordId, payload.fieldId, payload.nextValue)
+}
+
+function addRecordOnDate(ymd: string): void {
+  const dateFieldId = recordsStore.calendarConfig?.dateFieldId
+  const dateField = dateFieldId
+    ? workspace.fields.find(
+        (field) =>
+          field.fieldId === dateFieldId &&
+          (field.fieldType === 'date' || field.fieldType === 'datetime')
+      )
+    : undefined
+  if (!dateField) {
+    inspector.startCreateRecord()
+    return
+  }
+  inspector.startCreateRecord({
+    [dateField.fieldId]: buildCalendarCreateValue(dateField, ymd)
+  })
+}
+
+function addDateFieldFromCalendar(): void {
+  inspector.openFieldForm(null)
+}
+
+function switchCalendarToGrid(): void {
+  void recordsStore.setViewType('grid')
+}
+
 function reportGridError(message: string): void {
   recordsStore.setError(message)
 }
@@ -546,6 +592,7 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       :loading="recordsStore.loading"
       :view-type="recordsStore.viewType"
       :kanban-config="recordsStore.kanbanConfig"
+      :calendar-config="recordsStore.calendarConfig"
       @update:search-keyword="(value) => { recordsStore.setSearchKeyword(value); void recordsStore.loadRecords() }"
       @update:filter="(value) => { recordsStore.setFilter(value); void recordsStore.loadRecords() }"
       @update:sorts="(value) => { recordsStore.setSorts(value); void recordsStore.loadRecords() }"
@@ -554,6 +601,9 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       @set-kanban-group-field="(fieldId) => { void recordsStore.setKanbanGroupField(fieldId) }"
       @toggle-kanban-card-field="recordsStore.toggleKanbanCardField"
       @set-kanban-hide-empty-columns="recordsStore.setKanbanHideEmptyColumns"
+      @set-calendar-date-field="(fieldId) => { void recordsStore.setCalendarDateField(fieldId) }"
+      @set-calendar-color-field="recordsStore.setCalendarColorField"
+      @set-calendar-week-starts-on="recordsStore.setCalendarWeekStartsOn"
       @toggle-field="recordsStore.toggleFieldHidden"
       @show-all-fields="recordsStore.showAllFields"
       @reorder-field="reorderField"
@@ -587,6 +637,31 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       @duplicate-record="duplicateKanbanRecord"
       @delete-record="deleteKanbanRecord"
       @add-select-field="addSelectFieldFromKanban"
+    />
+
+    <CalendarView
+      v-else-if="recordsStore.viewType === 'calendar'"
+      :fields="tableFields"
+      :records="recordsStore.records"
+      :total-count="recordsStore.totalCount"
+      :date-field-id="recordsStore.calendarConfig?.dateFieldId ?? null"
+      :color-field-id="recordsStore.calendarConfig?.colorFieldId ?? null"
+      :week-starts-on="recordsStore.calendarConfig?.weekStartsOn ?? 1"
+      :year="recordsStore.calendarYear"
+      :month="recordsStore.calendarMonth"
+      :context-key="calendarContextKey"
+      :saving="recordsStore.saving"
+      :loading="recordsStore.loading"
+      :calendar-window-truncated="recordsStore.calendarWindowTruncated"
+      :calendar-window-blocked-reason="recordsStore.calendarWindowBlockedReason"
+      @move-event="moveCalendarEvent"
+      @add-record-on-date="addRecordOnDate"
+      @open-record="openRecord"
+      @add-date-field="addDateFieldFromCalendar"
+      @prev-month="recordsStore.shiftCalendarMonth(-1)"
+      @next-month="recordsStore.shiftCalendarMonth(1)"
+      @today="recordsStore.goToCalendarToday"
+      @switch-to-grid="switchCalendarToGrid"
     />
 
     <DataGrid
@@ -650,6 +725,7 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       :last-saved-at="recordsStore.lastSavedAt"
       :last-synced-at="recordsStore.lastSyncedAt"
       :last-synced-origin="recordsStore.lastSyncedOrigin"
+      :calendar-mode="recordsStore.viewType === 'calendar'"
       @previous="recordsStore.previousPage"
       @next="recordsStore.nextPage"
       @update:limit="setLimit"

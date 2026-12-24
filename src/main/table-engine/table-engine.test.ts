@@ -4700,3 +4700,281 @@ describe('TableEngine Kanban named views', () => {
     expect(grouped.groupBuckets).toEqual([{ groupValue: 'open', count: 2 }])
   })
 })
+
+describe('TableEngine Calendar named views', () => {
+  function emptyViewConfig() {
+    return {
+      filter: { kind: 'matchAll' as const },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+  }
+
+  async function createCalendarFixture(engine: TableEngine) {
+    const fixture = await createBaseWithTable(engine, 'Calendar', 'Events')
+    const title = await addField(engine, fixture, 'Title', 'short_text')
+    const status = await addField(engine, fixture, 'Status', 'single_select', {
+      definition: {
+        type: 'single_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const due = await addField(engine, fixture, 'Due', 'date')
+    const meeting = await addField(engine, fixture, 'Meeting', 'datetime')
+    const priority = await addField(engine, fixture, 'Priority', 'integer')
+    return { fixture, title, status, due, meeting, priority }
+  }
+
+  it('persists valid Calendar configs and validates calendar options strictly', async () => {
+    const engine = createEngine()
+    const { fixture, status, due, meeting, title } = await createCalendarFixture(engine)
+
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Schedule',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: due.fieldId,
+          colorFieldId: status.fieldId,
+          weekStartsOn: 0
+        }
+      }
+    })
+    expect(saved.config.viewType).toBe('calendar')
+    expect(saved.config.calendar).toEqual({
+      dateFieldId: due.fieldId,
+      colorFieldId: status.fieldId,
+      weekStartsOn: 0
+    })
+    const listed = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(listed[0]?.config).toEqual(saved.config)
+
+    const minimal = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Minimal schedule',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: meeting.fieldId }
+      }
+    })
+    expect(minimal.config.calendar).toEqual({ dateFieldId: meeting.fieldId })
+
+    const invalidConfigs: unknown[] = [
+      { ...emptyViewConfig(), viewType: 'calendar' },
+      { ...emptyViewConfig(), viewType: 'calendar', calendar: null },
+      { ...emptyViewConfig(), viewType: 'calendar', calendar: [] },
+      { ...emptyViewConfig(), viewType: 'calendar', calendar: 'nope' },
+      { ...emptyViewConfig(), viewType: 'calendar', calendar: {} },
+      { ...emptyViewConfig(), viewType: 'calendar', calendar: { dateFieldId: '' } },
+      { ...emptyViewConfig(), viewType: 'calendar', calendar: { dateFieldId: '   ' } },
+      { ...emptyViewConfig(), viewType: 'calendar', calendar: { dateFieldId: 42 } },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: '__proto__' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: 'constructor' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: 'prototype' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, colorFieldId: '' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, colorFieldId: '  ' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, colorFieldId: 7 }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, colorFieldId: '__proto__' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, colorFieldId: 'constructor' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, colorFieldId: 'prototype' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, weekStartsOn: 2 }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, weekStartsOn: -1 }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, weekStartsOn: '1' }
+      },
+      // A calendar object present without viewType is still validated.
+      {
+        ...emptyViewConfig(),
+        calendar: { dateFieldId: title.fieldId, weekStartsOn: 3 }
+      }
+    ]
+    for (const config of invalidConfigs) {
+      await expectJimoCode(
+        engine.saveView({
+          baseId: fixture.baseId,
+          tableId: fixture.tableId,
+          displayName: 'Invalid calendar',
+          config: config as NamedViewConfig
+        }),
+        'INVALID_PAYLOAD'
+      )
+    }
+
+    const prototypeCalendar = JSON.parse(
+      '{"filter":{"kind":"matchAll"},"sorts":[],"hiddenFieldIds":[],"columnWidths":{},"viewType":"calendar","calendar":{"dateFieldId":"fld_due","__proto__":{"x":1}}}'
+    ) as NamedViewConfig
+    await expectJimoCode(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Prototype calendar',
+        config: prototypeCalendar
+      }),
+      'INVALID_PAYLOAD'
+    )
+  })
+
+  it('remaps calendar dateFieldId/colorFieldId and preserves weekStartsOn when duplicating a table', async () => {
+    const engine = createEngine()
+    const { fixture, title, status, due, meeting, priority } =
+      await createCalendarFixture(engine)
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Due calendar',
+      isDefault: true,
+      config: {
+        ...emptyViewConfig(),
+        filter: filter(status.fieldId, 'EQ', stringValue('open')),
+        sorts: [{ fieldId: priority.fieldId, direction: 'DESC' }],
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: due.fieldId,
+          colorFieldId: status.fieldId,
+          weekStartsOn: 0
+        }
+      }
+    })
+
+    const copy = await engine.duplicateTable({
+      baseId: fixture.baseId,
+      sourceTableId: fixture.tableId,
+      displayName: 'Events copy'
+    })
+    const schema = await engine.getBaseSchema(fixture.baseId)
+    const copiedFields = schema.fieldsByTableId[copy.tableId] ?? []
+    const copiedByName = new Map(copiedFields.map((field) => [field.displayName, field]))
+    const copiedViews = await engine.listViews(fixture.baseId, copy.tableId)
+    expect(copiedViews).toHaveLength(1)
+    const copiedView = copiedViews[0]!
+    expect(copiedView.config.viewType).toBe('calendar')
+    expect(copiedView.config.calendar).toEqual({
+      dateFieldId: copiedByName.get('Due')!.fieldId,
+      colorFieldId: copiedByName.get('Status')!.fieldId,
+      weekStartsOn: 0
+    })
+    expect(copiedView.config.calendar?.dateFieldId).not.toBe(due.fieldId)
+    expect(copiedView.config.filter).toMatchObject({
+      kind: 'predicate',
+      fieldId: copiedByName.get('Status')!.fieldId
+    })
+    expect(copiedView.config.sorts).toEqual([
+      { fieldId: copiedByName.get('Priority')!.fieldId, direction: 'DESC' }
+    ])
+
+    const datetimeCopy = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Meeting calendar',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'calendar',
+        calendar: { dateFieldId: meeting.fieldId }
+      }
+    })
+    expect(datetimeCopy.config.calendar).toEqual({ dateFieldId: meeting.fieldId })
+    void title
+    const original = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(original.find((view) => view.viewId === saved.viewId)?.config.calendar).toEqual(
+      saved.config.calendar
+    )
+  })
+
+  it('queries records through a Calendar view with its filter and sorts intact', async () => {
+    const engine = createEngine()
+    const { fixture, title, status, priority, due } = await createCalendarFixture(engine)
+    await createRecord(engine, fixture, {
+      [title.fieldId]: 'Low',
+      [status.fieldId]: 'open',
+      [priority.fieldId]: 1,
+      [due.fieldId]: '2026-01-05'
+    })
+    await createRecord(engine, fixture, {
+      [title.fieldId]: 'High',
+      [status.fieldId]: 'open',
+      [priority.fieldId]: 9,
+      [due.fieldId]: '2026-01-06'
+    })
+    await createRecord(engine, fixture, {
+      [title.fieldId]: 'Done',
+      [status.fieldId]: 'done',
+      [priority.fieldId]: 5,
+      [due.fieldId]: '2026-01-07'
+    })
+    const view = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Open calendar',
+      config: {
+        ...emptyViewConfig(),
+        filter: filter(status.fieldId, 'EQ', stringValue('open')),
+        sorts: [{ fieldId: priority.fieldId, direction: 'DESC' }],
+        viewType: 'calendar',
+        calendar: { dateFieldId: due.fieldId, colorFieldId: status.fieldId }
+      }
+    })
+
+    const response = await engine.queryRecords(fixture.baseId, fixture.tableId, {
+      viewId: view.viewId
+    })
+    expect(response.totalCount).toBe(2)
+    expect(response.records.map((record) => record.fields[title.fieldId])).toEqual([
+      'High',
+      'Low'
+    ])
+  })
+})

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+### Added
+- Calendar View (`viewType: 'calendar'` and `calendar: { dateFieldId, colorFieldId?, weekStartsOn? }` in `NamedViewConfig`, zero SQLite schema migration with `CATALOG_SCHEMA_VERSION` staying at `1` and zero new dependencies, 100% backward compatible with `v0.1.0–v0.2.0` backups): toolbar `表格 | 看板 | 日历` mode switcher and "日历设置" popover (date/datetime field selector, optional `single_select` color field, Monday/Sunday week-start toggle with live 42-day window reload), `ViewTabs` calendar icon indicator, `CalendarView` monochrome 6×7 month grid with pure-string `YYYY-MM-DD` bucketing for `date` fields and 1-day UTC-buffered local-timezone bucketing for `datetime` fields, isolated month-window queries (preserving grid filter/limit/offset/groups/summaries, with lossless filter simplification and completeness guard when near-limit filters exceed the 50-node / 8-depth Query DSL budget), drag-and-drop cross-day rescheduling (preserving local time-of-day on `datetime` fields and reusing optimistic concurrency, Live Sync, and 20-step `Ctrl/Cmd+Z` undo), day-cell `+` quick create prefilling date or local `09:00` datetime through the dirty-draft guard, viewport-clamped and dynamically repositioned Teleported `+N 更多` day overflow popover with keyboard focus management, no-date-field empty guidance, safe schema-change fallback/downgrade when date or color fields are deleted, plus `NamedViewStore` validation, `duplicateTable` calendar field-id remapping, and strict MCP `namedViewConfigSchema` support.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

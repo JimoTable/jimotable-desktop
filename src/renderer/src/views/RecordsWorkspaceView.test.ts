@@ -60,14 +60,18 @@ vi.mock('../components/WorkspaceToolbar.vue', async () => {
       props: {
         fields: { type: Array, default: () => [] },
         viewType: { type: String, default: 'grid' },
-        kanbanConfig: { type: Object, default: null }
+        kanbanConfig: { type: Object, default: null },
+        calendarConfig: { type: Object, default: null }
       },
       emits: [
         'reorder-field',
         'update:viewType',
         'set-kanban-group-field',
         'toggle-kanban-card-field',
-        'set-kanban-hide-empty-columns'
+        'set-kanban-hide-empty-columns',
+        'set-calendar-date-field',
+        'set-calendar-color-field',
+        'set-calendar-week-starts-on'
       ],
       setup: () => () => h('div', { class: 'workspace-toolbar-stub' })
     })
@@ -104,6 +108,41 @@ vi.mock('../components/KanbanBoard.vue', async () => {
         'add-select-field'
       ],
       setup: () => () => h('div', { class: 'kanban-board-stub' })
+    })
+  }
+})
+
+vi.mock('../components/CalendarView.vue', async () => {
+  const { defineComponent, h } = await import('vue')
+  return {
+    default: defineComponent({
+      name: 'CalendarView',
+      props: {
+        fields: { type: Array, default: () => [] },
+        records: { type: Array, default: () => [] },
+        totalCount: { type: Number, default: 0 },
+        dateFieldId: { type: String, default: null },
+        colorFieldId: { type: String, default: null },
+        weekStartsOn: { type: Number, default: 1 },
+        year: { type: Number, default: 2026 },
+        month: { type: Number, default: 0 },
+        contextKey: { type: String, default: null },
+        saving: { type: Boolean, default: false },
+        loading: { type: Boolean, default: false },
+        calendarWindowTruncated: { type: Boolean, default: false },
+        calendarWindowBlockedReason: { type: String, default: null }
+      },
+      emits: [
+        'move-event',
+        'add-record-on-date',
+        'open-record',
+        'add-date-field',
+        'prev-month',
+        'next-month',
+        'today',
+        'switch-to-grid'
+      ],
+      setup: () => () => h('div', { class: 'calendar-view-stub' })
     })
   }
 })
@@ -156,7 +195,13 @@ vi.mock('../components/BatchEditModal.vue', async () => {
 
 vi.mock('../components/StatusBar.vue', async () => {
   const { defineComponent, h } = await import('vue')
-  return { default: defineComponent({ name: 'StatusBar', setup: () => () => h('div') }) }
+  return {
+    default: defineComponent({
+      name: 'StatusBar',
+      props: { calendarMode: { type: Boolean, default: false } },
+      setup: () => () => h('div', { class: 'status-bar-stub' })
+    })
+  }
 })
 
 vi.mock('../components/TableTransferDrawer.vue', async () => {
@@ -1553,5 +1598,210 @@ describe('RecordsWorkspaceView workspace error toast', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('RecordsWorkspaceView Calendar rendering and wiring', () => {
+  const dueField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_due',
+    displayName: '截止日期',
+    fieldType: 'date',
+    ordinal: 2,
+    definition: { type: 'date', config: {}, nullable: true, defaultValue: null }
+  }
+  const meetingField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_meeting',
+    displayName: '会议时间',
+    fieldType: 'datetime',
+    ordinal: 3,
+    definition: { type: 'datetime', config: {}, nullable: true, defaultValue: null }
+  }
+  const calendarFields = [titleField, statusField, dueField, meetingField]
+
+  async function mountCalendarWorkspace() {
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: calendarFields }
+    })
+    return mountWorkspace([])
+  }
+
+  it('renders CalendarView on demand, forwards calendar settings and keeps StatusBar clean', async () => {
+    const { records, wrapper } = await mountCalendarWorkspace()
+    const toolbar = wrapper.findComponent({ name: 'WorkspaceToolbar' })
+    toolbar.vm.$emit('update:viewType', 'calendar')
+    await flushPromises()
+
+    expect(records.viewType).toBe('calendar')
+    expect(wrapper.findComponent({ name: 'DataGrid' }).exists()).toBe(false)
+    const calendar = wrapper.findComponent({ name: 'CalendarView' })
+    expect(calendar.exists()).toBe(true)
+    expect(calendar.props('dateFieldId')).toBe(dueField.fieldId)
+    expect(calendar.props('colorFieldId')).toBeNull()
+    expect(calendar.props('weekStartsOn')).toBe(1)
+    expect(calendar.props('year')).toBe(records.calendarYear)
+    expect(calendar.props('month')).toBe(records.calendarMonth)
+    expect(calendar.props('contextKey')).toBe(
+      `${base.baseId}:${table.tableId}::${dueField.fieldId}:${records.calendarYear}:${records.calendarMonth}`
+    )
+    expect(wrapper.findComponent({ name: 'StatusBar' }).props('calendarMode')).toBe(true)
+
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-calendar-color-field', statusField.fieldId)
+    await flushPromises()
+    expect(records.calendarConfig?.colorFieldId).toBe(statusField.fieldId)
+
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-calendar-week-starts-on', 0)
+    await flushPromises()
+    expect(records.calendarConfig?.weekStartsOn).toBe(0)
+    expect(wrapper.findComponent({ name: 'CalendarView' }).props('weekStartsOn')).toBe(0)
+
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-calendar-date-field', meetingField.fieldId)
+    await flushPromises()
+    expect(records.calendarConfig?.dateFieldId).toBe(meetingField.fieldId)
+    expect(wrapper.findComponent({ name: 'CalendarView' }).props('dateFieldId')).toBe(
+      meetingField.fieldId
+    )
+
+    await records.setCalendarMonth(2026, 0)
+    await flushPromises()
+    fakeApi.queryRecords.mockClear()
+    wrapper.findComponent({ name: 'CalendarView' }).vm.$emit('next-month')
+    await flushPromises()
+    expect(records.calendarYear).toBe(2026)
+    expect(records.calendarMonth).toBe(1)
+    expect(fakeApi.queryRecords).toHaveBeenCalledTimes(1)
+
+    wrapper.findComponent({ name: 'CalendarView' }).vm.$emit('prev-month')
+    await flushPromises()
+    expect(records.calendarMonth).toBe(0)
+
+    wrapper.findComponent({ name: 'CalendarView' }).vm.$emit('today')
+    await flushPromises()
+    const today = new Date()
+    expect(records.calendarYear).toBe(today.getFullYear())
+    expect(records.calendarMonth).toBe(today.getMonth())
+    wrapper.unmount()
+  })
+
+  it('wires move-event, add-record-on-date with dirty guard, open-record and add-date-field', async () => {
+    const { records, wrapper } = await mountCalendarWorkspace()
+    const inspector = useInspectorStore()
+    await records.setViewType('calendar')
+    await flushPromises()
+    const calendar = wrapper.findComponent({ name: 'CalendarView' })
+
+    const moved: DataRecord = {
+      ...record,
+      version: 2,
+      fields: { ...record.fields, [dueField.fieldId]: '2026-01-20' }
+    }
+    fakeApi.commitChangeSet.mockResolvedValueOnce({
+      records: [moved],
+      deletedRecordIds: []
+    })
+    calendar.vm.$emit('move-event', {
+      recordId: 'rec_1',
+      fieldId: dueField.fieldId,
+      nextValue: '2026-01-20'
+    })
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({
+            kind: 'UPDATE',
+            recordId: 'rec_1',
+            expectedVersion: 1,
+            fields: { [dueField.fieldId]: '2026-01-20' }
+          })
+        ]
+      })
+    )
+
+    calendar.vm.$emit('open-record', record)
+    await nextTick()
+    expect(inspector.selectedRecordId).toBe('rec_1')
+    expect(inspector.creatingRecord).toBe(false)
+
+    inspector.clearRecord()
+    calendar.vm.$emit('add-record-on-date', '2026-01-22')
+    await nextTick()
+    expect(inspector.creatingRecord).toBe(true)
+    expect(inspector.selectedRecordId).toBeNull()
+    expect(inspector.initialFields).toEqual({ [dueField.fieldId]: '2026-01-22' })
+
+    inspector.openRecord('rec_1')
+    inspector.setRecordDirty(true)
+    calendar.vm.$emit('add-record-on-date', '2026-01-23')
+    await nextTick()
+    expect(inspector.pendingNavigation).toMatchObject({
+      mode: 'create',
+      initialFields: { [dueField.fieldId]: '2026-01-23' }
+    })
+    expect(inspector.creatingRecord).toBe(false)
+    expect(inspector.recordDirty).toBe(true)
+    inspector.cancelPendingNavigation()
+
+    // Datetime prefills local 09:00 on the target day.
+    inspector.clearRecord()
+    await records.setCalendarDateField(meetingField.fieldId)
+    await flushPromises()
+    wrapper
+      .findComponent({ name: 'CalendarView' })
+      .vm.$emit('add-record-on-date', '2026-01-22')
+    await nextTick()
+    expect(inspector.initialFields).toEqual({
+      [meetingField.fieldId]: new Date(2026, 0, 22, 9, 0, 0, 0).toISOString()
+    })
+
+    wrapper.findComponent({ name: 'CalendarView' }).vm.$emit('add-date-field')
+    await nextTick()
+    expect(inspector.activeTab).toBe('schema')
+    expect(inspector.fieldFormRequest?.fieldId).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('forwards calendar window status and switches back to grid from the blocked state', async () => {
+    const { records, wrapper } = await mountCalendarWorkspace()
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [record],
+      totalCount: 501,
+      limit: 500,
+      offset: 0,
+      hasMore: true
+    })
+    await records.setViewType('calendar')
+    await flushPromises()
+    expect(records.calendarWindowTruncated).toBe(true)
+    expect(wrapper.findComponent({ name: 'CalendarView' }).props('calendarWindowTruncated')).toBe(
+      true
+    )
+    expect(
+      wrapper.findComponent({ name: 'CalendarView' }).props('calendarWindowBlockedReason')
+    ).toBeNull()
+
+    records.calendarWindowTruncated = false
+    records.calendarWindowBlockedReason = '筛选条件过于复杂'
+    await nextTick()
+    expect(
+      wrapper.findComponent({ name: 'CalendarView' }).props('calendarWindowBlockedReason')
+    ).toBe('筛选条件过于复杂')
+
+    wrapper.findComponent({ name: 'CalendarView' }).vm.$emit('switch-to-grid')
+    await flushPromises()
+    expect(records.viewType).toBe('grid')
+    expect(wrapper.findComponent({ name: 'DataGrid' }).exists()).toBe(true)
+    expect(wrapper.findComponent({ name: 'CalendarView' }).exists()).toBe(false)
+    wrapper.unmount()
   })
 })

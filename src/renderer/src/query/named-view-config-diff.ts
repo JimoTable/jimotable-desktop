@@ -1,5 +1,6 @@
 import {
   MAX_KANBAN_CARD_FIELDS,
+  type CalendarViewConfig,
   type CatalogField,
   type ColumnSummaryOp,
   type KanbanViewConfig,
@@ -30,6 +31,7 @@ export interface NamedViewWorkingState {
   frozenColumns?: 0 | 1
   viewType?: NamedViewType
   kanban?: KanbanViewConfig | null
+  calendar?: CalendarViewConfig | null
 }
 
 function existingFieldIds(fields: CatalogField[]): Set<string> {
@@ -118,6 +120,37 @@ function normalizeKanbanConfig(
   return normalized
 }
 
+function calendarDateField(fields: CatalogField[], fieldId: string): CatalogField | null {
+  const field = fields.find((candidate) => candidate.fieldId === fieldId)
+  return field && (field.fieldType === 'date' || field.fieldType === 'datetime') ? field : null
+}
+
+function normalizeCalendarConfig(
+  source: CalendarViewConfig | null | undefined,
+  fields: CatalogField[]
+): CalendarViewConfig | null {
+  if (!source) {
+    return null
+  }
+  const dateField = calendarDateField(fields, source.dateFieldId)
+  if (!dateField) {
+    return null
+  }
+  const normalized: CalendarViewConfig = { dateFieldId: dateField.fieldId }
+  const colorField =
+    source.colorFieldId !== undefined
+      ? singleSelectField(fields, source.colorFieldId)
+      : null
+  if (colorField) {
+    normalized.colorFieldId = colorField.fieldId
+  }
+  // 1 (Monday) is the default and omitted; only an explicit Sunday start is persisted.
+  if (source.weekStartsOn === 0) {
+    normalized.weekStartsOn = 0
+  }
+  return normalized
+}
+
 export function sameFieldOrder(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, index) => id === right[index])
 }
@@ -197,6 +230,12 @@ export function buildNamedViewConfigFromWorkingState(
       config.viewType = 'kanban'
       config.kanban = kanban
     }
+  } else if (state.viewType === 'calendar') {
+    const calendar = normalizeCalendarConfig(state.calendar, fields)
+    if (calendar) {
+      config.viewType = 'calendar'
+      config.calendar = calendar
+    }
   }
   return config
 }
@@ -234,6 +273,8 @@ export interface ReconciledNamedViewConfig {
   invalidFilterFieldIds: string[]
   /** Recoverable notice when a saved Kanban view had to fall back to another field or grid. */
   kanbanFallbackNotice?: string
+  /** Recoverable notice when a saved Calendar view had to fall back to another field or grid. */
+  calendarFallbackNotice?: string
 }
 
 /**
@@ -249,6 +290,8 @@ export function reconcileNamedViewConfig(
   let workingViewType: NamedViewType | undefined = config.viewType
   let workingKanban: KanbanViewConfig | null = config.kanban ?? null
   let kanbanFallbackNotice: string | undefined
+  let workingCalendar: CalendarViewConfig | null = config.calendar ?? null
+  let calendarFallbackNotice: string | undefined
   if (config.viewType === 'kanban') {
     const requestedGroupId = config.kanban?.groupFieldId
     const requestedField = requestedGroupId
@@ -274,6 +317,35 @@ export function reconcileNamedViewConfig(
       }
     }
   }
+  if (config.viewType === 'calendar') {
+    const requestedDateId = config.calendar?.dateFieldId
+    const requestedField = requestedDateId
+      ? fields.find((field) => field.fieldId === requestedDateId)
+      : undefined
+    if (requestedField && (requestedField.fieldType === 'date' || requestedField.fieldType === 'datetime')) {
+      workingCalendar = { ...workingCalendar, dateFieldId: requestedField.fieldId }
+    } else {
+      const fallbackField = fields.find(
+        (field) => field.fieldType === 'date' || field.fieldType === 'datetime'
+      )
+      if (fallbackField) {
+        workingCalendar = {
+          dateFieldId: fallbackField.fieldId,
+          ...(workingCalendar?.colorFieldId !== undefined
+            ? { colorFieldId: workingCalendar.colorFieldId }
+            : {}),
+          ...(workingCalendar?.weekStartsOn !== undefined
+            ? { weekStartsOn: workingCalendar.weekStartsOn }
+            : {})
+        }
+        calendarFallbackNotice = `原日历日期字段已删除或不再是日期字段，已自动切换为「${fallbackField.displayName}」。`
+      } else {
+        workingViewType = undefined
+        workingCalendar = null
+        calendarFallbackNotice = '当前数据表已没有日期或日期时间字段，日历视图已安全降级为表格视图。'
+      }
+    }
+  }
   const reconciledConfig = buildNamedViewConfigFromWorkingState(
     {
       filter: config.filter,
@@ -285,7 +357,8 @@ export function reconcileNamedViewConfig(
       fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : [],
       frozenColumns: config.frozenColumns === 1 ? 1 : 0,
       viewType: workingViewType,
-      kanban: workingKanban
+      kanban: workingKanban,
+      calendar: workingCalendar
     },
     fields
   )
@@ -301,7 +374,8 @@ export function reconcileNamedViewConfig(
   return {
     config: reconciledConfig,
     invalidFilterFieldIds: findInvalidFilterFieldIds(config.filter, fields),
-    ...(kanbanFallbackNotice !== undefined ? { kanbanFallbackNotice } : {})
+    ...(kanbanFallbackNotice !== undefined ? { kanbanFallbackNotice } : {}),
+    ...(calendarFallbackNotice !== undefined ? { calendarFallbackNotice } : {})
   }
 }
 
@@ -336,7 +410,8 @@ function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): un
       fieldOrder: Array.isArray(config.fieldOrder) ? config.fieldOrder : [],
       frozenColumns: config.frozenColumns === 1 ? 1 : 0,
       viewType: config.viewType,
-      kanban: config.kanban ?? null
+      kanban: config.kanban ?? null,
+      calendar: config.calendar ?? null
     },
     fields
   )
@@ -359,8 +434,11 @@ function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): un
       : {}),
     ...(normalized.groups ? { groups: normalized.groups } : {}),
     ...(normalized.columnSummaries ? { columnSummaries: normalized.columnSummaries } : {}),
-    ...(normalized.viewType === 'kanban' ? { viewType: normalized.viewType } : {}),
-    ...(normalized.kanban ? { kanban: normalized.kanban } : {})
+    ...(normalized.viewType === 'kanban' || normalized.viewType === 'calendar'
+      ? { viewType: normalized.viewType }
+      : {}),
+    ...(normalized.kanban ? { kanban: normalized.kanban } : {}),
+    ...(normalized.calendar ? { calendar: normalized.calendar } : {})
   }
 }
 

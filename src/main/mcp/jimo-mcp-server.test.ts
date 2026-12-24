@@ -1171,6 +1171,171 @@ describe('JimoTable MCP strict schemas and named views', () => {
       }).success
     ).toBe(true)
   })
+
+  it('saves, lists and queries Calendar named views with strict calendar schema validation', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+    const dueField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Due',
+      fieldType: 'date'
+    })) as unknown as CatalogField
+    const statusField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Status',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: {
+          options: [
+            { key: 'open', label: '进行中', color: 'blue' },
+            { key: 'done', label: '已完成', color: 'green' }
+          ]
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })) as unknown as CatalogField
+    await callTool(client, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      request: {
+        operations: [
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Alpha',
+              [dueField.fieldId]: '2026-01-05',
+              [statusField.fieldId]: 'open'
+            }
+          },
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Beta',
+              [dueField.fieldId]: '2026-01-06',
+              [statusField.fieldId]: 'done'
+            }
+          },
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Gamma',
+              [dueField.fieldId]: '2026-01-07',
+              [statusField.fieldId]: 'open'
+            }
+          }
+        ]
+      }
+    })
+
+    const saved = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Schedule',
+      isDefault: true,
+      config: {
+        filter: {
+          kind: 'predicate',
+          fieldId: statusField.fieldId,
+          operator: 'EQ',
+          value: { type: 'STRING', value: 'open' }
+        },
+        sorts: [{ fieldId: dueField.fieldId, direction: 'ASC' }],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: dueField.fieldId,
+          colorFieldId: statusField.fieldId,
+          weekStartsOn: 0
+        }
+      }
+    })) as unknown as NamedView
+    expect(saved.config.viewType).toBe('calendar')
+    expect(saved.config.calendar).toEqual({
+      dateFieldId: dueField.fieldId,
+      colorFieldId: statusField.fieldId,
+      weekStartsOn: 0
+    })
+
+    const listed = (await callTool(client, 'jimo_list_views', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })) as unknown as NamedView[]
+    expect(listed).toHaveLength(1)
+    expect(listed[0]?.config).toEqual(saved.config)
+
+    const queried = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      viewId: saved.viewId
+    })
+    expect(queried.totalCount).toBe(2)
+    expect(
+      (queried.records as Array<{ fields: Record<string, unknown> }>).map(
+        (record) => record.fields[field.fieldId]
+      )
+    ).toEqual(['Alpha', 'Gamma'])
+
+    const baseConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    const invalidConfigs: unknown[] = [
+      { ...baseConfig, viewType: 'calendar' },
+      { ...baseConfig, viewType: 'calendar', calendar: null },
+      { ...baseConfig, viewType: 'calendar', calendar: {} },
+      {
+        ...baseConfig,
+        viewType: 'calendar',
+        calendar: { dateFieldId: dueField.fieldId, weekStartsOn: 2 }
+      },
+      {
+        ...baseConfig,
+        viewType: 'calendar',
+        calendar: { dateFieldId: '__proto__' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'calendar',
+        calendar: { dateFieldId: dueField.fieldId, colorFieldId: 'constructor' }
+      }
+    ]
+    for (const config of invalidConfigs) {
+      const rejected = await client.callTool({
+        name: 'jimo_save_view',
+        arguments: {
+          baseId: base.baseId,
+          tableId: table.tableId,
+          displayName: 'Invalid Calendar',
+          config
+        }
+      })
+      expect(rejected.isError).toBe(true)
+      expect(namedViewConfigSchema.safeParse(config).success).toBe(false)
+    }
+
+    const prototypeConfig = JSON.parse(
+      '{"filter":{"kind":"matchAll"},"sorts":[],"hiddenFieldIds":[],"columnWidths":{},"viewType":"calendar","calendar":{"dateFieldId":"fld_due","__proto__":{"x":1}}}'
+    ) as unknown
+    expect(namedViewConfigSchema.safeParse(prototypeConfig).success).toBe(false)
+    expect(
+      namedViewConfigSchema.safeParse({
+        ...baseConfig,
+        viewType: 'calendar',
+        calendar: {
+          dateFieldId: dueField.fieldId,
+          colorFieldId: statusField.fieldId,
+          weekStartsOn: 1
+        }
+      }).success
+    ).toBe(true)
+  })
 })
 
 describe('agent MCP config injector', () => {
