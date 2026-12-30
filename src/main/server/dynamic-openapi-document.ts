@@ -220,6 +220,30 @@ export async function buildDynamicOpenApiDocument(
           '200': jsonResponse('Base schema', '#/components/schemas/BaseSchemaSnapshot')
         }
       }
+    },
+    '/api/v1/bases/{baseId}/records/search': {
+      post: {
+        operationId: 'searchBaseRecords',
+        summary: 'Search records across active tables in a base',
+        parameters: [{ name: 'baseId', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: { $ref: '#/components/schemas/BaseRecordSearchRequest' }
+            }
+          }
+        },
+        responses: {
+          '200': jsonResponse(
+            'Cross-table record search results',
+            '#/components/schemas/BaseRecordSearchResponse'
+          ),
+          '400': { description: 'Invalid keyword or search options' },
+          '401': { description: 'LAN access key missing or invalid' },
+          '404': { description: 'Base or table not found' }
+        }
+      }
     }
   }
 
@@ -641,6 +665,73 @@ export async function buildDynamicOpenApiDocument(
           }
         },
         BaseSchemaSnapshot: { type: 'object', additionalProperties: true },
+        BaseRecordSearchRequest: {
+          type: 'object',
+          required: ['keyword'],
+          properties: {
+            keyword: { type: 'string', minLength: 1, maxLength: 200 },
+            limit: { type: 'integer', minimum: 1, maximum: 100 },
+            limitPerTable: { type: 'integer', minimum: 1, maximum: 50 },
+            tableIds: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 50,
+              items: { type: 'string' },
+              description: 'Restrict the search to these active table ids'
+            },
+            preferredTableId: {
+              type: 'string',
+              description: 'Active table id scanned first and used as a ranking tie-breaker'
+            }
+          }
+        },
+        BaseRecordSearchResponse: {
+          type: 'object',
+          required: ['keyword', 'items', 'truncated', 'searchedTableCount', 'totalTableCount'],
+          properties: {
+            keyword: { type: 'string' },
+            items: {
+              type: 'array',
+              items: { $ref: '#/components/schemas/BaseRecordSearchMatch' }
+            },
+            truncated: { type: 'boolean' },
+            truncatedReason: {
+              type: 'string',
+              enum: ['limit', 'per_table_limit', 'time_budget']
+            },
+            searchedTableCount: { type: 'integer' },
+            totalTableCount: { type: 'integer' }
+          }
+        },
+        BaseRecordSearchMatch: {
+          type: 'object',
+          required: [
+            'baseId',
+            'tableId',
+            'tableName',
+            'recordId',
+            'recordLabel',
+            'matchedFieldId',
+            'matchedFieldName',
+            'matchedFieldType',
+            'snippet',
+            'matchCount',
+            'updatedAt'
+          ],
+          properties: {
+            baseId: { type: 'string' },
+            tableId: { type: 'string' },
+            tableName: { type: 'string' },
+            recordId: { type: 'string' },
+            recordLabel: { type: 'string' },
+            matchedFieldId: { type: 'string' },
+            matchedFieldName: { type: 'string' },
+            matchedFieldType: { type: 'string' },
+            snippet: { type: 'string' },
+            matchCount: { type: 'integer' },
+            updatedAt: { type: 'string' }
+          }
+        },
         WorkspaceChangeEvent: {
           type: 'object',
           properties: {

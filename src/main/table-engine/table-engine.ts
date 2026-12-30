@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type {
+  BaseRecordSearchOptions,
+  BaseRecordSearchResponse,
   BaseSchemaSnapshot,
   CatalogBase,
   CatalogField,
@@ -48,6 +50,7 @@ import {
 } from '../sqlite/schema-migrations'
 import { removeSqliteFileSet, SyncDatabase } from '../sqlite/sync-database'
 import { CatalogStore } from './catalog-store'
+import { BaseRecordSearchQuery } from './base-record-search-query'
 import { assertFieldType, buildFieldDefinition } from './field-value-codec'
 import { NamedViewStore } from './named-view-store'
 import {
@@ -382,6 +385,7 @@ export class TableEngine {
   readonly namedViews: NamedViewStore
   readonly records: RecordMutationGateway
   readonly recordBacklinks: RecordBacklinkQuery
+  readonly baseRecordSearch: BaseRecordSearchQuery
   readonly trash: TrashPurgeService
   readonly tabularTransfer: TabularFileTransferService
 
@@ -397,6 +401,7 @@ export class TableEngine {
       this.namedViews = new NamedViewStore(this.database, this.catalog)
       this.records = new RecordMutationGateway(this.database, this.catalog)
       this.recordBacklinks = new RecordBacklinkQuery(this.database, this.catalog)
+      this.baseRecordSearch = new BaseRecordSearchQuery(this.database, this.catalog)
       this.trash = new TrashPurgeService(this.database, this.catalog, this.records)
       this.tabularTransfer = new TabularFileTransferService(this)
     } catch (error) {
@@ -539,6 +544,14 @@ export class TableEngine {
     options?: ListRecordBacklinksOptions
   ): Promise<RecordBacklinkGroup[]> {
     return this.recordBacklinks.listRecordBacklinks(baseId, tableId, recordId, options)
+  }
+
+  async searchBaseRecords(
+    baseId: string,
+    keyword: string,
+    options?: BaseRecordSearchOptions
+  ): Promise<BaseRecordSearchResponse> {
+    return this.baseRecordSearch.searchBaseRecords(baseId, keyword, options)
   }
 
   async commitChangeSet(

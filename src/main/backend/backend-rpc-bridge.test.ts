@@ -49,7 +49,8 @@ describe('backend RPC bridge', () => {
     expect(JIMO_BACKEND_RPC_METHODS).toContain('duplicateTable')
     expect(JIMO_BACKEND_RPC_METHODS).toContain('getStorageStats')
     expect(JIMO_BACKEND_RPC_METHODS).toContain('cleanupStorage')
-    expect(JIMO_BACKEND_RPC_METHODS.length).toBe(40)
+    expect(JIMO_BACKEND_RPC_METHODS).toContain('searchBaseRecords')
+    expect(JIMO_BACKEND_RPC_METHODS.length).toBe(41)
   })
 
   it('dispatches methods against BackendCore', async () => {

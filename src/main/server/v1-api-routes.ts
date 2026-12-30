@@ -24,7 +24,11 @@ import type {
   ExportTabularInput,
   TabularExportValueMode
 } from '@shared/rpc/backend-rpc-contract'
-import type { TabularFormat, TabularImportRequest } from '@shared/catalog/catalog-types'
+import type {
+  BaseRecordSearchOptions,
+  TabularFormat,
+  TabularImportRequest
+} from '@shared/catalog/catalog-types'
 import { buildDynamicOpenApiDocument } from './dynamic-openapi-document'
 import { isLoopbackAddress, resolveRemoteAddress } from './lan-auth-guard'
 
@@ -369,6 +373,44 @@ export function registerV1ApiRoutes(
   app.get('/api/v1/bases/:baseId/schema', async (request) =>
     api.getBaseSchema(pathParam(request, 'baseId'))
   )
+
+  app.post('/api/v1/bases/:baseId/records/search', async (request) => {
+    const baseId = pathParam(request, 'baseId')
+    const body = bodyObject(request)
+    if (typeof body.keyword !== 'string') {
+      throw new JimoError('INVALID_PAYLOAD', 'keyword must be a string')
+    }
+    const options: BaseRecordSearchOptions = {}
+    if (body.limit !== undefined) {
+      if (typeof body.limit !== 'number') {
+        throw new JimoError('INVALID_PAYLOAD', 'limit must be a number')
+      }
+      options.limit = body.limit
+    }
+    if (body.limitPerTable !== undefined) {
+      if (typeof body.limitPerTable !== 'number') {
+        throw new JimoError('INVALID_PAYLOAD', 'limitPerTable must be a number')
+      }
+      options.limitPerTable = body.limitPerTable
+    }
+    if (body.tableIds !== undefined) {
+      if (!Array.isArray(body.tableIds) || body.tableIds.some((entry) => typeof entry !== 'string')) {
+        throw new JimoError('INVALID_PAYLOAD', 'tableIds must be an array of table ids')
+      }
+      options.tableIds = body.tableIds as string[]
+    }
+    if (body.preferredTableId !== undefined) {
+      if (typeof body.preferredTableId !== 'string') {
+        throw new JimoError('INVALID_PAYLOAD', 'preferredTableId must be a string')
+      }
+      options.preferredTableId = body.preferredTableId
+    }
+    return api.searchBaseRecords(
+      baseId,
+      body.keyword,
+      Object.keys(options).length === 0 ? undefined : options
+    )
+  })
 
   app.post('/api/v1/bases/:baseId/tables', mutation(async (request) => {
     const baseId = pathParam(request, 'baseId')

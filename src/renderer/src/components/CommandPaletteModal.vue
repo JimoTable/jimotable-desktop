@@ -1,13 +1,31 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import type { CatalogBase, CatalogTable, NamedView } from '@shared/catalog/catalog-types'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import type {
+  BaseRecordSearchMatch,
+  BaseRecordSearchOptions,
+  BaseRecordSearchResponse,
+  CatalogBase,
+  CatalogTable,
+  NamedView
+} from '@shared/catalog/catalog-types'
+import { foldAsciiCase } from '@shared/query-dsl/ascii-case-fold'
+import { readableJimoErrorMessage } from '../api/jimo-error-message'
+import { runtimeApi } from '../api/runtime-transport'
 import type { CommandPaletteAction } from '../command-palette/command-palette-actions'
+import { splitHighlightSegments } from '../command-palette/highlight-search-segments'
 
 const props = defineProps<{
   visible: boolean
   bases: CatalogBase[]
   tables: CatalogTable[]
   views: NamedView[]
+  activeBaseId?: string | null
+  activeTableId?: string | null
+  searchRecords?: (
+    baseId: string,
+    keyword: string,
+    options?: BaseRecordSearchOptions
+  ) => Promise<BaseRecordSearchResponse>
 }>()
 
 const emit = defineEmits<{
@@ -23,9 +41,23 @@ interface PaletteItem {
   action: CommandPaletteAction
 }
 
+const MAX_SEARCH_CACHE_ENTRIES = 20
+const SEARCH_DEBOUNCE_MS = 200
+
 const query = ref('')
 const selectedIndex = ref(0)
 const inputRef = ref<HTMLInputElement | null>(null)
+const listRef = ref<HTMLElement | null>(null)
+const recordItems = ref<BaseRecordSearchMatch[]>([])
+const searchLoading = ref(false)
+const searchError = ref<string | null>(null)
+const searchTruncated = ref(false)
+const searchSettled = ref(false)
+const isComposing = ref(false)
+
+const searchCache = new Map<string, BaseRecordSearchResponse>()
+let searchSeq = 0
+let searchTimer: ReturnType<typeof setTimeout> | undefined
 
 const staticItems: PaletteItem[] = [
   { id: 'new-base', label: '新建 Base', group: '快捷命令', keywords: 'new base 创建', action: { kind: 'new-base' } },
@@ -68,6 +100,16 @@ const allItems = computed<PaletteItem[]>(() => [
   ...staticItems
 ])
 
+const trimmedQuery = computed(() => query.value.trim())
+const activeKeyword = computed(() => trimmedQuery.value)
+const showRecordSection = computed(
+  () => Boolean(props.activeBaseId) && trimmedQuery.value.length > 0
+)
+const showOneCharHint = computed(
+  () => Boolean(props.activeBaseId) && trimmedQuery.value.length === 1
+)
+const totalItemCount = computed(() => filteredItems.value.length + recordItems.value.length)
+
 function fuzzyRank(item: PaletteItem, term: string): number {
   if (term.length === 0) {
     return 0
@@ -100,25 +142,222 @@ const filteredItems = computed(() => {
     .map((entry) => entry.item)
 })
 
+function cacheKey(baseId: string, tableId: string | null, keyword: string): string {
+  return `${baseId}\0${tableId ?? ''}\0${foldAsciiCase(keyword)}`
+}
+
+function readCache(key: string): BaseRecordSearchResponse | undefined {
+  const cached = searchCache.get(key)
+  if (!cached) {
+    return undefined
+  }
+  searchCache.delete(key)
+  searchCache.set(key, cached)
+  return cached
+}
+
+function writeCache(key: string, response: BaseRecordSearchResponse): void {
+  if (searchCache.has(key)) {
+    searchCache.delete(key)
+  }
+  searchCache.set(key, response)
+  while (searchCache.size > MAX_SEARCH_CACHE_ENTRIES) {
+    const oldest = searchCache.keys().next().value
+    if (oldest === undefined) {
+      break
+    }
+    searchCache.delete(oldest)
+  }
+}
+
+function clearSearchTimer(): void {
+  if (searchTimer !== undefined) {
+    clearTimeout(searchTimer)
+    searchTimer = undefined
+  }
+}
+
+function resetSearchState(): void {
+  recordItems.value = []
+  searchLoading.value = false
+  searchError.value = null
+  searchTruncated.value = false
+  searchSettled.value = false
+}
+
+function cleanupSearchSession(clearCache: boolean): void {
+  searchSeq += 1
+  clearSearchTimer()
+  resetSearchState()
+  if (clearCache) {
+    searchCache.clear()
+  }
+}
+
+function defaultSearchRecords(
+  baseId: string,
+  keyword: string,
+  options?: BaseRecordSearchOptions
+): Promise<BaseRecordSearchResponse> {
+  return runtimeApi.searchBaseRecords(baseId, keyword, options)
+}
+
+function evaluateSearch(): void {
+  if (!props.visible) {
+    return
+  }
+  clearSearchTimer()
+  const baseId = props.activeBaseId ?? null
+  const trimmed = trimmedQuery.value
+  if (!baseId || trimmed.length < 2) {
+    searchSeq += 1
+    resetSearchState()
+    return
+  }
+  const tableId = props.activeTableId ?? null
+  const key = cacheKey(baseId, tableId, trimmed)
+  const cached = readCache(key)
+  if (cached) {
+    searchSeq += 1
+    searchLoading.value = false
+    searchError.value = null
+    searchTruncated.value = cached.truncated === true
+    searchSettled.value = true
+    recordItems.value = cached.items
+    return
+  }
+  const requestToken = (searchSeq += 1)
+  recordItems.value = []
+  searchError.value = null
+  searchTruncated.value = false
+  searchSettled.value = false
+  searchLoading.value = true
+  const keyword = trimmed
+  searchTimer = setTimeout(() => {
+    searchTimer = undefined
+    if (
+      requestToken !== searchSeq ||
+      !props.visible ||
+      (props.activeBaseId ?? null) !== baseId
+    ) {
+      return
+    }
+    const searchFn = props.searchRecords ?? defaultSearchRecords
+    const options: BaseRecordSearchOptions = {
+      limit: 20,
+      limitPerTable: 5,
+      ...(props.activeTableId ? { preferredTableId: props.activeTableId } : {})
+    }
+    Promise.resolve()
+      .then(() => searchFn(baseId, keyword, options))
+      .then((response) => {
+        if (
+          requestToken !== searchSeq ||
+          !props.visible ||
+          (props.activeBaseId ?? null) !== baseId
+        ) {
+          return
+        }
+        writeCache(key, response)
+        searchLoading.value = false
+        searchError.value = null
+        searchTruncated.value = response.truncated === true
+        searchSettled.value = true
+        recordItems.value = response.items
+      })
+      .catch((cause: unknown) => {
+        if (
+          requestToken !== searchSeq ||
+          !props.visible ||
+          (props.activeBaseId ?? null) !== baseId
+        ) {
+          return
+        }
+        searchLoading.value = false
+        searchTruncated.value = false
+        searchSettled.value = true
+        recordItems.value = []
+        const message = readableJimoErrorMessage(cause)
+        searchError.value = message.length > 0 ? message : '搜索记录失败'
+      })
+  }, SEARCH_DEBOUNCE_MS)
+}
+
 watch(
   () => props.visible,
   (visible) => {
     if (!visible) {
+      isComposing.value = false
+      cleanupSearchSession(true)
       return
     }
     query.value = ''
     selectedIndex.value = 0
+    isComposing.value = false
+    searchCache.clear()
+    cleanupSearchSession(false)
     void nextTick(() => inputRef.value?.focus())
   }
 )
 
+watch(
+  () => props.activeBaseId,
+  () => {
+    if (!props.visible) {
+      return
+    }
+    searchCache.clear()
+    evaluateSearch()
+  }
+)
+
+watch(
+  () => props.activeTableId,
+  () => {
+    if (!props.visible) {
+      return
+    }
+    evaluateSearch()
+  }
+)
+
+watch(query, () => {
+  if (!props.visible || isComposing.value) {
+    return
+  }
+  evaluateSearch()
+})
+
 watch(filteredItems, (items) => {
-  if (selectedIndex.value >= items.length) {
-    selectedIndex.value = Math.max(0, items.length - 1)
+  const total = items.length + recordItems.value.length
+  if (selectedIndex.value >= total) {
+    selectedIndex.value = Math.max(0, total - 1)
   }
 })
 
+watch(recordItems, (records) => {
+  const total = filteredItems.value.length + records.length
+  if (selectedIndex.value >= total) {
+    selectedIndex.value = Math.max(0, total - 1)
+  }
+})
+
+watch(
+  selectedIndex,
+  (index) => {
+    const row = listRef.value?.querySelector<HTMLElement>(`[data-row-index="${index}"]`)
+    row?.scrollIntoView?.({ block: 'nearest' })
+  },
+  { flush: 'post' }
+)
+
+onUnmounted(() => {
+  cleanupSearchSession(true)
+})
+
 function close(): void {
+  isComposing.value = false
+  cleanupSearchSession(true)
   emit('update:visible', false)
 }
 
@@ -130,16 +369,54 @@ function execute(item: PaletteItem | undefined): void {
   close()
 }
 
+function executeRecord(record: BaseRecordSearchMatch | undefined): void {
+  if (!record) {
+    return
+  }
+  emit('execute', { kind: 'open-record', tableId: record.tableId, recordId: record.recordId })
+  close()
+}
+
+function executeSelected(): void {
+  const localItem = filteredItems.value[selectedIndex.value]
+  if (localItem) {
+    execute(localItem)
+    return
+  }
+  const recordIndex = selectedIndex.value - filteredItems.value.length
+  executeRecord(recordItems.value[recordIndex])
+}
+
+function onCompositionStart(): void {
+  isComposing.value = true
+  clearSearchTimer()
+  searchSeq += 1
+  searchLoading.value = false
+}
+
+function onCompositionEnd(): void {
+  isComposing.value = false
+  if (props.visible) {
+    evaluateSearch()
+  }
+}
+
 function onKeydown(event: KeyboardEvent): void {
+  if (isComposing.value || event.isComposing || event.keyCode === 229) {
+    return
+  }
   if (event.key === 'ArrowDown') {
     event.preventDefault()
-    selectedIndex.value = Math.min(selectedIndex.value + 1, filteredItems.value.length - 1)
+    selectedIndex.value = Math.min(
+      selectedIndex.value + 1,
+      Math.max(0, totalItemCount.value - 1)
+    )
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
     selectedIndex.value = Math.max(0, selectedIndex.value - 1)
   } else if (event.key === 'Enter') {
     event.preventDefault()
-    execute(filteredItems.value[selectedIndex.value])
+    executeSelected()
   } else if (event.key === 'Escape') {
     event.preventDefault()
     close()
@@ -164,20 +441,23 @@ function onKeydown(event: KeyboardEvent): void {
             v-model="query"
             class="palette-input"
             type="text"
-            placeholder="搜索 Base、数据表、视图或命令…"
+            placeholder="搜索记录、数据表、视图或命令…"
             aria-label="搜索命令"
             autocomplete="off"
             spellcheck="false"
+            @compositionstart="onCompositionStart"
+            @compositionend="onCompositionEnd"
           />
           <kbd class="palette-esc">Esc</kbd>
         </div>
-        <div class="palette-list" role="listbox" aria-label="命令列表">
+        <div ref="listRef" class="palette-list" role="listbox" aria-label="命令列表">
           <button
             v-for="(item, index) in filteredItems"
             :key="item.id"
             type="button"
             class="palette-item"
             :data-command-id="item.id"
+            :data-row-index="index"
             :data-selected="index === selectedIndex"
             role="option"
             :aria-selected="index === selectedIndex"
@@ -187,8 +467,79 @@ function onKeydown(event: KeyboardEvent): void {
             <span class="item-label">{{ item.label }}</span>
             <span class="item-group">{{ item.group }}</span>
           </button>
-          <div v-if="filteredItems.length === 0" class="palette-empty">
+          <div v-if="filteredItems.length === 0 && !showRecordSection" class="palette-empty">
             没有匹配的命令
+          </div>
+
+          <div
+            v-if="showRecordSection"
+            class="palette-record-section"
+            role="group"
+            aria-label="匹配记录"
+          >
+            <div class="palette-section-title">匹配记录</div>
+            <div v-if="showOneCharHint" class="palette-search-hint">
+              输入至少 2 个字符搜索记录
+            </div>
+            <div v-else-if="searchLoading" class="palette-search-status" role="status">
+              正在搜索记录…
+            </div>
+            <div v-else-if="searchError" class="palette-search-error" role="alert">
+              搜索记录失败：{{ searchError }}
+            </div>
+            <template v-else>
+              <button
+                v-for="(record, index) in recordItems"
+                :key="`${record.tableId}:${record.recordId}`"
+                type="button"
+                class="palette-record-item"
+                :data-command-id="`record:${record.tableId}:${record.recordId}`"
+                :data-record-id="record.recordId"
+                :data-row-index="filteredItems.length + index"
+                :data-selected="filteredItems.length + index === selectedIndex"
+                role="option"
+                :aria-selected="filteredItems.length + index === selectedIndex"
+                @mouseenter="selectedIndex = filteredItems.length + index"
+                @click="executeRecord(record)"
+              >
+                <span class="record-head">
+                  <span class="record-label">
+                    <template
+                      v-for="(segment, segmentIndex) in splitHighlightSegments(record.recordLabel, activeKeyword)"
+                      :key="segmentIndex"
+                    >
+                      <mark v-if="segment.matched">{{ segment.text }}</mark>
+                      <span v-else>{{ segment.text }}</span>
+                    </template>
+                  </span>
+                  <span class="record-table-badge">{{ record.tableName }}</span>
+                </span>
+                <span class="record-meta">
+                  <span class="record-field-name">{{ record.matchedFieldName }}</span>
+                  <span v-if="record.matchCount > 1" class="record-more-fields">
+                    +{{ record.matchCount - 1 }} 字段
+                  </span>
+                </span>
+                <span class="record-snippet">
+                  <template
+                    v-for="(segment, segmentIndex) in splitHighlightSegments(record.snippet, activeKeyword)"
+                    :key="segmentIndex"
+                  >
+                    <mark v-if="segment.matched">{{ segment.text }}</mark>
+                    <span v-else>{{ segment.text }}</span>
+                  </template>
+                </span>
+              </button>
+              <div
+                v-if="searchSettled && recordItems.length === 0"
+                class="palette-search-status"
+              >
+                没有匹配的记录
+              </div>
+              <div v-if="searchTruncated" class="palette-search-truncated">
+                仅显示部分匹配，输入更具体关键词可缩小范围
+              </div>
+            </template>
           </div>
         </div>
         <footer class="palette-footer">
@@ -328,6 +679,141 @@ function onKeydown(event: KeyboardEvent): void {
   color: var(--muted-foreground);
   font-size: 12px;
   text-align: center;
+}
+
+.palette-record-section {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.palette-section-title {
+  padding: 2px 9px 4px;
+  color: var(--muted-foreground);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.palette-search-hint,
+.palette-search-status,
+.palette-search-empty {
+  padding: 6px 9px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.palette-search-error {
+  margin: 4px 4px 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--jt-danger-border);
+  border-radius: var(--jt-radius-sm);
+  background: var(--jt-danger-bg);
+  color: var(--jt-danger);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.palette-search-truncated {
+  padding: 5px 9px 4px;
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.palette-record-item {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--jt-radius-md);
+  background: transparent;
+  color: var(--popover-foreground);
+  font-family: var(--jt-font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.palette-record-item:hover {
+  background: var(--accent);
+}
+
+.palette-record-item[data-selected='true'] {
+  background: color-mix(in srgb, var(--primary) 10%, var(--popover));
+  box-shadow: inset 2px 0 var(--primary);
+  color: var(--popover-foreground);
+}
+
+.palette-record-item:focus-visible {
+  outline: none;
+  box-shadow: var(--jt-focus-ring);
+}
+
+.record-head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.record-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--popover-foreground);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.record-table-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.record-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+}
+
+.record-field-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.record-more-fields {
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+
+.record-snippet {
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.record-label mark,
+.record-snippet mark {
+  padding: 0;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--jt-accent) 18%, transparent);
+  color: inherit;
 }
 
 .palette-footer {

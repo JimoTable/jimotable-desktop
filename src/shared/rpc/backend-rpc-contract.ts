@@ -1,5 +1,7 @@
 import type {
   AttachmentItemMetadata,
+  BaseRecordSearchOptions,
+  BaseRecordSearchResponse,
   BaseSchemaSnapshot,
   CatalogBase,
   CatalogField,
@@ -200,6 +202,11 @@ export interface JimoBackendApi {
     recordId: string,
     options?: ListRecordBacklinksOptions
   ): Promise<RecordBacklinkGroup[]>
+  searchBaseRecords(
+    baseId: string,
+    keyword: string,
+    options?: BaseRecordSearchOptions
+  ): Promise<BaseRecordSearchResponse>
   commitChangeSet(
     baseId: string,
     tableId: string,
@@ -258,6 +265,7 @@ export const JIMO_BACKEND_RPC_METHODS = [
   'queryRecords',
   'getRecord',
   'listRecordBacklinks',
+  'searchBaseRecords',
   'commitChangeSet',
   'listTrashTables',
   'listTrashRecords',

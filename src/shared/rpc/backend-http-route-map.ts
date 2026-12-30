@@ -1,4 +1,5 @@
 import type { McpTransportMode } from '../runtime-config/access-config-types'
+import type { BaseRecordSearchOptions } from '../catalog/catalog-types'
 import type { JimoBackendApi } from './backend-rpc-contract'
 
 export type BackendHttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE'
@@ -210,6 +211,18 @@ export function buildBackendHttpRequestDescriptor(
       return {
         method: 'GET',
         path: `/api/v1/bases/${encodeSegment(baseId)}/tables/${encodeSegment(tableId)}/records/${encodeSegment(recordId)}/backlinks${query}`
+      }
+    }
+    case 'searchBaseRecords': {
+      const [baseId, keyword, options] = args as [
+        string,
+        string,
+        BaseRecordSearchOptions | undefined
+      ]
+      return {
+        method: 'POST',
+        path: `/api/v1/bases/${encodeSegment(baseId)}/records/search`,
+        body: { keyword, ...options }
       }
     }
     case 'commitChangeSet': {

@@ -2,6 +2,7 @@ import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mc
 import { ErrorCode, McpError, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import {
   FIELD_TYPES,
+  type BaseRecordSearchOptions,
   type NamedViewConfig,
   type TabularFormat
 } from '@shared/catalog/catalog-types'
@@ -487,6 +488,71 @@ export function createJimoMcpServer(
           tableId,
           recordId,
           limitPerField === undefined ? undefined : { limitPerField }
+        )
+      )
+    }
+  )
+
+  registerTool(
+    'jimo_search_base_records',
+    {
+      description:
+        'Search records across active tables in a base by keyword, returning ranked matches with table and field context.',
+      inputSchema: {
+        baseId: z.string().min(1).describe('Base identifier'),
+        keyword: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .describe('Search keyword (1-200 characters after trimming)'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('Maximum total matches returned (default 20)'),
+        limitPerTable: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe('Maximum matches scanned per table (default 5)'),
+        tableIds: z
+          .array(z.string().min(1))
+          .min(1)
+          .max(50)
+          .optional()
+          .describe('Optional active table ids to restrict the search to'),
+        preferredTableId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional active table id prioritized first')
+      }
+    },
+    async (args) => {
+      const { baseId, keyword, limit, limitPerTable, tableIds, preferredTableId } = args as {
+        baseId: string
+        keyword: string
+        limit?: number
+        limitPerTable?: number
+        tableIds?: string[]
+        preferredTableId?: string
+      }
+      const options: BaseRecordSearchOptions = {
+        ...(limit === undefined ? {} : { limit }),
+        ...(limitPerTable === undefined ? {} : { limitPerTable }),
+        ...(tableIds === undefined ? {} : { tableIds }),
+        ...(preferredTableId === undefined ? {} : { preferredTableId })
+      }
+      return execute(() =>
+        api.searchBaseRecords(
+          baseId,
+          keyword,
+          Object.keys(options).length === 0 ? undefined : options
         )
       )
     }

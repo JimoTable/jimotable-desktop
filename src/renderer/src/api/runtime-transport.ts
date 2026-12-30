@@ -649,6 +649,13 @@ export class RuntimeTransport implements JimoBackendApi {
   ): ReturnType<JimoBackendApi['listRecordBacklinks']> {
     return this.call('listRecordBacklinks', [baseId, tableId, recordId, options])
   }
+  async searchBaseRecords(
+    baseId: string,
+    keyword: string,
+    options?: Parameters<JimoBackendApi['searchBaseRecords']>[2]
+  ): ReturnType<JimoBackendApi['searchBaseRecords']> {
+    return this.call('searchBaseRecords', [baseId, keyword, options])
+  }
 
   async listTrashTables(baseId: string): ReturnType<JimoBackendApi['listTrashTables']> {
     return this.call('listTrashTables', [baseId])

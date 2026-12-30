@@ -44,7 +44,7 @@ const trayKeepAlive = computed(() => props.runtimeStatus?.accessConfig.trayKeepA
 const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
 
 const shortcutRows: ReadonlyArray<{ label: string; keys: string }> = [
-  { label: '命令面板', keys: isMac ? '⌘K' : 'Ctrl+K' },
+  { label: '命令面板与跨表搜索', keys: isMac ? '⌘K' : 'Ctrl+K' },
   { label: '打开设置', keys: isMac ? '⌘,' : 'Ctrl+,' },
   { label: '切换右侧检查器', keys: isMac ? '⌘\\' : 'Ctrl+\\' },
   { label: '复制 / 粘贴单元格', keys: isMac ? '⌘C / ⌘V' : 'Ctrl/Cmd+C / V' },

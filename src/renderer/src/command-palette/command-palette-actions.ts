@@ -9,6 +9,7 @@ export type CommandPaletteAction =
   | { kind: 'new-table' }
   | { kind: 'new-record' }
   | { kind: 'open-transfer' }
+  | { kind: 'open-record'; tableId: string; recordId: string }
   | { kind: 'open-settings'; section?: SettingsSectionId }
   | { kind: 'module'; module: WorkspaceModule }
   | { kind: 'theme'; theme: ThemeMode }

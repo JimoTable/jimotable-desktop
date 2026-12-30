@@ -615,6 +615,14 @@ async function executeCommand(action: CommandPaletteAction): Promise<void> {
       await nextTick()
       recordsWorkspace.value?.openTransfer()
       return
+    case 'open-record':
+      workspace.closeSettings()
+      workspace.setModule('records')
+      if (inspector.recordDirty && !inspector.visible) {
+        inspector.show()
+      }
+      inspector.requestNavigateToLinkedRecord(action.tableId, action.recordId)
+      return
     case 'open-settings':
       workspace.openSettings(action.section)
       return
@@ -760,6 +768,8 @@ async function executeCommand(action: CommandPaletteAction): Promise<void> {
       :bases="workspace.bases"
       :tables="workspace.tables"
       :views="currentViews"
+      :active-base-id="workspace.activeBaseId"
+      :active-table-id="workspace.activeTableId"
       @execute="executeCommand"
     />
 

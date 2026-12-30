@@ -62,6 +62,11 @@ const sampleArgs: Record<keyof JimoBackendApi, readonly unknown[]> = {
   queryRecords: ['base_1', 'tbl_1', { filter: { kind: 'matchAll' } }],
   getRecord: ['base_1', 'tbl_1', 'rec_1'],
   listRecordBacklinks: ['base_1', 'tbl_1', 'rec_1', { limitPerField: 5 }],
+  searchBaseRecords: [
+    'base_1',
+    'keyword',
+    { limit: 20, limitPerTable: 5, preferredTableId: 'tbl_1' }
+  ],
   commitChangeSet: ['base_1', 'tbl_1', { operations: [] }],
   listTrashTables: ['base_1'],
   listTrashRecords: ['base_1', 'tbl_1'],

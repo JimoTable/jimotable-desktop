@@ -5,6 +5,8 @@ import { createServer } from 'node:net'
 import type { FastifyRequest } from 'fastify'
 import {
   type AttachmentItemMetadata,
+  type BaseRecordSearchOptions,
+  type BaseRecordSearchResponse,
   type BaseSchemaSnapshot,
   type CatalogBase,
   type CatalogField,
@@ -802,6 +804,14 @@ export class BackendCore implements JimoBackendApi {
     options?: ListRecordBacklinksOptions
   ): Promise<RecordBacklinkGroup[]> {
     return this.engine.listRecordBacklinks(baseId, tableId, recordId, options)
+  }
+
+  async searchBaseRecords(
+    baseId: string,
+    keyword: string,
+    options?: BaseRecordSearchOptions
+  ): Promise<BaseRecordSearchResponse> {
+    return this.engine.searchBaseRecords(baseId, keyword, options)
   }
 
   async commitChangeSet(

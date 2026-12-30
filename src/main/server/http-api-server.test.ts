@@ -292,6 +292,8 @@ describe('HTTP API server', () => {
     expect(openApi.text).toContain('Name')
     expect(openApi.text).toContain(createdTable.body.tableId)
     expect(openApi.text).toContain('records/query')
+    expect(openApi.text).toContain('records/search')
+    expect(openApi.text).toContain('BaseRecordSearchResponse')
     expect(openApi.text).toContain('/api/v1/events')
     expect(openApi.text).toContain('text/event-stream')
 
@@ -307,6 +309,175 @@ describe('HTTP API server', () => {
         await asset.arrayBuffer()
       }
     }
+  })
+
+  it('searches base records over loopback and rejects malformed payloads', async () => {
+    const directory = createTempDirectory()
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    const status = await core.start()
+    const baseUrl = status.loopbackApiUrl
+
+    const createdBase = await jsonRequest<CatalogBase>(
+      `${baseUrl}/api/v1/bases`,
+      { method: 'POST', ...jsonBody({ displayName: 'Search HTTP Base' }) }
+    )
+    const createdTable = await jsonRequest<CatalogTable>(
+      `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/tables`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          displayName: 'Search HTTP Table',
+          initialFields: [
+            { displayName: 'Title', fieldType: 'short_text' },
+            { displayName: 'Notes', fieldType: 'long_text' }
+          ]
+        })
+      }
+    )
+    const schema = await jsonRequest<{
+      fieldsByTableId: Record<string, Array<{ fieldId: string; displayName: string }>>
+    }>(`${baseUrl}/api/v1/bases/${createdBase.body.baseId}/schema`)
+    const fields = schema.body.fieldsByTableId[createdTable.body.tableId] ?? []
+    const titleField = fields.find((field) => field.displayName === 'Title')
+    const notesField = fields.find((field) => field.displayName === 'Notes')
+    if (!titleField || !notesField) {
+      throw new Error('Expected Title and Notes fields')
+    }
+    const committed = await jsonRequest<{
+      records: Array<{ id: string; fields: Record<string, unknown> }>
+    }>(
+      `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/tables/${createdTable.body.tableId}/records/change-sets:commit`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          operations: [
+            {
+              kind: 'CREATE',
+              fields: {
+                [titleField.fieldId]: 'HTTP findme record',
+                [notesField.fieldId]: 'secondary text'
+              }
+            }
+          ]
+        })
+      }
+    )
+    const recordId = committed.body.records[0]?.id
+
+    const searchUrl = `${baseUrl}/api/v1/bases/${createdBase.body.baseId}/records/search`
+    const searched = await jsonRequest<{
+      keyword: string
+      items: Array<{ recordId: string; tableId: string; matchedFieldId: string }>
+      truncated: boolean
+      searchedTableCount: number
+      totalTableCount: number
+    }>(searchUrl, {
+      method: 'POST',
+      ...jsonBody({
+        keyword: 'findme',
+        limit: 10,
+        limitPerTable: 5,
+        preferredTableId: createdTable.body.tableId
+      })
+    })
+    expect(searched.status).toBe(200)
+    expect(searched.body.keyword).toBe('findme')
+    expect(searched.body.items).toHaveLength(1)
+    expect(searched.body.items[0]).toMatchObject({
+      recordId,
+      tableId: createdTable.body.tableId,
+      matchedFieldId: titleField.fieldId
+    })
+    expect(searched.body.truncated).toBe(false)
+    expect(searched.body.searchedTableCount).toBe(1)
+    expect(searched.body.totalTableCount).toBe(1)
+
+    const invalidKeyword = await jsonRequest<{ error: { code: string } }>(searchUrl, {
+      method: 'POST',
+      ...jsonBody({ keyword: 123 })
+    })
+    expect(invalidKeyword.status).toBe(400)
+    expect(invalidKeyword.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const emptyKeyword = await jsonRequest<{ error: { code: string } }>(searchUrl, {
+      method: 'POST',
+      ...jsonBody({ keyword: '   ' })
+    })
+    expect(emptyKeyword.status).toBe(400)
+    expect(emptyKeyword.body.error.code).toBe('INVALID_QUERY')
+
+    const invalidLimit = await jsonRequest<{ error: { code: string } }>(searchUrl, {
+      method: 'POST',
+      ...jsonBody({ keyword: 'findme', limit: '10' })
+    })
+    expect(invalidLimit.status).toBe(400)
+    expect(invalidLimit.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const invalidTableIds = await jsonRequest<{ error: { code: string } }>(searchUrl, {
+      method: 'POST',
+      ...jsonBody({ keyword: 'findme', tableIds: 'tbl_1' })
+    })
+    expect(invalidTableIds.status).toBe(400)
+    expect(invalidTableIds.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const missingTable = await jsonRequest<{ error: { code: string } }>(searchUrl, {
+      method: 'POST',
+      ...jsonBody({ keyword: 'findme', tableIds: ['tbl_missing'] })
+    })
+    expect(missingTable.status).toBe(404)
+    expect(missingTable.body.error.code).toBe('NOT_FOUND')
+  })
+
+  it('protects base record search with the LAN access key guard', async () => {
+    const directory = createTempDirectory()
+    let spoofedRemote: string | undefined
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      resolveRemoteAddress: () => spoofedRemote
+    })
+    const initial = await core.start()
+    const base = await core.engine.createBase({ displayName: 'LAN Search Base' })
+    const table = await core.engine.createTable({
+      baseId: base.baseId,
+      displayName: 'LAN Search Table',
+      initialFields: [{ displayName: 'Title', fieldType: 'short_text' }]
+    })
+    const schema = await core.engine.getBaseSchema(base.baseId)
+    const field = schema.fieldsByTableId[table.tableId]?.[0]
+    if (!field) {
+      throw new Error('Expected a field')
+    }
+    await core.engine.commitChangeSet(base.baseId, table.tableId, {
+      operations: [{ kind: 'CREATE', fields: { [field.fieldId]: 'lan searchable text' } }]
+    })
+    const lanStatus = await core.updateAccessConfig({ lanEnabled: true })
+    const lanKey = lanStatus.accessConfig.lanAccessKey
+    expect(lanKey.length).toBeGreaterThan(0)
+
+    const searchUrl = `${initial.loopbackApiUrl}/api/v1/bases/${base.baseId}/records/search`
+    const body = JSON.stringify({ keyword: 'searchable' })
+
+    spoofedRemote = '203.0.113.20'
+    const denied = await jsonRequest<{ error: { code: string } }>(searchUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body
+    })
+    expect(denied.status).toBe(401)
+    expect(denied.body.error.code).toBe('UNAUTHORIZED_LAN')
+
+    const allowed = await jsonRequest<{ items: Array<{ tableId: string }> }>(searchUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-jimo-access-key': lanKey },
+      body
+    })
+    expect(allowed.status).toBe(200)
+    expect(allowed.body.items).toHaveLength(1)
+    expect(allowed.body.items[0]?.tableId).toBe(table.tableId)
   })
 
   it('serves tabular preview/import/export and protected attachment downloads', async () => {

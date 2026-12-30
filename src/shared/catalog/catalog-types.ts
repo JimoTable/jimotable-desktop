@@ -255,6 +255,38 @@ export interface RecordBacklinkGroup {
   records: RecordBacklinkItem[]
 }
 
+export type BaseRecordSearchTruncatedReason = 'limit' | 'per_table_limit' | 'time_budget'
+
+export interface BaseRecordSearchOptions {
+  limit?: number
+  limitPerTable?: number
+  tableIds?: string[]
+  preferredTableId?: string
+}
+
+export interface BaseRecordSearchMatch {
+  baseId: string
+  tableId: string
+  tableName: string
+  recordId: string
+  recordLabel: string
+  matchedFieldId: string
+  matchedFieldName: string
+  matchedFieldType: FieldType
+  snippet: string
+  matchCount: number
+  updatedAt: string
+}
+
+export interface BaseRecordSearchResponse {
+  keyword: string
+  items: BaseRecordSearchMatch[]
+  truncated: boolean
+  truncatedReason?: BaseRecordSearchTruncatedReason
+  searchedTableCount: number
+  totalTableCount: number
+}
+
 export interface TrashRecordItem {
   recordId: string
   baseId: string

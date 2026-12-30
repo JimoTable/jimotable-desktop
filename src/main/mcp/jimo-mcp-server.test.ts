@@ -152,6 +152,7 @@ describe('JimoTable MCP server', () => {
       'jimo_query_records',
       'jimo_get_record',
       'jimo_list_record_backlinks',
+      'jimo_search_base_records',
       'jimo_reorder_table',
       'jimo_duplicate_table',
       'jimo_commit_changeset',
@@ -335,6 +336,68 @@ describe('JimoTable MCP strict schemas and named views', () => {
       }
     })
     expect(invalidOperation.isError).toBe(true)
+  })
+
+  it('searches base records through jimo_search_base_records and validates bounds', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+    const created = await core.engine.commitChangeSet(base.baseId, table.tableId, {
+      operations: [
+        { kind: 'CREATE', fields: { [field.fieldId]: 'MCP searchable record' } },
+        { kind: 'CREATE', fields: { [field.fieldId]: 'unrelated row' } }
+      ]
+    })
+    const matchedId = created.records[0]?.id
+
+    const result = (await callTool(client, 'jimo_search_base_records', {
+      baseId: base.baseId,
+      keyword: '  searchable  ',
+      limit: 10,
+      limitPerTable: 5,
+      tableIds: [table.tableId],
+      preferredTableId: table.tableId
+    })) as unknown as {
+      keyword: string
+      items: Array<{ recordId: string; tableId: string; recordLabel: string }>
+      totalTableCount: number
+    }
+    expect(result.keyword).toBe('searchable')
+    expect(result.items).toHaveLength(1)
+    expect(result.items[0]).toMatchObject({
+      recordId: matchedId,
+      tableId: table.tableId,
+      recordLabel: 'MCP searchable record'
+    })
+    expect(result.totalTableCount).toBe(1)
+
+    const invalidPayloads: Array<Record<string, unknown>> = [
+      { baseId: base.baseId, keyword: '   ' },
+      { baseId: base.baseId, keyword: 'x'.repeat(201) },
+      { baseId: base.baseId, keyword: 'x', limit: 0 },
+      { baseId: base.baseId, keyword: 'x', limit: 101 },
+      { baseId: base.baseId, keyword: 'x', limit: 1.5 },
+      { baseId: base.baseId, keyword: 'x', limitPerTable: 0 },
+      { baseId: base.baseId, keyword: 'x', limitPerTable: 51 },
+      { baseId: base.baseId, keyword: 'x', tableIds: [] },
+      {
+        baseId: base.baseId,
+        keyword: 'x',
+        tableIds: Array.from({ length: 51 }, (_, index) => `tbl_${index}`)
+      }
+    ]
+    for (const args of invalidPayloads) {
+      const rejected = await client.callTool({
+        name: 'jimo_search_base_records',
+        arguments: args
+      })
+      expect(rejected.isError, JSON.stringify(args)).toBe(true)
+    }
+
+    const unknownTable = await client.callTool({
+      name: 'jimo_search_base_records',
+      arguments: { baseId: base.baseId, keyword: 'searchable', tableIds: ['tbl_missing'] }
+    })
+    expect(unknownTable.isError).toBe(true)
   })
 
   it('accepts a nested recursive filter and defaults changeset provenance to mcp', async () => {

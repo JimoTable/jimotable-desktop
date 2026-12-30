@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-30
+
+### Added
+- Global Cross-Table Record Search (`Cmd/Ctrl+K` + MCP `jimo_search_base_records`, zero SQLite schema migration with `CATALOG_SCHEMA_VERSION` staying at `1` and zero new dependencies, 100% backward compatible with `v0.1.0–v0.2.1` backups): performance-bounded `BaseRecordSearchQuery` engine with zero `SELECT COUNT(*)`, reverse `rowid` B-tree scans (`ORDER BY rowid DESC LIMIT fetchLimit + 1`), logarithmic `ORDER BY rowid ASC/DESC LIMIT 1` endpoint probes, `20,000`-row chunked scans with a `250ms` wall-clock budget and `truncatedReason` (`limit` / `per_table_limit` / `time_budget`), `single_select`/`multi_select` option label & key pre-matching with column skipping, cheapest-first `OR` predicate ordering, minimal column projection, soft-deleted table/record and cross-Base isolation, and unified ASCII case-folding (`foldAsciiCase`) across SQL, JS matching, highlights, and cache keys; wired through `JimoBackendApi`, `POST /api/v1/bases/:baseId/records/search` (under the existing LAN access-key guard), OpenAPI, `RuntimeTransport`, and MCP `jimo_search_base_records`; upgraded `CommandPaletteModal` (`Cmd/Ctrl+K`) with 200ms debounced `>= 2`-char search, full IME composition guards (Enter/Arrow/Escape/keyCode 229), monotonic stale-response discarding, 20-entry per-session LRU cache, XSS-safe `<mark>` text highlighting, unified keyboard navigation, cross-table/settings/trash record deep-linking with dirty-draft interception, and updated Settings shortcut copy.
+
 ## [0.2.1] - 2026-12-24
 
 ### Added

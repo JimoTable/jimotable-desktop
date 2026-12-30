@@ -1201,6 +1201,7 @@ describe('SettingsView', () => {
     await navItem(wrapper, SECTION_NAV_LABELS.general).trigger('click')
     const text = wrapper.text()
     expect(text).toContain('Ctrl+K')
+    expect(text).toContain('命令面板与跨表搜索')
     expect(text).toContain('Ctrl+,')
     expect(text).toContain('Ctrl+\\')
     expect(text).not.toContain('⌘K')
