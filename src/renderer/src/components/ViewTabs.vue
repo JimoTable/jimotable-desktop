@@ -232,6 +232,14 @@ function handleViewMenu(view: NamedView, key: unknown): void {
         >
           ▤
         </span>
+        <span
+          v-else-if="view.config.viewType === 'gallery'"
+          class="view-type-icon gallery-view-icon"
+          title="画廊视图"
+          aria-hidden="true"
+        >
+          ▩
+        </span>
         <span class="view-tab-name">{{ view.displayName }}</span>
         <span
           v-if="isActive(view) && activeViewDirty"

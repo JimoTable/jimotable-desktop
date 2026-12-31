@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-31
+
+### Added
+- Gallery View (`viewType: 'gallery'` and `gallery: { coverFieldId?, coverFit?, cardSize?, cardFieldIds? }` in `NamedViewConfig`, zero SQLite schema migration with `CATALOG_SCHEMA_VERSION` staying at `1` and zero new dependencies, 100% backward compatible with `v0.1.0–v0.2.2` backups): toolbar `表格 | 看板 | 日历 | 画廊` mode switcher and "画廊设置" popover (attachment cover field selector with explicit "无封面" persistence, `cover` / `contain` crop toggle, `compact` / `medium` / `large` card sizes, and up to 8 card summary fields with explicit `cardFieldIds: []` title-only preservation), `ViewTabs` gallery icon indicator, `GalleryView` monochrome responsive card grid (omitting `.gallery-cover` cleanly for coverless views and non-attachment tables, persistent `selectedRecordId` card highlighting, `IntersectionObserver` viewport enter/exit lazy loading with safe raster MIME allowlist excluding SVG/PDF, 10 MB metadata + decoded byte guard, max-4 concurrency queue with in-flight dedupe, 80-entry LRU `Blob ObjectURL` cache with deferred unpinning and snapshot-detached `URL.revokeObjectURL` cleanup on cover switches/unmount, clickable card relation chips, and Teleported viewport-clamped keyboard-navigable card `⋯` actions), full pagination/filter/sort/search parity, safe schema-change fallback when cover fields are deleted, plus `NamedViewStore` validation, `duplicateTable` gallery field-id remapping, and strict MCP `namedViewConfigSchema` support.
+- Global Image Lightbox Viewer (`ImageLightboxModal` + `image-preview-store`): zero-dependency full-viewport monochrome frosted lightbox mounted at app root, wired to both Gallery card covers (hover zoom button + 220ms disambiguated double-click opening all safe raster images of that cover field including on-demand `>10 MB` images) and `RecordDrawer` image previews (retaining inline text/JSON previews and blocking `image/svg+xml` safely), supporting multi-image navigation (`←`/`→`/buttons/dots), wheel/button/double-click zoom (`25%–400%`), pointer-drag panning, `90°` rotation (`R`), original file download, `Esc`/backdrop close with focus restoration, 5-entry LRU `Blob ObjectURL` cleanup on close/Base-switch/unmount, and workspace `Ctrl/Cmd+Z` undo overlay guarding while open.
+
 ## [0.2.2] - 2026-12-30
 
 ### Added

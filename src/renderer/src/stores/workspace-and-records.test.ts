@@ -5228,3 +5228,414 @@ describe('records store Calendar view', () => {
     }
   })
 })
+
+describe('records store Gallery view', () => {
+  const coverField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_cover',
+    displayName: '封面',
+    fieldType: 'attachment',
+    ordinal: 2,
+    definition: { type: 'attachment', config: {}, nullable: true, defaultValue: null }
+  }
+  const secondCoverField: CatalogField = {
+    ...coverField,
+    fieldId: 'fld_cover_2',
+    displayName: '附图',
+    ordinal: 3
+  }
+  const noteFields: CatalogField[] = Array.from({ length: 10 }, (_, index) => ({
+    ...titleField,
+    fieldId: `fld_gallery_note_${index}`,
+    displayName: `说明 ${index}`,
+    ordinal: 4 + index
+  }))
+  const galleryFields = [
+    titleField,
+    statusField,
+    coverField,
+    secondCoverField,
+    ...noteFields
+  ]
+
+  async function readyGallery() {
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: galleryFields }
+    })
+    const workspace = useWorkspaceStore()
+    await workspace.loadBases()
+    const records = useRecordsStore()
+    await records.loadForActiveTable(true)
+    return { workspace, records }
+  }
+
+  function lastQuery(): RecordQueryRequest | undefined {
+    return fakeApi.queryRecords.mock.calls.at(-1)?.[2] as RecordQueryRequest | undefined
+  }
+
+  it('initializes Gallery with the first attachment cover and keeps standard paginated queries', async () => {
+    const { records } = await readyGallery()
+    records.setFilter({
+      kind: 'predicate',
+      fieldId: statusField.fieldId,
+      operator: 'EQ',
+      value: { type: 'STRING', value: 'todo' }
+    })
+    records.setSorts([{ fieldId: titleField.fieldId, direction: 'DESC' }])
+    records.setGroups([{ fieldId: statusField.fieldId, direction: 'ASC' }])
+    records.setSearchKeyword('alpha')
+    await records.setColumnSummary(titleField.fieldId, 'count_filled')
+    records.limit = 50
+    records.offset = 50
+    records.toggleRecordSelection(record.id)
+    fakeApi.queryRecords.mockClear()
+    fakeApi.queryRecords.mockResolvedValueOnce({
+      records: [record],
+      totalCount: 120,
+      limit: 50,
+      offset: 50,
+      hasMore: true
+    })
+
+    await records.setViewType('gallery')
+
+    expect(records.viewType).toBe('gallery')
+    expect(records.galleryConfig).toEqual({ coverFieldId: coverField.fieldId })
+    expect(records.selectedRecordIds).toEqual([])
+    // Grid-only state is untouched by the Gallery request.
+    expect(records.groups).toEqual([{ fieldId: statusField.fieldId, direction: 'ASC' }])
+    expect(records.columnSummaries).toEqual({ [titleField.fieldId]: 'count_filled' })
+    const request = lastQuery()
+    expect(request).toMatchObject({
+      filter: {
+        kind: 'predicate',
+        fieldId: statusField.fieldId,
+        operator: 'EQ'
+      },
+      searchKeyword: 'alpha',
+      sorts: [{ fieldId: titleField.fieldId, direction: 'DESC' }],
+      limit: 50,
+      offset: 50
+    })
+    expect(request).not.toHaveProperty('groups')
+    expect(request).not.toHaveProperty('summaries')
+    expect(records.limit).toBe(50)
+    expect(records.offset).toBe(50)
+    expect(records.totalCount).toBe(120)
+  })
+
+  it('exposes Gallery config setters with validation, dedupe and the 8-field cap', async () => {
+    const { records } = await readyGallery()
+    await records.setViewType('gallery')
+
+    records.setGalleryCoverField(titleField.fieldId)
+    records.setGalleryCoverField('fld_missing')
+    expect(records.galleryConfig?.coverFieldId).toBe(coverField.fieldId)
+
+    records.setGalleryCoverFit('contain')
+    expect(records.galleryConfig?.coverFit).toBe('contain')
+    records.setGalleryCoverFit('cover')
+    expect(records.galleryConfig?.coverFit).toBe('cover')
+
+    records.setGalleryCardSize('compact')
+    expect(records.galleryConfig?.cardSize).toBe('compact')
+    records.setGalleryCardSize('large')
+    expect(records.galleryConfig?.cardSize).toBe('large')
+
+    records.setGalleryCardFields([
+      secondCoverField.fieldId,
+      noteFields[0]!.fieldId,
+      'fld_missing',
+      noteFields[0]!.fieldId,
+      ...noteFields.map((field) => field.fieldId)
+    ])
+    expect(records.galleryConfig?.cardFieldIds).toEqual(
+      [
+        secondCoverField.fieldId,
+        ...noteFields.slice(0, 7).map((field) => field.fieldId)
+      ]
+    )
+
+    // Switching the cover field removes it from card summary fields.
+    records.setGalleryCoverField(null)
+    records.setGalleryCardFields([
+      secondCoverField.fieldId,
+      noteFields[0]!.fieldId,
+      noteFields[1]!.fieldId
+    ])
+    records.setGalleryCoverField(secondCoverField.fieldId)
+    expect(records.galleryConfig).toEqual({
+      coverFieldId: secondCoverField.fieldId,
+      coverFit: 'cover',
+      cardSize: 'large',
+      cardFieldIds: [noteFields[0]!.fieldId, noteFields[1]!.fieldId]
+    })
+
+    records.setGalleryCoverField(null)
+    expect(records.galleryConfig).toEqual({
+      coverFit: 'cover',
+      cardSize: 'large',
+      cardFieldIds: [noteFields[0]!.fieldId, noteFields[1]!.fieldId]
+    })
+
+    records.setGalleryCardFields([])
+    expect(records.galleryConfig).toEqual({
+      coverFit: 'cover',
+      cardSize: 'large',
+      cardFieldIds: []
+    })
+    expect(Object.hasOwn(records.galleryConfig ?? {}, 'cardFieldIds')).toBe(true)
+    records.setGalleryCoverField(secondCoverField.fieldId)
+    expect(records.galleryConfig?.cardFieldIds).toEqual([])
+    expect(fakeApi.queryRecords).not.toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({ viewId: expect.anything() })
+    )
+  })
+
+  it('preserves an explicit 无封面 choice across view switches and saved gallery views', async () => {
+    const { records } = await readyGallery()
+    await records.setViewType('gallery')
+    expect(records.galleryConfig?.coverFieldId).toBe(coverField.fieldId)
+
+    records.setGalleryCoverField(null)
+    expect(records.galleryConfig).toEqual({})
+    await records.setViewType('grid')
+    await records.setViewType('gallery')
+    expect(records.galleryConfig).toEqual({})
+
+    const savedNoCoverView: NamedView = {
+      ...view,
+      viewId: 'view_gallery_no_cover',
+      displayName: '无封面画廊',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: {}
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([savedNoCoverView])
+    await records.loadViews()
+    await records.applyView(savedNoCoverView.viewId)
+    expect(records.viewType).toBe('gallery')
+    expect(records.galleryConfig).toEqual({})
+    expect(records.isActiveViewDirty).toBe(false)
+
+    const savedOmittedView: NamedView = {
+      ...savedNoCoverView,
+      viewId: 'view_gallery_omitted',
+      displayName: '省略配置画廊',
+      config: {
+        ...savedNoCoverView.config,
+        gallery: undefined
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([savedOmittedView])
+    await records.loadViews()
+    await records.applyView(savedOmittedView.viewId)
+    expect(records.galleryConfig).toEqual({})
+    expect(records.isActiveViewDirty).toBe(false)
+
+    await records.setViewType('grid')
+    await records.setViewType('gallery')
+    expect(records.galleryConfig).toEqual({})
+  })
+
+  it('saves minimal gallery config including 无封面 preferences', async () => {
+    const { records } = await readyGallery()
+    await records.setViewType('gallery')
+    records.setGalleryCoverField(null)
+    records.setGalleryCardSize('large')
+    records.setGalleryCoverFit('contain')
+    fakeApi.saveView.mockImplementation(async (input) => ({
+      viewId: 'view_saved',
+      baseId: input.baseId,
+      tableId: input.tableId,
+      displayName: input.displayName,
+      displayOrder: 0,
+      isDefault: input.isDefault === true,
+      config: input.config,
+      createdAt: now,
+      updatedAt: now
+    }))
+    fakeApi.listViews.mockResolvedValue([])
+
+    await records.saveCurrentAsView('无封面画廊')
+
+    const savedInput = fakeApi.saveView.mock.calls.at(-1)?.[0] as {
+      config: Record<string, unknown>
+    }
+    expect(savedInput.config.viewType).toBe('gallery')
+    expect(savedInput.config.gallery).toEqual({
+      coverFit: 'contain',
+      cardSize: 'large'
+    })
+  })
+
+  it('prunes deleted gallery cover and card fields live while keeping Gallery mode', async () => {
+    const { workspace, records } = await readyGallery()
+    await records.setViewType('gallery')
+    records.setGalleryCardFields([
+      secondCoverField.fieldId,
+      noteFields[0]!.fieldId,
+      noteFields[1]!.fieldId
+    ])
+
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, statusField, secondCoverField, noteFields[1]!]
+      }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+
+    expect(records.viewType).toBe('gallery')
+    expect(records.galleryConfig).toEqual({
+      cardFieldIds: [secondCoverField.fieldId, noteFields[1]!.fieldId]
+    })
+    expect(records.viewNotice).toContain('无封面')
+
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: [titleField, statusField] }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+    expect(records.galleryConfig).toEqual({ cardFieldIds: [] })
+  })
+
+  it('persists explicit empty cardFieldIds through save and reload without title-only snap-back', async () => {
+    const { records } = await readyGallery()
+    await records.setViewType('gallery')
+    records.setGalleryCardFields([])
+    expect(records.galleryConfig).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: []
+    })
+
+    fakeApi.listViews.mockResolvedValue([])
+    fakeApi.saveView.mockImplementation(async (input) => ({
+      viewId: 'view_title_only',
+      baseId: input.baseId,
+      tableId: input.tableId,
+      displayName: input.displayName,
+      displayOrder: 0,
+      isDefault: input.isDefault === true,
+      config: input.config,
+      createdAt: now,
+      updatedAt: now
+    }))
+    await records.saveCurrentAsView('标题-only 画廊', true)
+    const savedInput = fakeApi.saveView.mock.calls.at(-1)?.[0] as {
+      config: NamedView['config']
+    }
+    expect(savedInput.config.gallery).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: []
+    })
+
+    const savedTitleOnlyView: NamedView = {
+      viewId: 'view_title_only',
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: '标题-only 画廊',
+      displayOrder: 0,
+      isDefault: true,
+      config: savedInput.config,
+      createdAt: now,
+      updatedAt: now
+    }
+    fakeApi.listViews.mockResolvedValue([savedTitleOnlyView])
+    await records.loadForActiveTable(true)
+    expect(records.viewType).toBe('gallery')
+    expect(records.galleryConfig).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: []
+    })
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+
+  it('keeps explicit title-only cardFieldIds when schemas later delete fields', async () => {
+    const { workspace, records } = await readyGallery()
+    await records.setViewType('gallery')
+    records.setGalleryCardFields([noteFields[0]!.fieldId])
+    records.setGalleryCardFields([])
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: [titleField, statusField] }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+    expect(records.galleryConfig?.cardFieldIds).toEqual([])
+    expect(Object.hasOwn(records.galleryConfig ?? {}, 'cardFieldIds')).toBe(true)
+  })
+
+  it('notices a gallery cover field whose type changed instead of an attachment', async () => {
+    const { workspace, records } = await readyGallery()
+    await records.setViewType('gallery')
+
+    const retypedCover: CatalogField = {
+      ...coverField,
+      fieldType: 'short_text',
+      definition: {
+        type: 'short_text',
+        config: {},
+        nullable: true,
+        defaultValue: null
+      }
+    }
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: {
+        [table.tableId]: [titleField, statusField, retypedCover, secondCoverField, ...noteFields]
+      }
+    })
+    await workspace.refreshActiveSchema({ silent: true })
+    await nextTick()
+
+    expect(records.viewType).toBe('gallery')
+    expect(records.galleryConfig).toEqual({})
+    expect(records.viewNotice).toContain(coverField.displayName)
+    expect(records.viewNotice).toContain('无封面')
+  })
+
+  it('applies stale saved gallery views cleanly with a recoverable notice', async () => {
+    const { records } = await readyGallery()
+    const staleGalleryView: NamedView = {
+      ...view,
+      viewId: 'view_stale_gallery',
+      displayName: '旧画廊',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: 'fld_deleted_cover',
+          coverFit: 'contain',
+          cardSize: 'large',
+          cardFieldIds: ['fld_deleted_card', noteFields[0]!.fieldId]
+        }
+      }
+    }
+    fakeApi.listViews.mockResolvedValue([staleGalleryView])
+    await records.loadViews()
+    await records.applyView(staleGalleryView.viewId)
+
+    expect(records.viewType).toBe('gallery')
+    expect(records.galleryConfig).toEqual({
+      coverFit: 'contain',
+      cardSize: 'large',
+      cardFieldIds: [noteFields[0]!.fieldId]
+    })
+    expect(records.viewNotice).toContain('无封面')
+    expect(records.isActiveViewDirty).toBe(false)
+  })
+})

@@ -177,13 +177,21 @@ export function isColumnSummaryOpSupported(
 /** Payload cap shared by the table engine and the MCP schema for `NamedViewConfig.fieldOrder`. */
 export const MAX_NAMED_VIEW_FIELD_ORDER = 500
 
-export const NAMED_VIEW_TYPES = ['grid', 'kanban', 'calendar'] as const
+export const NAMED_VIEW_TYPES = ['grid', 'kanban', 'calendar', 'gallery'] as const
 export type NamedViewType = (typeof NAMED_VIEW_TYPES)[number]
 
 export const MAX_KANBAN_CARD_FIELDS = 8
 
 export const CALENDAR_WEEK_STARTS = [0, 1] as const
 export type CalendarWeekStartsOn = (typeof CALENDAR_WEEK_STARTS)[number]
+
+export const MAX_GALLERY_CARD_FIELDS = 8
+
+export const GALLERY_COVER_FITS = ['cover', 'contain'] as const
+export type GalleryCoverFit = (typeof GALLERY_COVER_FITS)[number]
+
+export const GALLERY_CARD_SIZES = ['compact', 'medium', 'large'] as const
+export type GalleryCardSize = (typeof GALLERY_CARD_SIZES)[number]
 
 export interface KanbanViewConfig {
   /** `single_select` field whose options define board columns. */
@@ -201,6 +209,17 @@ export interface CalendarViewConfig {
   colorFieldId?: string
   /** First day of week: 1 = Monday (default), 0 = Sunday. */
   weekStartsOn?: CalendarWeekStartsOn
+}
+
+export interface GalleryViewConfig {
+  /** `attachment` field whose first raster image renders as the card cover. */
+  coverFieldId?: string
+  /** How the cover image fills the card frame; omitted means `'cover'`. */
+  coverFit?: GalleryCoverFit
+  /** Card wall density; omitted means `'medium'`. */
+  cardSize?: GalleryCardSize
+  /** Ordered summary fields displayed on each card (max 8). */
+  cardFieldIds?: string[]
 }
 
 export interface NamedViewConfig {
@@ -225,6 +244,8 @@ export interface NamedViewConfig {
   kanban?: KanbanViewConfig
   /** Calendar-only configuration; omitted for grid and kanban views. */
   calendar?: CalendarViewConfig
+  /** Gallery-only configuration; omitted or `{}` means an auto/default gallery. */
+  gallery?: GalleryViewConfig
 }
 
 export interface NamedView {

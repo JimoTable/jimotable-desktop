@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   COLUMN_SUMMARY_OPS,
   FIELD_TYPES,
+  MAX_GALLERY_CARD_FIELDS,
   MAX_KANBAN_CARD_FIELDS,
   type AttachmentItemMetadata,
   type CatalogField,
@@ -4976,5 +4977,354 @@ describe('TableEngine Calendar named views', () => {
       'High',
       'Low'
     ])
+  })
+})
+
+describe('TableEngine Gallery named views', () => {
+  function emptyViewConfig() {
+    return {
+      filter: { kind: 'matchAll' as const },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+  }
+
+  async function createGalleryFixture(engine: TableEngine) {
+    const fixture = await createBaseWithTable(engine, 'Gallery', 'Assets')
+    const title = await addField(engine, fixture, 'Title', 'short_text')
+    const cover = await addField(engine, fixture, 'Cover', 'attachment')
+    const extraCover = await addField(engine, fixture, 'Extra Cover', 'attachment')
+    const status = await addField(engine, fixture, 'Status', 'single_select', {
+      definition: {
+        type: 'single_select',
+        config: { options: SELECT_OPTIONS },
+        nullable: true,
+        defaultValue: null
+      }
+    })
+    const notes = await addField(engine, fixture, 'Notes', 'short_text')
+    const extra = await addField(engine, fixture, 'Extra', 'short_text')
+    return { fixture, title, cover, extraCover, status, notes, extra }
+  }
+
+  it('persists valid Gallery configs and allows omitted or empty gallery configs', async () => {
+    const engine = createEngine()
+    const { fixture, cover, extraCover, status, notes, extra } =
+      await createGalleryFixture(engine)
+
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Asset wall',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: cover.fieldId,
+          coverFit: 'contain',
+          cardSize: 'large',
+          cardFieldIds: [status.fieldId, notes.fieldId, extra.fieldId]
+        }
+      }
+    })
+    expect(saved.config.viewType).toBe('gallery')
+    expect(saved.config.gallery).toEqual({
+      coverFieldId: cover.fieldId,
+      coverFit: 'contain',
+      cardSize: 'large',
+      cardFieldIds: [status.fieldId, notes.fieldId, extra.fieldId]
+    })
+    const listed = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(listed[0]?.config).toEqual(saved.config)
+
+    const omittedGallery = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Default gallery',
+      config: { ...emptyViewConfig(), viewType: 'gallery' }
+    })
+    expect(omittedGallery.config.viewType).toBe('gallery')
+    expect(omittedGallery.config).not.toHaveProperty('gallery')
+
+    const emptyGallery = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'No cover gallery',
+      config: { ...emptyViewConfig(), viewType: 'gallery', gallery: {} }
+    })
+    expect(emptyGallery.config.viewType).toBe('gallery')
+    expect(emptyGallery.config.gallery).toEqual({})
+
+    const titleOnlyGallery = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Title only gallery',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFieldId: cover.fieldId, cardFieldIds: [] }
+      }
+    })
+    expect(titleOnlyGallery.config.gallery).toEqual({
+      coverFieldId: cover.fieldId,
+      cardFieldIds: []
+    })
+
+    const secondCoverGallery = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Second cover gallery',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFieldId: extraCover.fieldId, coverFit: 'cover', cardSize: 'medium' }
+      }
+    })
+    expect(secondCoverGallery.config.gallery).toEqual({
+      coverFieldId: extraCover.fieldId,
+      coverFit: 'cover',
+      cardSize: 'medium'
+    })
+
+    const gridView = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Grid',
+      config: emptyViewConfig()
+    })
+    expect(gridView.config).not.toHaveProperty('viewType')
+    expect(gridView.config).not.toHaveProperty('gallery')
+  })
+
+  it('rejects malformed Gallery viewType, gallery object, enum values and field ids', async () => {
+    const engine = createEngine()
+    const { fixture, cover, status, notes, extra } = await createGalleryFixture(engine)
+    const invalidConfigs: unknown[] = [
+      { ...emptyViewConfig(), viewType: 'carousel' },
+      { ...emptyViewConfig(), viewType: 'gallery', gallery: null },
+      { ...emptyViewConfig(), viewType: 'gallery', gallery: [] },
+      { ...emptyViewConfig(), viewType: 'gallery', gallery: 'nope' },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFieldId: '' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFieldId: '   ' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFieldId: 42 }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFieldId: '__proto__' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFieldId: 'constructor' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFieldId: 'prototype' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFit: 'fill' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { coverFit: 1 }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardSize: 'huge' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardSize: 2 }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardFieldIds: 'nope' }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardFieldIds: [notes.fieldId, 12] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardFieldIds: [''] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardFieldIds: ['  '] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardFieldIds: [notes.fieldId, notes.fieldId] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardFieldIds: ['__proto__'] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardFieldIds: ['constructor'] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardFieldIds: ['prototype'] }
+      },
+      {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: {
+          cardFieldIds: Array.from(
+            { length: MAX_GALLERY_CARD_FIELDS + 1 },
+            (_, index) => `fld_gallery_card_${index}`
+          )
+        }
+      },
+      // A gallery object present without viewType is still validated.
+      {
+        ...emptyViewConfig(),
+        gallery: { coverFieldId: cover.fieldId, cardFieldIds: [extra.fieldId, extra.fieldId] }
+      }
+    ]
+
+    for (const config of invalidConfigs) {
+      await expectJimoCode(
+        engine.saveView({
+          baseId: fixture.baseId,
+          tableId: fixture.tableId,
+          displayName: 'Invalid gallery',
+          config: config as NamedViewConfig
+        }),
+        'INVALID_PAYLOAD'
+      )
+    }
+
+    const prototypeGallery = JSON.parse(
+      '{"filter":{"kind":"matchAll"},"sorts":[],"hiddenFieldIds":[],"columnWidths":{},"viewType":"gallery","gallery":{"coverFieldId":"fld_cover","__proto__":{"polluted":1}}}'
+    ) as unknown
+    await expectJimoCode(
+      engine.saveView({
+        baseId: fixture.baseId,
+        tableId: fixture.tableId,
+        displayName: 'Prototype gallery',
+        config: prototypeGallery as NamedViewConfig
+      }),
+      'INVALID_PAYLOAD'
+    )
+
+    const accepted = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Max gallery cards',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: status.fieldId,
+          cardFieldIds: Array.from(
+            { length: MAX_GALLERY_CARD_FIELDS },
+            (_, index) => `fld_gallery_card_${index}`
+          )
+        }
+      }
+    })
+    expect(accepted.config.gallery?.cardFieldIds).toHaveLength(MAX_GALLERY_CARD_FIELDS)
+  })
+
+  it('remaps Gallery coverFieldId/cardFieldIds when duplicating a table', async () => {
+    const engine = createEngine()
+    const { fixture, cover, title, status, notes, extra } =
+      await createGalleryFixture(engine)
+    const saved = await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'Asset wall',
+      isDefault: true,
+      config: {
+        ...emptyViewConfig(),
+        filter: filter(status.fieldId, 'EQ', stringValue('open')),
+        sorts: [{ fieldId: title.fieldId, direction: 'ASC' }],
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: cover.fieldId,
+          coverFit: 'contain',
+          cardSize: 'compact',
+          cardFieldIds: [title.fieldId, notes.fieldId, extra.fieldId]
+        }
+      }
+    })
+    await engine.saveView({
+      baseId: fixture.baseId,
+      tableId: fixture.tableId,
+      displayName: 'No cover gallery',
+      config: {
+        ...emptyViewConfig(),
+        viewType: 'gallery',
+        gallery: { cardSize: 'large' }
+      }
+    })
+
+    const copy = await engine.duplicateTable({
+      baseId: fixture.baseId,
+      sourceTableId: fixture.tableId,
+      displayName: 'Assets copy'
+    })
+    const schema = await engine.getBaseSchema(fixture.baseId)
+    const copiedFields = schema.fieldsByTableId[copy.tableId] ?? []
+    const copiedByName = new Map(copiedFields.map((field) => [field.displayName, field]))
+    const copiedViews = await engine.listViews(fixture.baseId, copy.tableId)
+    expect(copiedViews).toHaveLength(2)
+    const copiedGallery = copiedViews.find((view) => view.displayName === 'Asset wall')!
+    expect(copiedGallery.config.viewType).toBe('gallery')
+    expect(copiedGallery.config.gallery).toEqual({
+      coverFieldId: copiedByName.get('Cover')!.fieldId,
+      coverFit: 'contain',
+      cardSize: 'compact',
+      cardFieldIds: [
+        copiedByName.get('Title')!.fieldId,
+        copiedByName.get('Notes')!.fieldId,
+        copiedByName.get('Extra')!.fieldId
+      ]
+    })
+    expect(copiedGallery.config.gallery?.coverFieldId).not.toBe(cover.fieldId)
+    expect(copiedGallery.config.filter).toMatchObject({
+      kind: 'predicate',
+      fieldId: copiedByName.get('Status')!.fieldId
+    })
+    expect(copiedGallery.config.sorts).toEqual([
+      { fieldId: copiedByName.get('Title')!.fieldId, direction: 'ASC' }
+    ])
+    const copiedNoCover = copiedViews.find((view) => view.displayName === 'No cover gallery')!
+    expect(copiedNoCover.config.gallery).toEqual({ cardSize: 'large' })
+
+    const original = await engine.listViews(fixture.baseId, fixture.tableId)
+    expect(
+      original.find((view) => view.viewId === saved.viewId)?.config.gallery
+    ).toEqual(saved.config.gallery)
   })
 })

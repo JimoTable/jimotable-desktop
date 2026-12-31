@@ -10,6 +10,11 @@ import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
 import { readableJimoErrorMessage } from '../api/jimo-error-message'
 import { runtimeApi } from '../api/runtime-transport'
 import { displayFieldValue } from '../query/field-query-value'
+import {
+  isSafeGalleryImageMime,
+  listSafeGalleryImages
+} from '../query/gallery-view-model'
+import { useImagePreviewStore } from '../stores/image-preview-store'
 import { base64ToBytes, bytesToBase64 } from '../transfer/base64-bytes'
 
 const props = defineProps<{
@@ -36,6 +41,8 @@ const emit = defineEmits<{
   'navigate-relation': [payload: { targetTableId: string; targetRecordId: string }]
 }>()
 
+const imagePreview = useImagePreviewStore()
+
 const draft = reactive<Record<string, unknown>>({})
 const draftBaseSnapshot = ref('')
 const draftRecordMeta = reactive<{ id: string | null; version: number | null }>({
@@ -48,7 +55,7 @@ const jsonError = ref<string | null>(null)
 const localError = ref<string | null>(null)
 const relationOptions = ref<Record<string, Array<{ label: string; value: string }>>>({})
 const relationLoading = ref<Record<string, boolean>>({})
-const attachmentPreviews = ref<Record<string, { kind: 'image' | 'text'; content: string }>>({})
+const attachmentPreviews = ref<Record<string, { kind: 'text'; content: string }>>({})
 const attachmentUploading = ref(false)
 const backlinks = ref<RecordBacklinkGroup[]>([])
 const backlinksLoading = ref(false)
@@ -552,19 +559,42 @@ async function uploadAttachments(field: CatalogField, event: Event): Promise<voi
   }
 }
 
-async function previewAttachment(metadata: AttachmentItemMetadata): Promise<void> {
+async function previewAttachment(
+  field: CatalogField,
+  metadata: AttachmentItemMetadata
+): Promise<void> {
   localError.value = null
+  if (isSafeGalleryImageMime(metadata.mimeType)) {
+    const safeImages = listSafeGalleryImages(draft[field.fieldId])
+    const images = safeImages.some((item) => item.attachmentId === metadata.attachmentId)
+      ? safeImages
+      : [metadata]
+    const clickedIndex = images.findIndex(
+      (item) => item.attachmentId === metadata.attachmentId
+    )
+    imagePreview.open(images, clickedIndex < 0 ? 0 : clickedIndex, {
+      title: field.displayName
+    })
+    return
+  }
+  if (metadata.mimeType === 'image/svg+xml') {
+    localError.value = '该文件类型暂不支持内联预览，请下载后查看'
+    return
+  }
   try {
     const attachment = await runtimeApi.readAttachmentBytes(metadata.attachmentId)
     const mimeType = attachment.metadata.mimeType
-    if (mimeType.startsWith('image/')) {
-      attachmentPreviews.value = {
-        ...attachmentPreviews.value,
-        [metadata.attachmentId]: {
-          kind: 'image',
-          content: `data:${mimeType};base64,${attachment.bytesBase64}`
-        }
-      }
+    if (isSafeGalleryImageMime(mimeType)) {
+      const safeImages = listSafeGalleryImages(draft[field.fieldId])
+      const images = safeImages.some((item) => item.attachmentId === metadata.attachmentId)
+        ? safeImages
+        : [metadata]
+      const clickedIndex = images.findIndex(
+        (item) => item.attachmentId === metadata.attachmentId
+      )
+      imagePreview.open(images, clickedIndex < 0 ? 0 : clickedIndex, {
+        title: field.displayName
+      })
       return
     }
     if (
@@ -572,6 +602,12 @@ async function previewAttachment(metadata: AttachmentItemMetadata): Promise<void
       mimeType === 'application/json' ||
       mimeType === 'application/xml'
     ) {
+      if (attachmentPreviews.value[metadata.attachmentId]) {
+        const next = { ...attachmentPreviews.value }
+        delete next[metadata.attachmentId]
+        attachmentPreviews.value = next
+        return
+      }
       const text = new TextDecoder().decode(base64ToBytes(attachment.bytesBase64))
       attachmentPreviews.value = {
         ...attachmentPreviews.value,
@@ -919,7 +955,7 @@ function close(): void {
             <li v-for="item in attachmentItems(field)" :key="item.attachmentId" class="attachment-item">
               <span class="attachment-name" :title="item.fileName">{{ item.fileName }}</span>
               <span class="attachment-size">{{ formatBytes(item.sizeBytes) }}</span>
-              <button type="button" class="form-link" @click="previewAttachment(item)">预览</button>
+              <button type="button" class="form-link" @click="previewAttachment(field, item)">预览</button>
               <button type="button" class="form-link" @click="downloadAttachment(item)">下载</button>
               <button
                 type="button"
@@ -933,14 +969,8 @@ function close(): void {
           </ul>
           <span v-else class="field-hint">尚未上传附件</span>
           <template v-for="item in attachmentItems(field)" :key="`preview-${item.attachmentId}`">
-            <img
-              v-if="attachmentPreviews[item.attachmentId]?.kind === 'image'"
-              :src="attachmentPreviews[item.attachmentId]?.content"
-              :alt="item.fileName"
-              class="attachment-image"
-            />
             <pre
-              v-else-if="attachmentPreviews[item.attachmentId]?.kind === 'text'"
+              v-if="attachmentPreviews[item.attachmentId]?.kind === 'text'"
               class="attachment-text-preview"
             >{{ attachmentPreviews[item.attachmentId]?.content }}</pre>
           </template>
@@ -1420,14 +1450,6 @@ function close(): void {
 .attachment-remove:hover {
   color: var(--jt-danger);
   background: var(--jt-danger-bg);
-}
-
-.attachment-image {
-  max-width: 100%;
-  max-height: 180px;
-  object-fit: contain;
-  border: 1px solid var(--jt-border);
-  border-radius: var(--jt-radius-sm);
 }
 
 .attachment-text-preview {

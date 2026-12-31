@@ -13,6 +13,7 @@ import type { CommandPaletteAction } from './command-palette/command-palette-act
 import AppTitlebar from './components/AppTitlebar.vue'
 import BaseSidebar from './components/BaseSidebar.vue'
 import CommandPaletteModal from './components/CommandPaletteModal.vue'
+import ImageLightboxModal from './components/ImageLightboxModal.vue'
 import SettingsView from './components/settings/SettingsView.vue'
 import RecordsWorkspaceView from './views/RecordsWorkspaceView.vue'
 import RightInspectorPane from './components/RightInspectorPane.vue'
@@ -822,6 +823,7 @@ async function executeCommand(action: CommandPaletteAction): Promise<void> {
         </p>
       </div>
     </a-modal>
+    <ImageLightboxModal />
   </div>
 </template>
 

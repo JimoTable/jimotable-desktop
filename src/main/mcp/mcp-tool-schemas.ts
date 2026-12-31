@@ -2,6 +2,9 @@ import { z } from 'zod'
 import {
   COLUMN_SUMMARY_OPS,
   FIELD_TYPES,
+  GALLERY_CARD_SIZES,
+  GALLERY_COVER_FITS,
+  MAX_GALLERY_CARD_FIELDS,
   MAX_KANBAN_CARD_FIELDS,
   MAX_NAMED_VIEW_FIELD_ORDER,
   NAMED_VIEW_TYPES,
@@ -375,6 +378,36 @@ const calendarConfigSchema = z.preprocess(
   })
 )
 
+const galleryFieldIdSchema = z
+  .string()
+  .min(1)
+  .refine((fieldId) => fieldId.trim().length > 0, {
+    message: 'gallery field ids must be non-empty'
+  })
+  .refine((fieldId) => !FORBIDDEN_CONFIG_KEYS.has(fieldId), {
+    message: 'gallery field ids must not be prototype-sensitive keys'
+  })
+
+const galleryCardFieldIdsSchema = z
+  .array(galleryFieldIdSchema)
+  .max(MAX_GALLERY_CARD_FIELDS)
+  .refine((fieldIds) => new Set(fieldIds).size === fieldIds.length, {
+    message: 'gallery cardFieldIds must not contain duplicate field ids'
+  })
+  .describe(`Ordered card summary field ids (at most ${MAX_GALLERY_CARD_FIELDS})`)
+
+const galleryConfigSchema = z.preprocess(
+  rejectForbiddenConfigKeys,
+  z.object({
+    coverFieldId: galleryFieldIdSchema
+      .optional()
+      .describe('Attachment field supplying card cover images; omit for no cover'),
+    coverFit: z.enum([...GALLERY_COVER_FITS]).optional().describe('Cover image fit mode'),
+    cardSize: z.enum([...GALLERY_CARD_SIZES]).optional().describe('Card wall density'),
+    cardFieldIds: galleryCardFieldIdsSchema.optional()
+  })
+)
+
 export const namedViewConfigSchema = z.object({
   filter: queryFilterNodeSchema.describe('Saved filter tree'),
   sorts: z
@@ -400,7 +433,8 @@ export const namedViewConfigSchema = z.object({
     .optional()
     .describe('View form; omitted or grid uses the data grid'),
   kanban: kanbanConfigSchema.optional().describe('Kanban board configuration'),
-  calendar: calendarConfigSchema.optional().describe('Calendar view configuration')
+  calendar: calendarConfigSchema.optional().describe('Calendar view configuration'),
+  gallery: galleryConfigSchema.optional().describe('Gallery view configuration')
 }).superRefine((value, ctx) => {
   if (value.viewType === 'kanban' && value.kanban === undefined) {
     ctx.addIssue({

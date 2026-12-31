@@ -1,8 +1,12 @@
 import {
   COLUMN_SUMMARY_OPS,
+  GALLERY_CARD_SIZES,
+  GALLERY_COVER_FITS,
+  MAX_GALLERY_CARD_FIELDS,
   MAX_KANBAN_CARD_FIELDS,
   MAX_NAMED_VIEW_FIELD_ORDER,
   NAMED_VIEW_TYPES,
+  type GalleryViewConfig,
   type NamedView,
   type NamedViewConfig,
   type WorkspaceDensity
@@ -171,6 +175,22 @@ export function remapNamedViewConfigFieldIds(
         : {})
     }
   }
+  if (config.gallery !== undefined) {
+    const gallery: GalleryViewConfig = {}
+    if (config.gallery.coverFieldId !== undefined) {
+      gallery.coverFieldId = remapId(config.gallery.coverFieldId)
+    }
+    if (config.gallery.coverFit !== undefined) {
+      gallery.coverFit = config.gallery.coverFit
+    }
+    if (config.gallery.cardSize !== undefined) {
+      gallery.cardSize = config.gallery.cardSize
+    }
+    if (config.gallery.cardFieldIds !== undefined) {
+      gallery.cardFieldIds = config.gallery.cardFieldIds.map((fieldId) => remapId(fieldId))
+    }
+    remapped.gallery = gallery
+  }
   return remapped
 }
 
@@ -280,6 +300,50 @@ function validateKanbanConfig(value: unknown): void {
   }
 }
 
+function validateGalleryConfig(value: unknown): void {
+  if (!isPlainObject(value)) {
+    throw new JimoError('INVALID_PAYLOAD', 'View gallery config must be an object')
+  }
+  assertNoForbiddenKeys(value, 'View gallery')
+  if (value.coverFieldId !== undefined) {
+    assertFieldIdReference(value.coverFieldId, 'View gallery coverFieldId')
+  }
+  if (
+    value.coverFit !== undefined &&
+    !(GALLERY_COVER_FITS as readonly string[]).includes(value.coverFit as string)
+  ) {
+    throw new JimoError('INVALID_PAYLOAD', 'View gallery coverFit must be cover or contain')
+  }
+  if (
+    value.cardSize !== undefined &&
+    !(GALLERY_CARD_SIZES as readonly string[]).includes(value.cardSize as string)
+  ) {
+    throw new JimoError('INVALID_PAYLOAD', 'View gallery cardSize must be compact, medium, or large')
+  }
+  if (value.cardFieldIds !== undefined) {
+    if (!Array.isArray(value.cardFieldIds)) {
+      throw new JimoError('INVALID_PAYLOAD', 'View gallery cardFieldIds must be an array')
+    }
+    if (value.cardFieldIds.length > MAX_GALLERY_CARD_FIELDS) {
+      throw new JimoError(
+        'INVALID_PAYLOAD',
+        `View gallery supports at most ${MAX_GALLERY_CARD_FIELDS} card fields`
+      )
+    }
+    const seen = new Set<string>()
+    for (const fieldId of value.cardFieldIds) {
+      const validId = assertFieldIdReference(fieldId, 'View gallery cardFieldIds')
+      if (seen.has(validId)) {
+        throw new JimoError(
+          'INVALID_PAYLOAD',
+          `View gallery cardFieldIds contains a duplicate: ${validId}`
+        )
+      }
+      seen.add(validId)
+    }
+  }
+}
+
 function validateViewConfig(config: unknown): NamedViewConfig {
   if (!isPlainObject(config)) {
     throw new JimoError('INVALID_PAYLOAD', 'View config must be an object')
@@ -314,7 +378,10 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   }
   if (config.viewType !== undefined) {
     if (typeof config.viewType !== 'string' || !VIEW_TYPES.has(config.viewType)) {
-      throw new JimoError('INVALID_PAYLOAD', 'View viewType must be grid, kanban, or calendar')
+      throw new JimoError(
+        'INVALID_PAYLOAD',
+        'View viewType must be grid, kanban, calendar, or gallery'
+      )
     }
   }
   if (config.viewType === 'kanban' && config.kanban === undefined) {
@@ -328,6 +395,9 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   }
   if (config.calendar !== undefined) {
     validateCalendarConfig(config.calendar)
+  }
+  if (config.gallery !== undefined) {
+    validateGalleryConfig(config.gallery)
   }
   if (config.columnSummaries !== undefined) {
     if (!isPlainObject(config.columnSummaries)) {

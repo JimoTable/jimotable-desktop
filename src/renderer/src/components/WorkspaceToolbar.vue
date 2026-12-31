@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import {
+  MAX_GALLERY_CARD_FIELDS,
   MAX_KANBAN_CARD_FIELDS,
   type CalendarViewConfig,
   type CalendarWeekStartsOn,
   type CatalogField,
+  type GalleryCardSize,
+  type GalleryCoverFit,
+  type GalleryViewConfig,
   type KanbanViewConfig,
   type NamedViewType
 } from '@shared/catalog/catalog-types'
@@ -15,6 +19,11 @@ import type {
 } from '@shared/query-dsl/query-dsl-types'
 import { isGroupableField, pickDefaultGroupField } from '../query/group-field-strategy'
 import { isCalendarDateField } from '../query/calendar-view-model'
+import {
+  isGalleryAttachmentField,
+  resolveGalleryCardFields,
+  resolveGalleryTitleField
+} from '../query/gallery-view-model'
 import FilterBuilderPopover from './FilterBuilderPopover.vue'
 import SortBuilderPopover from './SortBuilderPopover.vue'
 
@@ -30,11 +39,13 @@ const props = withDefaults(
     viewType?: NamedViewType
     kanbanConfig?: KanbanViewConfig | null
     calendarConfig?: CalendarViewConfig | null
+    galleryConfig?: GalleryViewConfig | null
   }>(),
   {
     viewType: 'grid',
     kanbanConfig: null,
-    calendarConfig: null
+    calendarConfig: null,
+    galleryConfig: null
   }
 )
 
@@ -53,6 +64,10 @@ const emit = defineEmits<{
   'set-calendar-date-field': [fieldId: string]
   'set-calendar-color-field': [fieldId: string | null]
   'set-calendar-week-starts-on': [weekStartsOn: CalendarWeekStartsOn]
+  'set-gallery-cover-field': [fieldId: string | null]
+  'set-gallery-cover-fit': [fit: GalleryCoverFit]
+  'set-gallery-card-size': [size: GalleryCardSize]
+  'set-gallery-card-fields': [fieldIds: string[]]
   refresh: []
 }>()
 
@@ -60,6 +75,7 @@ const groupVisible = ref(false)
 const fieldsVisible = ref(false)
 const kanbanSettingsVisible = ref(false)
 const calendarSettingsVisible = ref(false)
+const gallerySettingsVisible = ref(false)
 const localSearch = ref(props.searchKeyword)
 const fieldSearch = ref('')
 const draggedFieldId = ref<string | null>(null)
@@ -376,6 +392,54 @@ const calendarColorFieldOptions = computed(() => [
   }))
 ])
 
+const galleryAttachmentFields = computed(() =>
+  props.fields.filter((field) => isGalleryAttachmentField(field))
+)
+
+const galleryCoverFieldId = computed(() => {
+  const fieldId = props.galleryConfig?.coverFieldId ?? ''
+  return galleryAttachmentFields.value.some((field) => field.fieldId === fieldId)
+    ? fieldId
+    : ''
+})
+
+const galleryCoverFieldOptions = computed(() => [
+  { label: '无封面', value: '' },
+  ...galleryAttachmentFields.value.map((field) => ({
+    label: field.displayName,
+    value: field.fieldId
+  }))
+])
+
+const galleryCoverFit = computed<GalleryCoverFit>(() =>
+  props.galleryConfig?.coverFit === 'contain' ? 'contain' : 'cover'
+)
+
+const galleryCardSize = computed<GalleryCardSize>(() => {
+  const size = props.galleryConfig?.cardSize
+  return size === 'compact' || size === 'large' ? size : 'medium'
+})
+
+const galleryTitleField = computed(() =>
+  resolveGalleryTitleField(props.fields, galleryCoverFieldId.value || null)
+)
+
+const galleryCardFieldIds = computed(() =>
+  resolveGalleryCardFields(
+    props.fields,
+    props.galleryConfig ?? null,
+    galleryTitleField.value?.fieldId ?? null
+  ).map((field) => field.fieldId)
+)
+
+const galleryCardCandidateFields = computed(() =>
+  props.fields.filter(
+    (field) =>
+      field.fieldId !== galleryCoverFieldId.value &&
+      field.fieldId !== galleryTitleField.value?.fieldId
+  )
+)
+
 function setViewType(nextType: NamedViewType): void {
   if (props.viewType !== nextType) {
     emit('update:viewType', nextType)
@@ -420,6 +484,40 @@ function setCalendarWeekStartsOn(value: CalendarWeekStartsOn): void {
   if (value !== calendarWeekStartsOn.value) {
     emit('set-calendar-week-starts-on', value)
   }
+}
+
+function changeGalleryCoverField(value: unknown): void {
+  const fieldId = String(value ?? '')
+  if (fieldId === galleryCoverFieldId.value) {
+    return
+  }
+  emit('set-gallery-cover-field', fieldId || null)
+}
+
+function setGalleryCoverFit(fit: GalleryCoverFit): void {
+  if (fit !== galleryCoverFit.value) {
+    emit('set-gallery-cover-fit', fit)
+  }
+}
+
+function setGalleryCardSize(size: GalleryCardSize): void {
+  if (size !== galleryCardSize.value) {
+    emit('set-gallery-card-size', size)
+  }
+}
+
+function toggleGalleryCardField(field: CatalogField): void {
+  const current = galleryCardFieldIds.value
+  const checked = current.includes(field.fieldId)
+  if (!checked && current.length >= MAX_GALLERY_CARD_FIELDS) {
+    return
+  }
+  emit(
+    'set-gallery-card-fields',
+    checked
+      ? current.filter((fieldId) => fieldId !== field.fieldId)
+      : [...current, field.fieldId]
+  )
 }
 
 watch(
@@ -496,6 +594,17 @@ watch(fieldsVisible, (open) => {
         @click="setViewType('calendar')"
       >
         日历
+      </button>
+      <button
+        type="button"
+        role="radio"
+        class="view-type-option"
+        :class="{ active: viewType === 'gallery' }"
+        :aria-checked="viewType === 'gallery'"
+        data-view-type="gallery"
+        @click="setViewType('gallery')"
+      >
+        画廊
       </button>
     </div>
     <span class="ghost-divider" aria-hidden="true" />
@@ -889,6 +998,141 @@ watch(fieldsVisible, (open) => {
       </template>
     </a-popover>
 
+    <a-popover
+      v-if="viewType === 'gallery'"
+      v-model:popup-visible="gallerySettingsVisible"
+      trigger="click"
+      position="bl"
+      :content-style="{ padding: '0' }"
+    >
+      <button
+        type="button"
+        class="ghost-tool"
+        :class="{
+          active:
+            galleryCoverFieldId !== '' ||
+            galleryCoverFit === 'contain' ||
+            galleryCardSize !== 'medium'
+        }"
+        aria-label="画廊设置"
+      >
+        画廊设置
+      </button>
+      <template #content>
+        <div class="jt-popover-panel gallery-settings-panel">
+          <header class="jt-popover-header">
+            <strong class="jt-popover-title">画廊设置</strong>
+          </header>
+          <div class="gallery-settings-section">
+            <span class="kanban-settings-label">封面字段</span>
+            <p v-if="galleryAttachmentFields.length === 0" class="jt-popover-empty">
+              当前数据表没有附件字段，请先新建附件字段，或保持「无封面」。
+            </p>
+            <a-select
+              v-else
+              :model-value="galleryCoverFieldId"
+              size="mini"
+              :options="galleryCoverFieldOptions"
+              class="gallery-cover-select"
+              aria-label="画廊封面字段"
+              @change="changeGalleryCoverField"
+            />
+          </div>
+          <div v-if="galleryCoverFieldId !== ''" class="gallery-settings-section">
+            <span class="kanban-settings-label">裁剪方式</span>
+            <div class="jt-segment" role="group" aria-label="封面裁剪方式">
+              <button
+                type="button"
+                class="jt-segment-button gallery-cover-fit-button"
+                :class="{ active: galleryCoverFit === 'cover' }"
+                :aria-pressed="galleryCoverFit === 'cover'"
+                @click="setGalleryCoverFit('cover')"
+              >
+                铺满
+              </button>
+              <button
+                type="button"
+                class="jt-segment-button gallery-cover-fit-button"
+                :class="{ active: galleryCoverFit === 'contain' }"
+                :aria-pressed="galleryCoverFit === 'contain'"
+                @click="setGalleryCoverFit('contain')"
+              >
+                完整
+              </button>
+            </div>
+          </div>
+          <div class="gallery-settings-section">
+            <span class="kanban-settings-label">卡片尺寸</span>
+            <div class="jt-segment" role="group" aria-label="卡片尺寸">
+              <button
+                type="button"
+                class="jt-segment-button gallery-card-size-button"
+                :class="{ active: galleryCardSize === 'compact' }"
+                :aria-pressed="galleryCardSize === 'compact'"
+                @click="setGalleryCardSize('compact')"
+              >
+                紧凑
+              </button>
+              <button
+                type="button"
+                class="jt-segment-button gallery-card-size-button"
+                :class="{ active: galleryCardSize === 'medium' }"
+                :aria-pressed="galleryCardSize === 'medium'"
+                @click="setGalleryCardSize('medium')"
+              >
+                适中
+              </button>
+              <button
+                type="button"
+                class="jt-segment-button gallery-card-size-button"
+                :class="{ active: galleryCardSize === 'large' }"
+                :aria-pressed="galleryCardSize === 'large'"
+                @click="setGalleryCardSize('large')"
+              >
+                大卡片
+              </button>
+            </div>
+          </div>
+          <div class="gallery-settings-section">
+            <div class="kanban-settings-heading">
+              <span class="kanban-settings-label">卡片展示字段</span>
+              <span class="group-limit">
+                {{ galleryCardFieldIds.length }}/{{ MAX_GALLERY_CARD_FIELDS }}
+              </span>
+            </div>
+            <div class="gallery-card-fields-list">
+              <label
+                v-for="field in galleryCardCandidateFields"
+                :key="field.fieldId"
+                class="kanban-card-field-row gallery-card-field-row"
+                :class="{
+                  disabled:
+                    !galleryCardFieldIds.includes(field.fieldId) &&
+                    galleryCardFieldIds.length >= MAX_GALLERY_CARD_FIELDS
+                }"
+                :data-field-id="field.fieldId"
+              >
+                <input
+                  type="checkbox"
+                  :checked="galleryCardFieldIds.includes(field.fieldId)"
+                  :disabled="
+                    !galleryCardFieldIds.includes(field.fieldId) &&
+                    galleryCardFieldIds.length >= MAX_GALLERY_CARD_FIELDS
+                  "
+                  @change="toggleGalleryCardField(field)"
+                />
+                <span class="field-toggle-name">{{ field.displayName }}</span>
+                <span class="field-toggle-type">{{ field.fieldType }}</span>
+              </label>
+              <p v-if="galleryCardCandidateFields.length === 0" class="jt-popover-empty">
+                没有可展示的字段。
+              </p>
+            </div>
+          </div>
+        </div>
+      </template>
+    </a-popover>
+
     <span class="toolbar-spacer" />
     <button
       type="button"
@@ -1197,12 +1441,14 @@ watch(fieldsVisible, (open) => {
 }
 
 .kanban-settings-panel,
-.calendar-settings-panel {
+.calendar-settings-panel,
+.gallery-settings-panel {
   width: 340px;
 }
 
 .kanban-settings-section,
-.calendar-settings-section {
+.calendar-settings-section,
+.gallery-settings-section {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1210,7 +1456,8 @@ watch(fieldsVisible, (open) => {
 }
 
 .kanban-settings-section + .kanban-settings-section,
-.calendar-settings-section + .calendar-settings-section {
+.calendar-settings-section + .calendar-settings-section,
+.gallery-settings-section + .gallery-settings-section {
   border-top: 1px solid var(--border);
 }
 
@@ -1231,11 +1478,13 @@ watch(fieldsVisible, (open) => {
 }
 
 .calendar-date-select,
-.calendar-color-select {
+.calendar-color-select,
+.gallery-cover-select {
   width: 100%;
 }
 
-.kanban-card-fields-list {
+.kanban-card-fields-list,
+.gallery-card-fields-list {
   display: flex;
   max-height: 240px;
   flex-direction: column;

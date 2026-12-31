@@ -1,11 +1,15 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import {
+  MAX_GALLERY_CARD_FIELDS,
   MAX_KANBAN_CARD_FIELDS,
   type CalendarViewConfig,
   type CalendarWeekStartsOn,
   type CatalogField,
   type ColumnSummaryOp,
+  type GalleryCardSize,
+  type GalleryCoverFit,
+  type GalleryViewConfig,
   type KanbanViewConfig,
   type NamedView,
   type NamedViewType
@@ -37,11 +41,16 @@ import {
   buildNamedViewConfigFromWorkingState,
   findInvalidFilterFieldIds,
   isNamedViewConfigDirty,
+  normalizeGalleryConfig,
   orderFieldsByView,
   reconcileNamedViewConfig,
   sameFieldOrder,
   type NamedViewWorkingState
 } from '../query/named-view-config-diff'
+import {
+  isGalleryAttachmentField,
+  resolveDefaultGalleryConfig
+} from '../query/gallery-view-model'
 import { resolveKanbanTitleField } from '../query/kanban-board-model'
 import {
   buildCalendarMonthGrid,
@@ -103,6 +112,7 @@ export const useRecordsStore = defineStore('records', () => {
   const viewType = ref<NamedViewType>('grid')
   const kanbanConfig = ref<KanbanViewConfig | null>(null)
   const calendarConfig = ref<CalendarViewConfig | null>(null)
+  const galleryConfig = ref<GalleryViewConfig | null>(null)
   const initialCalendarDate = new Date()
   const calendarYear = ref(initialCalendarDate.getFullYear())
   const calendarMonth = ref(initialCalendarDate.getMonth())
@@ -318,6 +328,27 @@ export const useRecordsStore = defineStore('records', () => {
     return next
   }
 
+  function pruneGalleryCardFieldIds(
+    fields: readonly CatalogField[],
+    coverFieldId: string | undefined,
+    source: readonly string[] | undefined
+  ): string[] {
+    const existingIds = new Set(fields.map((field) => field.fieldId))
+    const seen = new Set<string>()
+    const next: string[] = []
+    for (const fieldId of source ?? []) {
+      if (fieldId === coverFieldId || seen.has(fieldId) || !existingIds.has(fieldId)) {
+        continue
+      }
+      seen.add(fieldId)
+      next.push(fieldId)
+      if (next.length >= MAX_GALLERY_CARD_FIELDS) {
+        break
+      }
+    }
+    return next
+  }
+
   function appendViewNotice(message: string): void {
     const existing = viewNotice.value
     if (!existing) {
@@ -460,6 +491,49 @@ export const useRecordsStore = defineStore('records', () => {
       }
       return changed
     }
+    if (viewType.value === 'gallery') {
+      const current = galleryConfig.value
+      if (!current) {
+        galleryConfig.value = resolveDefaultGalleryConfig(fields)
+        return true
+      }
+      const nextGallery: GalleryViewConfig = { ...current }
+      let galleryChanged = false
+      if (current.coverFieldId !== undefined) {
+        const coverField = fields.find(
+          (field) => field.fieldId === current.coverFieldId
+        )
+        if (!coverField || !isGalleryAttachmentField(coverField)) {
+          delete nextGallery.coverFieldId
+          galleryChanged = true
+          appendViewNotice(
+            coverField
+              ? `原画廊封面字段「${coverField.displayName}」不再是附件字段，已切换为无封面。`
+              : '原画廊封面字段已删除，已切换为无封面。'
+          )
+        }
+      }
+      const currentCardFieldIds = current.cardFieldIds
+      if (currentCardFieldIds !== undefined) {
+        const pruned = pruneGalleryCardFieldIds(
+          fields,
+          nextGallery.coverFieldId,
+          currentCardFieldIds
+        )
+        const unchanged =
+          pruned.length === currentCardFieldIds.length &&
+          pruned.every((fieldId, index) => fieldId === currentCardFieldIds[index])
+        if (!unchanged) {
+          nextGallery.cardFieldIds = pruned
+          galleryChanged = true
+        }
+      }
+      if (galleryChanged) {
+        galleryConfig.value = nextGallery
+        return true
+      }
+      return changed
+    }
     if (viewType.value !== 'kanban') {
       return changed
     }
@@ -547,7 +621,8 @@ export const useRecordsStore = defineStore('records', () => {
       frozenColumns: frozenColumns.value,
       viewType: viewType.value,
       kanban: kanbanConfig.value,
-      calendar: calendarConfig.value
+      calendar: calendarConfig.value,
+      gallery: galleryConfig.value
     }
   }
 
@@ -584,18 +659,25 @@ export const useRecordsStore = defineStore('records', () => {
     frozenColumns.value = reconciled.config.frozenColumns === 1 ? 1 : 0
     const reconciledKanban = reconciled.config.kanban
     const reconciledCalendar = reconciled.config.calendar
+    const reconciledGallery = reconciled.config.gallery
     const nextViewType: NamedViewType =
       reconciled.config.viewType === 'kanban' && reconciledKanban
         ? 'kanban'
         : reconciled.config.viewType === 'calendar' && reconciledCalendar
           ? 'calendar'
-          : 'grid'
+          : reconciled.config.viewType === 'gallery'
+            ? 'gallery'
+            : 'grid'
     const wasCalendar = viewType.value === 'calendar'
     viewType.value = nextViewType
     kanbanConfig.value = reconciledKanban ? normalizeKanbanConfig(reconciledKanban) : null
     calendarConfig.value =
       nextViewType === 'calendar' && reconciledCalendar
         ? normalizeCalendarConfig(reconciledCalendar)
+        : null
+    galleryConfig.value =
+      nextViewType === 'gallery'
+        ? normalizeGalleryConfig(reconciledGallery ?? {}, workspace.fields) ?? {}
         : null
     if (nextViewType === 'calendar' && !wasCalendar) {
       resetCalendarMonthToToday()
@@ -612,6 +694,9 @@ export const useRecordsStore = defineStore('records', () => {
     }
     if (reconciled.calendarFallbackNotice) {
       notices.push(reconciled.calendarFallbackNotice)
+    }
+    if (reconciled.galleryFallbackNotice) {
+      notices.push(reconciled.galleryFallbackNotice)
     }
     viewNotice.value = notices.length > 0 ? notices.join(' ') : null
   }
@@ -636,6 +721,7 @@ export const useRecordsStore = defineStore('records', () => {
     viewType.value = 'grid'
     kanbanConfig.value = null
     calendarConfig.value = null
+    galleryConfig.value = null
     resetCalendarMonthToToday()
     resetCalendarWindowStatus()
     undoStack.value = []
@@ -781,6 +867,16 @@ export const useRecordsStore = defineStore('records', () => {
         // The calendar always asks for one full 42-day window without mutating grid pagination.
         limit: QUERY_DSL_LIMITS.maxPageSize,
         offset: 0
+      }
+    }
+    if (viewType.value === 'gallery') {
+      return {
+        filter: filter.value,
+        searchKeyword: searchKeyword.value.trim() || undefined,
+        sorts: liveSorts,
+        expands: relationExpands.length > 0 ? relationExpands : undefined,
+        limit: limit.value,
+        offset: offset.value
       }
     }
     const summaries = summariesForRequest()
@@ -1305,7 +1401,12 @@ export const useRecordsStore = defineStore('records', () => {
   async function setViewType(nextType: NamedViewType): Promise<void> {
     const previousType = viewType.value
     if (viewType.value === nextType) {
-      if (nextType === 'grid' || activeKanbanGroupField() || activeCalendarDateField()) {
+      if (
+        nextType === 'grid' ||
+        activeKanbanGroupField() ||
+        activeCalendarDateField() ||
+        (nextType === 'gallery' && galleryConfig.value !== null)
+      ) {
         return
       }
     }
@@ -1373,6 +1474,9 @@ export const useRecordsStore = defineStore('records', () => {
       if (previousType !== 'calendar') {
         resetCalendarMonthToToday()
       }
+    }
+    if (nextType === 'gallery' && galleryConfig.value === null) {
+      galleryConfig.value = resolveDefaultGalleryConfig(workspace.fields)
     }
     viewType.value = nextType
     clearSelection()
@@ -1496,6 +1600,58 @@ export const useRecordsStore = defineStore('records', () => {
       ...current,
       colorFieldId: field.fieldId
     })
+  }
+
+  function setGalleryCoverField(fieldId: string | null): void {
+    const current = galleryConfig.value ?? {}
+    if (fieldId === null) {
+      const next: GalleryViewConfig = { ...current }
+      delete next.coverFieldId
+      galleryConfig.value = next
+      return
+    }
+    const field = workspace.fields.find(
+      (candidate) =>
+        candidate.fieldId === fieldId && isGalleryAttachmentField(candidate)
+    )
+    if (!field) {
+      return
+    }
+    const next: GalleryViewConfig = { ...current, coverFieldId: field.fieldId }
+    if (current.cardFieldIds !== undefined) {
+      const cardFieldIds = pruneGalleryCardFieldIds(
+        workspace.fields,
+        field.fieldId,
+        current.cardFieldIds
+      )
+      next.cardFieldIds = cardFieldIds
+    }
+    galleryConfig.value = next
+  }
+
+  function setGalleryCoverFit(fit: GalleryCoverFit): void {
+    if (fit !== 'cover' && fit !== 'contain') {
+      return
+    }
+    galleryConfig.value = { ...galleryConfig.value, coverFit: fit }
+  }
+
+  function setGalleryCardSize(size: GalleryCardSize): void {
+    if (size !== 'compact' && size !== 'medium' && size !== 'large') {
+      return
+    }
+    galleryConfig.value = { ...galleryConfig.value, cardSize: size }
+  }
+
+  function setGalleryCardFields(fieldIds: string[]): void {
+    const current = galleryConfig.value ?? {}
+    const pruned = pruneGalleryCardFieldIds(
+      workspace.fields,
+      current.coverFieldId,
+      fieldIds
+    )
+    const next: GalleryViewConfig = { ...current, cardFieldIds: pruned }
+    galleryConfig.value = next
   }
 
   async function setCalendarWeekStartsOn(
@@ -2547,6 +2703,7 @@ export const useRecordsStore = defineStore('records', () => {
     viewType,
     kanbanConfig,
     calendarConfig,
+    galleryConfig,
     calendarYear,
     calendarMonth,
     calendarWindowTruncated,
@@ -2613,6 +2770,10 @@ export const useRecordsStore = defineStore('records', () => {
     setCalendarMonth,
     shiftCalendarMonth,
     goToCalendarToday,
+    setGalleryCoverField,
+    setGalleryCoverFit,
+    setGalleryCardSize,
+    setGalleryCardFields,
     setError,
     createRecord,
     updateRecordFields,

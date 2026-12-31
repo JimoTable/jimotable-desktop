@@ -22,6 +22,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { parse as parseYaml } from 'yaml'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  MAX_GALLERY_CARD_FIELDS,
   MAX_KANBAN_CARD_FIELDS,
   MAX_NAMED_VIEW_FIELD_ORDER,
   type CatalogBase,
@@ -1396,6 +1397,274 @@ describe('JimoTable MCP strict schemas and named views', () => {
           colorFieldId: statusField.fieldId,
           weekStartsOn: 1
         }
+      }).success
+    ).toBe(true)
+  })
+
+  it('saves, lists and queries Gallery named views with strict gallery schema validation', async () => {
+    const { core, client } = await connectCore()
+    const { base, table, field } = await createFixture(core)
+    const coverField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Cover',
+      fieldType: 'attachment',
+      definition: {
+        type: 'attachment',
+        config: {},
+        nullable: true,
+        defaultValue: null
+      }
+    })) as unknown as CatalogField
+    const statusField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Status',
+      fieldType: 'single_select',
+      definition: {
+        type: 'single_select',
+        config: {
+          options: [
+            { key: 'open', label: '进行中', color: 'blue' },
+            { key: 'done', label: '已完成', color: 'green' }
+          ]
+        },
+        nullable: true,
+        defaultValue: null
+      }
+    })) as unknown as CatalogField
+    const notesField = (await callTool(client, 'jimo_create_field', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Notes',
+      fieldType: 'short_text'
+    })) as unknown as CatalogField
+    await callTool(client, 'jimo_commit_changeset', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      request: {
+        operations: [
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Alpha',
+              [statusField.fieldId]: 'open',
+              [notesField.fieldId]: 'first'
+            }
+          },
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Beta',
+              [statusField.fieldId]: 'done',
+              [notesField.fieldId]: 'second'
+            }
+          },
+          {
+            kind: 'CREATE',
+            fields: {
+              [field.fieldId]: 'Gamma',
+              [statusField.fieldId]: 'open',
+              [notesField.fieldId]: 'third'
+            }
+          }
+        ]
+      }
+    })
+
+    const saved = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Asset wall',
+      isDefault: true,
+      config: {
+        filter: {
+          kind: 'predicate',
+          fieldId: statusField.fieldId,
+          operator: 'EQ',
+          value: { type: 'STRING', value: 'open' }
+        },
+        sorts: [{ fieldId: field.fieldId, direction: 'ASC' }],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: coverField.fieldId,
+          coverFit: 'contain',
+          cardSize: 'large',
+          cardFieldIds: [statusField.fieldId, notesField.fieldId]
+        }
+      }
+    })) as unknown as NamedView
+    expect(saved.config.viewType).toBe('gallery')
+    expect(saved.config.gallery).toEqual({
+      coverFieldId: coverField.fieldId,
+      coverFit: 'contain',
+      cardSize: 'large',
+      cardFieldIds: [statusField.fieldId, notesField.fieldId]
+    })
+
+    const listed = (await callTool(client, 'jimo_list_views', {
+      baseId: base.baseId,
+      tableId: table.tableId
+    })) as unknown as NamedView[]
+    expect(listed).toHaveLength(1)
+    expect(listed[0]?.config).toEqual(saved.config)
+
+    const queried = await callTool(client, 'jimo_query_records', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      viewId: saved.viewId
+    })
+    expect(queried.totalCount).toBe(2)
+    expect(
+      (queried.records as Array<{ fields: Record<string, unknown> }>).map(
+        (record) => record.fields[field.fieldId]
+      )
+    ).toEqual(['Alpha', 'Gamma'])
+
+    const emptyGallery = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'No cover gallery',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: {}
+      }
+    })) as unknown as NamedView
+    expect(emptyGallery.config.gallery).toEqual({})
+
+    const titleOnlyGallery = (await callTool(client, 'jimo_save_view', {
+      baseId: base.baseId,
+      tableId: table.tableId,
+      displayName: 'Title only gallery',
+      config: {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: { coverFieldId: coverField.fieldId, cardFieldIds: [] }
+      }
+    })) as unknown as NamedView
+    expect(titleOnlyGallery.config.gallery).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: []
+    })
+
+    const baseConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {}
+    }
+    const invalidConfigs: unknown[] = [
+      { ...baseConfig, viewType: 'carousel' },
+      { ...baseConfig, viewType: 'gallery', gallery: null },
+      { ...baseConfig, viewType: 'gallery', gallery: [] },
+      { ...baseConfig, viewType: 'gallery', gallery: 'nope' },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { coverFieldId: '__proto__' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { coverFieldId: 'constructor' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { coverFieldId: 'prototype' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { coverFieldId: '' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { coverFit: 'fill' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { cardSize: 'huge' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { cardFieldIds: 'nope' }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { cardFieldIds: [notesField.fieldId, notesField.fieldId] }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { cardFieldIds: ['__proto__'] }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: { cardFieldIds: [''] }
+      },
+      {
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: {
+          cardFieldIds: Array.from(
+            { length: MAX_GALLERY_CARD_FIELDS + 1 },
+            (_, index) => `fld_gallery_card_${index}`
+          )
+        }
+      }
+    ]
+    for (const config of invalidConfigs) {
+      const rejected = await client.callTool({
+        name: 'jimo_save_view',
+        arguments: {
+          baseId: base.baseId,
+          tableId: table.tableId,
+          displayName: 'Invalid Gallery',
+          config
+        }
+      })
+      expect(rejected.isError).toBe(true)
+      expect(namedViewConfigSchema.safeParse(config).success).toBe(false)
+    }
+
+    const prototypeConfig = JSON.parse(
+      '{"filter":{"kind":"matchAll"},"sorts":[],"hiddenFieldIds":[],"columnWidths":{},"viewType":"gallery","gallery":{"coverFieldId":"fld_cover","__proto__":{"x":1}}}'
+    ) as unknown
+    expect(namedViewConfigSchema.safeParse(prototypeConfig).success).toBe(false)
+    expect(
+      namedViewConfigSchema.safeParse({
+        ...baseConfig,
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: coverField.fieldId,
+          coverFit: 'cover',
+          cardSize: 'medium',
+          cardFieldIds: Array.from(
+            { length: MAX_GALLERY_CARD_FIELDS },
+            (_, index) => `fld_gallery_card_${index}`
+          )
+        }
+      }).success
+    ).toBe(true)
+    expect(
+      namedViewConfigSchema.safeParse({
+        ...baseConfig,
+        viewType: 'gallery'
       }).success
     ).toBe(true)
   })

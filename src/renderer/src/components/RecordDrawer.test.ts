@@ -2,9 +2,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, nextTick } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
 import { Switch } from '@arco-design/web-vue'
 import type { AttachmentItemMetadata, CatalogField } from '@shared/catalog/catalog-types'
 import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
+import { useImagePreviewStore } from '../stores/image-preview-store'
 import RecordDrawer from './RecordDrawer.vue'
 import recordDrawerSource from './RecordDrawer.vue?raw'
 import {
@@ -27,7 +29,9 @@ const { fakeRuntimeApi } = vi.hoisted(() => ({
 vi.mock('../api/runtime-transport', () => ({ runtimeApi: fakeRuntimeApi }))
 
 beforeEach(() => {
+  setActivePinia(createPinia())
   fakeRuntimeApi.listRecordBacklinks.mockReset().mockResolvedValue([])
+  fakeRuntimeApi.readAttachmentBytes.mockReset()
   fakeRuntimeApi.queryRecords.mockReset().mockResolvedValue({
     records: [],
     totalCount: 0,
@@ -36,6 +40,185 @@ beforeEach(() => {
     hasMore: false,
     groupBuckets: [],
     summaries: []
+  })
+})
+
+describe('RecordDrawer attachment lightbox and inline preview integration', () => {
+  const attachmentField: CatalogField = {
+    ...field('fld_attachment', 'attachment', {
+      type: 'attachment',
+      config: {},
+      nullable: true,
+      defaultValue: null
+    }),
+    displayName: '附件'
+  }
+
+  function attachmentMeta(
+    attachmentId: string,
+    fileName: string,
+    mimeType: string,
+    sizeBytes = 1024
+  ): AttachmentItemMetadata {
+    return {
+      attachmentId,
+      fileName,
+      mimeType,
+      sizeBytes,
+      sha256: 'sha',
+      createdAt: now
+    }
+  }
+
+  function mountAttachmentDrawer(attachments: AttachmentItemMetadata[]) {
+    return mount(RecordDrawer, {
+      props: {
+        visible: true,
+        record: {
+          ...record,
+          id: 'rec_attachment',
+          fields: { fld_attachment: attachments }
+        },
+        fields: [attachmentField],
+        saving: false,
+        error: null
+      },
+      global: {
+        components: {
+          'a-drawer': DrawerStub,
+          'a-alert': AlertStub,
+          'a-button': ButtonStub,
+          'a-input': InputStub,
+          'a-select': SelectStub,
+          'a-switch': SwitchStub,
+          'a-date-picker': DatePickerStub,
+          ADrawer: DrawerStub,
+          AAlert: AlertStub,
+          AButton: ButtonStub,
+          AInput: InputStub,
+          ASelect: SelectStub,
+          ASwitch: SwitchStub,
+          ADatePicker: DatePickerStub
+        }
+      }
+    })
+  }
+
+  function previewButtonFor(
+    wrapper: ReturnType<typeof mountAttachmentDrawer>,
+    fileName: string
+  ) {
+    const row = wrapper
+      .findAll('.attachment-item')
+      .find((item) => item.find('.attachment-name').text() === fileName)
+    if (!row) {
+      throw new Error(`attachment row not found: ${fileName}`)
+    }
+    const button = row.findAll('button').find((candidate) => candidate.text() === '预览')
+    if (!button) {
+      throw new Error('preview button not found')
+    }
+    return button
+  }
+
+  it('opens the global lightbox at the clicked safe image index without reading bytes inline', async () => {
+    const pngOne = attachmentMeta('att_png_1', 'one.png', 'image/png')
+    const svg = attachmentMeta('att_svg', 'diagram.svg', 'image/svg+xml')
+    const largePng = attachmentMeta(
+      'att_png_2',
+      'big.png',
+      'image/png',
+      16 * 1024 * 1024
+    )
+    const pdf = attachmentMeta('att_pdf', 'manual.pdf', 'application/pdf')
+    const wrapper = mountAttachmentDrawer([pngOne, svg, largePng, pdf])
+    const preview = useImagePreviewStore()
+
+    await previewButtonFor(wrapper, 'one.png').trigger('click')
+    await nextTick()
+    expect(preview.visible).toBe(true)
+    expect(preview.items.map((item) => item.attachmentId)).toEqual([
+      'att_png_1',
+      'att_png_2'
+    ])
+    expect(preview.currentIndex).toBe(0)
+    expect(preview.title).toBe('附件')
+    expect(fakeRuntimeApi.readAttachmentBytes).not.toHaveBeenCalled()
+    expect(wrapper.find('img.attachment-image').exists()).toBe(false)
+    preview.close()
+
+    await previewButtonFor(wrapper, 'big.png').trigger('click')
+    await nextTick()
+    expect(preview.visible).toBe(true)
+    expect(preview.items.map((item) => item.attachmentId)).toEqual([
+      'att_png_1',
+      'att_png_2'
+    ])
+    expect(preview.currentIndex).toBe(1)
+    expect(preview.title).toBe('附件')
+    expect(fakeRuntimeApi.readAttachmentBytes).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('rejects SVG previews and other non-previewable attachments safely without opening the lightbox', async () => {
+    const svg = attachmentMeta('att_svg', 'diagram.svg', 'image/svg+xml')
+    const svgWrapper = mountAttachmentDrawer([svg])
+    const preview = useImagePreviewStore()
+    await previewButtonFor(svgWrapper, 'diagram.svg').trigger('click')
+    await nextTick()
+    expect(svgWrapper.text()).toContain('该文件类型暂不支持内联预览，请下载后查看')
+    expect(preview.visible).toBe(false)
+    expect(fakeRuntimeApi.readAttachmentBytes).not.toHaveBeenCalled()
+    expect(svgWrapper.find('svg').exists()).toBe(false)
+    expect(svgWrapper.find('img').exists()).toBe(false)
+    svgWrapper.unmount()
+
+    const pdf = attachmentMeta('att_pdf', 'manual.pdf', 'application/pdf')
+    fakeRuntimeApi.readAttachmentBytes.mockResolvedValue({
+      metadata: pdf,
+      bytesBase64: btoa('pdf-bytes')
+    })
+    const pdfWrapper = mountAttachmentDrawer([pdf])
+    await previewButtonFor(pdfWrapper, 'manual.pdf').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(fakeRuntimeApi.readAttachmentBytes).toHaveBeenCalledWith('att_pdf')
+    expect(pdfWrapper.text()).toContain('该文件类型暂不支持内联预览，请下载后查看')
+    expect(preview.visible).toBe(false)
+    expect(pdfWrapper.find('pre.attachment-text-preview').exists()).toBe(false)
+    pdfWrapper.unmount()
+  })
+
+  it('keeps text and JSON inline pre previews working and toggles them off cleanly', async () => {
+    const textMeta = attachmentMeta('att_text', 'notes.txt', 'text/plain')
+    const jsonMeta = attachmentMeta('att_json', 'data.json', 'application/json')
+    fakeRuntimeApi.readAttachmentBytes.mockImplementation(async (attachmentId: string) => {
+      if (attachmentId === 'att_text') {
+        return { metadata: textMeta, bytesBase64: btoa('hello text') }
+      }
+      return { metadata: jsonMeta, bytesBase64: btoa('{"ok":true}') }
+    })
+    const wrapper = mountAttachmentDrawer([textMeta, jsonMeta])
+    const preview = useImagePreviewStore()
+
+    await previewButtonFor(wrapper, 'notes.txt').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(preview.visible).toBe(false)
+    expect(fakeRuntimeApi.readAttachmentBytes).toHaveBeenCalledWith('att_text')
+    expect(wrapper.find('.attachment-text-preview').text()).toBe('hello text')
+
+    await previewButtonFor(wrapper, 'notes.txt').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.find('.attachment-text-preview').exists()).toBe(false)
+
+    await previewButtonFor(wrapper, 'data.json').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.find('.attachment-text-preview').text()).toBe('{"ok":true}')
+    expect(preview.visible).toBe(false)
+    wrapper.unmount()
   })
 })
 

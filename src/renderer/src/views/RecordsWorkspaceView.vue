@@ -5,6 +5,7 @@ import type { DataRecord } from '@shared/query-dsl/query-dsl-types'
 import BatchEditModal from '../components/BatchEditModal.vue'
 import CalendarView from '../components/CalendarView.vue'
 import DataGrid from '../components/DataGrid.vue'
+import GalleryView from '../components/GalleryView.vue'
 import KanbanBoard from '../components/KanbanBoard.vue'
 import SelectionBar from '../components/SelectionBar.vue'
 import StatusBar from '../components/StatusBar.vue'
@@ -14,12 +15,14 @@ import WorkspaceToolbar from '../components/WorkspaceToolbar.vue'
 import { displayFieldValue } from '../query/field-query-value'
 import { buildCalendarCreateValue } from '../query/calendar-view-model'
 import { useInspectorStore } from '../stores/inspector-store'
+import { useImagePreviewStore } from '../stores/image-preview-store'
 import { useRecordsStore, type BatchFieldPatch } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
 
 const workspace = useWorkspaceStore()
 const recordsStore = useRecordsStore()
 const inspector = useInspectorStore()
+const imagePreview = useImagePreviewStore()
 const renameVisible = ref(false)
 const renameDraft = ref('')
 const deleteFieldVisible = ref(false)
@@ -59,6 +62,21 @@ const calendarContextKey = computed(() =>
     recordsStore.calendarYear,
     recordsStore.calendarMonth
   ].join(':')
+)
+const galleryContextKey = computed(() =>
+  [
+    workspace.activeBaseId ?? '',
+    workspace.activeTableId ?? '',
+    recordsStore.activeViewId ?? '',
+    recordsStore.galleryConfig?.coverFieldId ?? '',
+    recordsStore.offset,
+    recordsStore.limit
+  ].join('|')
+)
+const hasActiveGalleryFilter = computed(
+  () =>
+    recordsStore.filter.kind !== 'matchAll' ||
+    recordsStore.searchKeyword.trim().length > 0
 )
 
 watch(
@@ -368,6 +386,7 @@ function isArcoOverlayVisible(wrapper: HTMLElement): boolean {
 
 function hasVisibleWorkspaceOverlay(): boolean {
   if (
+    imagePreview.visible ||
     batchEditVisible.value ||
     transferVisible.value ||
     renameVisible.value ||
@@ -375,9 +394,17 @@ function hasVisibleWorkspaceOverlay(): boolean {
   ) {
     return true
   }
-  return Array.from(
+  const arcoOverlayVisible = Array.from(
     document.querySelectorAll<HTMLElement>('.arco-modal-wrapper, .arco-drawer-wrapper')
   ).some((wrapper) => isArcoOverlayVisible(wrapper))
+  if (arcoOverlayVisible) {
+    return true
+  }
+  return Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '[role="dialog"][aria-modal="true"], [role="alertdialog"]'
+    )
+  ).some((dialog) => isEffectivelyVisible(dialog))
 }
 
 function onWorkspaceUndoKeydown(event: KeyboardEvent): void {
@@ -446,10 +473,18 @@ function addRecordInKanbanColumn(optionKey: string | null): void {
 }
 
 async function duplicateKanbanRecord(record: DataRecord): Promise<void> {
-  await recordsStore.duplicateRecords([record.id])
+  await duplicateSingleRecord(record)
 }
 
 async function deleteKanbanRecord(record: DataRecord): Promise<void> {
+  await deleteSingleRecord(record)
+}
+
+async function duplicateSingleRecord(record: DataRecord): Promise<void> {
+  await recordsStore.duplicateRecords([record.id])
+}
+
+async function deleteSingleRecord(record: DataRecord): Promise<void> {
   await recordsStore.deleteRecord(record.id)
 }
 
@@ -593,6 +628,7 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       :view-type="recordsStore.viewType"
       :kanban-config="recordsStore.kanbanConfig"
       :calendar-config="recordsStore.calendarConfig"
+      :gallery-config="recordsStore.galleryConfig"
       @update:search-keyword="(value) => { recordsStore.setSearchKeyword(value); void recordsStore.loadRecords() }"
       @update:filter="(value) => { recordsStore.setFilter(value); void recordsStore.loadRecords() }"
       @update:sorts="(value) => { recordsStore.setSorts(value); void recordsStore.loadRecords() }"
@@ -604,6 +640,10 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       @set-calendar-date-field="(fieldId) => { void recordsStore.setCalendarDateField(fieldId) }"
       @set-calendar-color-field="recordsStore.setCalendarColorField"
       @set-calendar-week-starts-on="recordsStore.setCalendarWeekStartsOn"
+      @set-gallery-cover-field="recordsStore.setGalleryCoverField"
+      @set-gallery-cover-fit="recordsStore.setGalleryCoverFit"
+      @set-gallery-card-size="recordsStore.setGalleryCardSize"
+      @set-gallery-card-fields="recordsStore.setGalleryCardFields"
       @toggle-field="recordsStore.toggleFieldHidden"
       @show-all-fields="recordsStore.showAllFields"
       @reorder-field="reorderField"
@@ -662,6 +702,24 @@ async function setDefaultView(viewId: string, isDefault: boolean): Promise<void>
       @next-month="recordsStore.shiftCalendarMonth(1)"
       @today="recordsStore.goToCalendarToday"
       @switch-to-grid="switchCalendarToGrid"
+    />
+
+    <GalleryView
+      v-else-if="recordsStore.viewType === 'gallery'"
+      :fields="tableFields"
+      :records="recordsStore.records"
+      :total-count="recordsStore.totalCount"
+      :gallery-config="recordsStore.galleryConfig"
+      :context-key="galleryContextKey"
+      :saving="recordsStore.saving"
+      :loading="recordsStore.loading"
+      :has-active-filter="hasActiveGalleryFilter"
+      :selected-record-id="inspector.selectedRecordId"
+      @open-record="openRecord"
+      @open-linked-record="openLinkedRecord"
+      @duplicate-record="duplicateSingleRecord"
+      @delete-record="deleteSingleRecord"
+      @create-record="openAddRecord"
     />
 
     <DataGrid

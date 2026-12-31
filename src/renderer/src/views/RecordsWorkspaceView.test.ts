@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import type {
+  AttachmentItemMetadata,
   BaseSchemaSnapshot,
   CatalogBase,
   CatalogField,
@@ -61,7 +62,8 @@ vi.mock('../components/WorkspaceToolbar.vue', async () => {
         fields: { type: Array, default: () => [] },
         viewType: { type: String, default: 'grid' },
         kanbanConfig: { type: Object, default: null },
-        calendarConfig: { type: Object, default: null }
+        calendarConfig: { type: Object, default: null },
+        galleryConfig: { type: Object, default: null }
       },
       emits: [
         'reorder-field',
@@ -71,7 +73,11 @@ vi.mock('../components/WorkspaceToolbar.vue', async () => {
         'set-kanban-hide-empty-columns',
         'set-calendar-date-field',
         'set-calendar-color-field',
-        'set-calendar-week-starts-on'
+        'set-calendar-week-starts-on',
+        'set-gallery-cover-field',
+        'set-gallery-cover-fit',
+        'set-gallery-card-size',
+        'set-gallery-card-fields'
       ],
       setup: () => () => h('div', { class: 'workspace-toolbar-stub' })
     })
@@ -143,6 +149,34 @@ vi.mock('../components/CalendarView.vue', async () => {
         'switch-to-grid'
       ],
       setup: () => () => h('div', { class: 'calendar-view-stub' })
+    })
+  }
+})
+
+vi.mock('../components/GalleryView.vue', async () => {
+  const { defineComponent, h } = await import('vue')
+  return {
+    default: defineComponent({
+      name: 'GalleryView',
+      props: {
+        fields: { type: Array, default: () => [] },
+        records: { type: Array, default: () => [] },
+        totalCount: { type: Number, default: 0 },
+        galleryConfig: { type: Object, default: null },
+        contextKey: { type: String, default: null },
+        saving: { type: Boolean, default: false },
+        loading: { type: Boolean, default: false },
+        hasActiveFilter: { type: Boolean, default: false },
+        selectedRecordId: { type: String, default: null }
+      },
+      emits: [
+        'open-record',
+        'open-linked-record',
+        'duplicate-record',
+        'delete-record',
+        'create-record'
+      ],
+      setup: () => () => h('div', { class: 'gallery-view-stub' })
     })
   }
 })
@@ -221,7 +255,9 @@ vi.mock('../components/TableTransferDrawer.vue', async () => {
 })
 
 import RecordsWorkspaceView from './RecordsWorkspaceView.vue'
+import ImageLightboxModal from '../components/ImageLightboxModal.vue'
 import { useInspectorStore } from '../stores/inspector-store'
+import { useImagePreviewStore } from '../stores/image-preview-store'
 import { useRecordsStore } from '../stores/records-store'
 import { useWorkspaceStore } from '../stores/workspace-store'
 
@@ -416,6 +452,103 @@ describe('RecordsWorkspaceView column order routing', () => {
     })
     expect(records.fieldOrder).toEqual([])
     wrapper.unmount()
+  })
+})
+
+describe('RecordsWorkspaceView lightbox undo guard', () => {
+  it('blocks Ctrl/Cmd+Z while the global image lightbox or modal dialog is open and resumes after close', async () => {
+    const originalCreateObjectUrl = URL.createObjectURL
+    const originalRevokeObjectUrl = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(
+      () => 'blob:workspace-lightbox'
+    ) as unknown as typeof URL.createObjectURL
+    URL.revokeObjectURL = vi.fn() as unknown as typeof URL.revokeObjectURL
+    const { records, wrapper } = await mountWorkspace([])
+    const undoSpy = vi.spyOn(records, 'undoLastEdit').mockResolvedValue(true)
+    const preview = useImagePreviewStore()
+    const imageMetadata: AttachmentItemMetadata = {
+      attachmentId: 'att_lightbox',
+      fileName: 'cover.png',
+      mimeType: 'image/png',
+      sizeBytes: 1024,
+      sha256: 'sha',
+      createdAt: now
+    }
+    const lightbox = mount(ImageLightboxModal, {
+      attachTo: document.body,
+      props: {
+        readAttachmentBytes: async (attachmentId: string) => ({
+          metadata: { ...imageMetadata, attachmentId },
+          bytesBase64: btoa('img-bytes')
+        })
+      }
+    })
+    try {
+      await seedUndoEntry(records)
+      preview.open([imageMetadata], 0, { title: '记录' })
+      await flushPromises()
+      await nextTick()
+      const dialog = document.body.querySelector<HTMLElement>('.image-lightbox')
+      expect(dialog).not.toBeNull()
+      const closeButton = dialog?.querySelector<HTMLButtonElement>(
+        'button[aria-label="关闭图片预览"]'
+      )
+      if (!dialog || !closeButton) {
+        throw new Error('lightbox dialog not rendered')
+      }
+      closeButton.focus()
+      expect(document.activeElement).toBe(closeButton)
+
+      const ctrlFromToolbar = dispatchUndoKeydown(closeButton)
+      await flushPromises()
+      expect(undoSpy).not.toHaveBeenCalled()
+      expect(ctrlFromToolbar.defaultPrevented).toBe(false)
+
+      const metaFromDialog = dispatchUndoKeydown(dialog, {
+        ctrlKey: false,
+        metaKey: true
+      })
+      await flushPromises()
+      expect(undoSpy).not.toHaveBeenCalled()
+      expect(metaFromDialog.defaultPrevented).toBe(false)
+
+      // Any visible modal-role dialog blocks workspace undo as well.
+      const manualDialog = document.createElement('div')
+      manualDialog.setAttribute('role', 'dialog')
+      manualDialog.setAttribute('aria-modal', 'true')
+      document.body.appendChild(manualDialog)
+      const manualEvent = dispatchUndoKeydown(manualDialog)
+      await flushPromises()
+      expect(undoSpy).not.toHaveBeenCalled()
+      expect(manualEvent.defaultPrevented).toBe(false)
+      manualDialog.remove()
+
+      closeButton.click()
+      await flushPromises()
+      await nextTick()
+      expect(preview.visible).toBe(false)
+      expect(document.querySelector('.image-lightbox')).toBeNull()
+
+      const afterCloseCtrl = dispatchUndoKeydown(document.body)
+      await flushPromises()
+      expect(undoSpy).toHaveBeenCalledTimes(1)
+      expect(afterCloseCtrl.defaultPrevented).toBe(true)
+
+      const afterCloseMeta = dispatchUndoKeydown(document.body, {
+        ctrlKey: false,
+        metaKey: true
+      })
+      await flushPromises()
+      expect(undoSpy).toHaveBeenCalledTimes(2)
+      expect(afterCloseMeta.defaultPrevented).toBe(true)
+    } finally {
+      lightbox.unmount()
+      preview.close()
+      undoSpy.mockRestore()
+      wrapper.unmount()
+      URL.createObjectURL = originalCreateObjectUrl
+      URL.revokeObjectURL = originalRevokeObjectUrl
+    }
   })
 })
 
@@ -1802,6 +1935,180 @@ describe('RecordsWorkspaceView Calendar rendering and wiring', () => {
     expect(records.viewType).toBe('grid')
     expect(wrapper.findComponent({ name: 'DataGrid' }).exists()).toBe(true)
     expect(wrapper.findComponent({ name: 'CalendarView' }).exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('RecordsWorkspaceView Gallery rendering and wiring', () => {
+  const coverField: CatalogField = {
+    ...titleField,
+    fieldId: 'fld_cover',
+    displayName: '封面',
+    fieldType: 'attachment',
+    ordinal: 2,
+    definition: { type: 'attachment', config: {}, nullable: true, defaultValue: null }
+  }
+  const galleryFields = [titleField, statusField, coverField]
+
+  async function mountGalleryWorkspace() {
+    fakeApi.getBaseSchema.mockResolvedValue({
+      ...schema,
+      fieldsByTableId: { [table.tableId]: galleryFields }
+    })
+    return mountWorkspace([])
+  }
+
+  it('renders GalleryView on demand, forwards settings and keeps StatusBar pagination', async () => {
+    const { records, wrapper } = await mountGalleryWorkspace()
+    const toolbar = wrapper.findComponent({ name: 'WorkspaceToolbar' })
+    toolbar.vm.$emit('update:viewType', 'gallery')
+    await flushPromises()
+
+    expect(records.viewType).toBe('gallery')
+    expect(wrapper.findComponent({ name: 'DataGrid' }).exists()).toBe(false)
+    const gallery = wrapper.findComponent({ name: 'GalleryView' })
+    expect(gallery.exists()).toBe(true)
+    expect(gallery.props('galleryConfig')).toEqual({ coverFieldId: coverField.fieldId })
+    expect(gallery.props('contextKey')).toBe(
+      `${base.baseId}|${table.tableId}||${coverField.fieldId}|0|100`
+    )
+    expect(gallery.props('hasActiveFilter')).toBe(false)
+    expect(wrapper.findComponent({ name: 'StatusBar' }).props('calendarMode')).toBe(false)
+
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-gallery-cover-field', null)
+    await flushPromises()
+    expect(records.galleryConfig?.coverFieldId).toBeUndefined()
+    expect(wrapper.findComponent({ name: 'GalleryView' }).props('galleryConfig')).toEqual({})
+
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-gallery-cover-fit', 'contain')
+    await flushPromises()
+    expect(records.galleryConfig?.coverFit).toBe('contain')
+
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-gallery-card-size', 'large')
+    await flushPromises()
+    expect(records.galleryConfig?.cardSize).toBe('large')
+
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('set-gallery-card-fields', [statusField.fieldId])
+    await flushPromises()
+    expect(records.galleryConfig?.cardFieldIds).toEqual([statusField.fieldId])
+
+    records.setSearchKeyword('alpha')
+    await nextTick()
+    expect(wrapper.findComponent({ name: 'GalleryView' }).props('hasActiveFilter')).toBe(true)
+
+    wrapper
+      .findComponent({ name: 'WorkspaceToolbar' })
+      .vm.$emit('update:viewType', 'grid')
+    await flushPromises()
+    expect(records.viewType).toBe('grid')
+    expect(wrapper.findComponent({ name: 'DataGrid' }).exists()).toBe(true)
+    expect(wrapper.findComponent({ name: 'GalleryView' }).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('wires GalleryView record actions and dirty-draft creation guard', async () => {
+    const { records, wrapper } = await mountGalleryWorkspace()
+    const inspector = useInspectorStore()
+    await records.setViewType('gallery')
+    await flushPromises()
+    const gallery = wrapper.findComponent({ name: 'GalleryView' })
+
+    gallery.vm.$emit('open-record', record)
+    await nextTick()
+    expect(inspector.selectedRecordId).toBe('rec_1')
+    expect(inspector.creatingRecord).toBe(false)
+
+    gallery.vm.$emit('open-linked-record', {
+      targetTableId: table.tableId,
+      targetRecordId: 'rec_2',
+      sourceRecord: record
+    })
+    await nextTick()
+    expect(inspector.selectedRecordId).toBe('rec_2')
+    expect(inspector.navigationStack).toHaveLength(1)
+
+    fakeApi.commitChangeSet.mockResolvedValue({
+      records: [],
+      deletedRecordIds: []
+    })
+    gallery.vm.$emit('duplicate-record', record)
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [expect.objectContaining({ kind: 'CREATE' })]
+      })
+    )
+
+    fakeApi.commitChangeSet.mockClear()
+    gallery.vm.$emit('delete-record', record)
+    await flushPromises()
+    expect(fakeApi.commitChangeSet).toHaveBeenCalledWith(
+      base.baseId,
+      table.tableId,
+      expect.objectContaining({
+        operations: [
+          expect.objectContaining({
+            kind: 'DELETE',
+            recordId: 'rec_1',
+            expectedVersion: 1
+          })
+        ]
+      })
+    )
+
+    inspector.clearRecord()
+    await nextTick()
+    gallery.vm.$emit('create-record')
+    await nextTick()
+    expect(inspector.creatingRecord).toBe(true)
+    expect(inspector.selectedRecordId).toBeNull()
+
+    inspector.openRecord('rec_1')
+    inspector.setRecordDirty(true)
+    gallery.vm.$emit('create-record')
+    await nextTick()
+    expect(inspector.pendingNavigation).toMatchObject({ mode: 'create' })
+    expect(inspector.creatingRecord).toBe(false)
+    expect(inspector.recordDirty).toBe(true)
+    inspector.confirmPendingNavigation()
+    await nextTick()
+    expect(inspector.pendingNavigation).toBeNull()
+    expect(inspector.creatingRecord).toBe(true)
+    expect(inspector.recordDirty).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('RecordsWorkspaceView Gallery selected record propagation', () => {
+  it('passes inspector.selectedRecordId to GalleryView and clears it when deselected', async () => {
+    const { records, wrapper } = await mountWorkspace([])
+    const inspector = useInspectorStore()
+    await records.setViewType('gallery')
+    await flushPromises()
+    const gallery = () => wrapper.findComponent({ name: 'GalleryView' })
+    expect(gallery().props('selectedRecordId')).toBeNull()
+
+    inspector.openRecord('rec_1')
+    await nextTick()
+    expect(gallery().props('selectedRecordId')).toBe('rec_1')
+
+    inspector.openRecord('rec_2')
+    await nextTick()
+    expect(gallery().props('selectedRecordId')).toBe('rec_2')
+
+    inspector.clearRecord()
+    await nextTick()
+    expect(gallery().props('selectedRecordId')).toBeNull()
     wrapper.unmount()
   })
 })

@@ -334,3 +334,27 @@ describe('ViewTabs Calendar view indicator', () => {
     expect(groups[2]?.text()).toContain('日历视图')
   })
 })
+
+describe('ViewTabs Gallery view indicator', () => {
+  it('shows a subtle gallery icon only on saved Gallery views', () => {
+    const gridView = namedView('view_grid', '网格视图')
+    const galleryView: NamedView = {
+      ...namedView('view_gallery', '画廊视图'),
+      config: {
+        ...namedView('view_gallery', '画廊视图').config,
+        viewType: 'gallery',
+        gallery: { coverFieldId: 'fld_cover' }
+      }
+    }
+    const { wrapper } = mountViewTabs({
+      views: [gridView, galleryView],
+      activeViewId: 'view_grid'
+    })
+    const groups = wrapper.findAll('.view-tab-group')
+    expect(groups[1]?.find('.view-type-icon').exists()).toBe(false)
+    expect(groups[2]?.find('.view-type-icon').exists()).toBe(true)
+    expect(groups[2]?.find('.view-type-icon').attributes('title')).toBe('画廊视图')
+    expect(groups[2]?.find('.gallery-view-icon').exists()).toBe(true)
+    expect(groups[2]?.text()).toContain('画廊视图')
+  })
+})

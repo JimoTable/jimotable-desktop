@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MAX_GALLERY_CARD_FIELDS,
   MAX_KANBAN_CARD_FIELDS,
   type CatalogField,
   type NamedViewConfig
@@ -9,6 +10,7 @@ import {
   buildNamedViewConfigFromWorkingState,
   findInvalidFilterFieldIds,
   isNamedViewConfigDirty,
+  normalizeGalleryConfig,
   orderFieldsByView,
   reconcileNamedViewConfig,
   type NamedViewWorkingState
@@ -1078,5 +1080,449 @@ describe('Calendar view config build/reconcile/dirty', () => {
         calendarFields
       )
     ).toBe(true)
+  })
+})
+
+describe('Gallery view config build/reconcile/dirty', () => {
+  const coverField: CatalogField = {
+    ...viewField('fld_cover', '封面', 0),
+    fieldType: 'attachment',
+    definition: { type: 'attachment', config: {}, nullable: true, defaultValue: null }
+  }
+  const secondCoverField: CatalogField = {
+    ...viewField('fld_cover_2', '附图', 1),
+    fieldType: 'attachment',
+    definition: { type: 'attachment', config: {}, nullable: true, defaultValue: null }
+  }
+  const notesField = viewField('fld_notes', '备注', 4)
+  const relationField: CatalogField = {
+    ...viewField('fld_relation', '关联', 5),
+    fieldType: 'relation',
+    definition: {
+      type: 'relation',
+      config: {
+        cardinality: 'SINGLE',
+        targetTableId: 'tbl_other',
+        labelFieldId: 'fld_label',
+        onDelete: 'SET_NULL'
+      },
+      nullable: true,
+      defaultValue: null
+    }
+  }
+  const galleryManyFields = Array.from({ length: 10 }, (_, index) =>
+    viewField(`fld_gallery_many_${index}`, `画廊字段 ${index}`, index + 10)
+  )
+  const galleryFields = [
+    coverField,
+    secondCoverField,
+    titleField,
+    statusField,
+    notesField,
+    relationField,
+    ...galleryManyFields
+  ]
+
+  it('normalizes gallery config by pruning stale fields, defaults and duplicates', () => {
+    expect(normalizeGalleryConfig(null, galleryFields)).toBeNull()
+    expect(normalizeGalleryConfig({}, galleryFields)).toBeNull()
+    expect(
+      normalizeGalleryConfig(
+        { coverFit: 'cover', cardSize: 'medium', cardFieldIds: [] },
+        galleryFields
+      )
+    ).toEqual({ cardFieldIds: [] })
+    expect(
+      normalizeGalleryConfig(
+        { coverFieldId: coverField.fieldId, cardFieldIds: ['fld_deleted'] },
+        galleryFields
+      )
+    ).toEqual({ coverFieldId: coverField.fieldId, cardFieldIds: [] })
+    expect(
+      normalizeGalleryConfig(
+        { coverFieldId: titleField.fieldId, coverFit: 'contain', cardSize: 'large' },
+        galleryFields
+      )
+    ).toEqual({ coverFit: 'contain', cardSize: 'large' })
+    expect(
+      normalizeGalleryConfig(
+        {
+          coverFieldId: coverField.fieldId,
+          cardFieldIds: [
+            coverField.fieldId,
+            notesField.fieldId,
+            'fld_deleted',
+            notesField.fieldId,
+            ...galleryManyFields.map((field) => field.fieldId)
+          ]
+        },
+        galleryFields
+      )
+    ).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: [
+        notesField.fieldId,
+        ...galleryManyFields
+          .slice(0, MAX_GALLERY_CARD_FIELDS - 1)
+          .map((field) => field.fieldId)
+      ]
+    })
+  })
+
+  it('emits viewType gallery and only non-empty normalized gallery config', () => {
+    const gridWithGallery = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'grid',
+        gallery: { coverFieldId: coverField.fieldId }
+      }),
+      galleryFields
+    )
+    expect(gridWithGallery).not.toHaveProperty('viewType')
+    expect(gridWithGallery).not.toHaveProperty('gallery')
+
+    const noCover = buildNamedViewConfigFromWorkingState(
+      workingState({ viewType: 'gallery', gallery: {} }),
+      galleryFields
+    )
+    expect(noCover.viewType).toBe('gallery')
+    expect(noCover).not.toHaveProperty('gallery')
+
+    const defaultsOnly = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'gallery',
+        gallery: { coverFit: 'cover', cardSize: 'medium' }
+      }),
+      galleryFields
+    )
+    expect(defaultsOnly.viewType).toBe('gallery')
+    expect(defaultsOnly).not.toHaveProperty('gallery')
+
+    const normalized = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: coverField.fieldId,
+          coverFit: 'contain',
+          cardSize: 'compact',
+          cardFieldIds: [
+            coverField.fieldId,
+            notesField.fieldId,
+            notesField.fieldId,
+            'fld_deleted',
+            titleField.fieldId
+          ]
+        }
+      }),
+      galleryFields
+    )
+    expect(normalized.viewType).toBe('gallery')
+    expect(normalized.gallery).toEqual({
+      coverFieldId: coverField.fieldId,
+      coverFit: 'contain',
+      cardSize: 'compact',
+      cardFieldIds: [notesField.fieldId, titleField.fieldId]
+    })
+
+    const titleOnly = buildNamedViewConfigFromWorkingState(
+      workingState({
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: coverField.fieldId,
+          coverFit: 'cover',
+          cardSize: 'medium',
+          cardFieldIds: []
+        }
+      }),
+      galleryFields
+    )
+    expect(titleOnly.viewType).toBe('gallery')
+    expect(titleOnly.gallery).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: []
+    })
+  })
+
+  it('reconciles deleted cover fields with a gentle notice and prunes card fields', () => {
+    const deletedCover = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: 'fld_deleted',
+          coverFit: 'contain',
+          cardFieldIds: [notesField.fieldId, 'fld_deleted', notesField.fieldId]
+        }
+      },
+      galleryFields
+    )
+    expect(deletedCover.config.viewType).toBe('gallery')
+    expect(deletedCover.config.gallery).toEqual({
+      coverFit: 'contain',
+      cardFieldIds: [notesField.fieldId]
+    })
+    expect(deletedCover.galleryFallbackNotice).toContain('无封面')
+
+    const nonAttachmentCover = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: { coverFieldId: titleField.fieldId, cardSize: 'large' }
+      },
+      galleryFields
+    )
+    expect(nonAttachmentCover.config.viewType).toBe('gallery')
+    expect(nonAttachmentCover.config.gallery).toEqual({ cardSize: 'large' })
+    expect(nonAttachmentCover.galleryFallbackNotice).toContain(titleField.displayName)
+
+    const validGallery = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: coverField.fieldId,
+          cardFieldIds: [notesField.fieldId, 'fld_deleted']
+        }
+      },
+      galleryFields
+    )
+    expect(validGallery.config.viewType).toBe('gallery')
+    expect(validGallery.config.gallery).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: [notesField.fieldId]
+    })
+    expect(validGallery.galleryFallbackNotice).toBeUndefined()
+
+    const omittedGallery = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery'
+      },
+      galleryFields
+    )
+    expect(omittedGallery.config.viewType).toBe('gallery')
+    expect(omittedGallery.config).not.toHaveProperty('gallery')
+    expect(omittedGallery.galleryFallbackNotice).toBeUndefined()
+
+    const titleOnlyGallery = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: coverField.fieldId,
+          cardFieldIds: []
+        }
+      },
+      galleryFields
+    )
+    expect(titleOnlyGallery.config.viewType).toBe('gallery')
+    expect(titleOnlyGallery.config.gallery).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: []
+    })
+
+    const allCardsDeleted = reconcileNamedViewConfig(
+      {
+        filter: { kind: 'matchAll' },
+        sorts: [],
+        hiddenFieldIds: [],
+        columnWidths: {},
+        viewType: 'gallery',
+        gallery: {
+          coverFieldId: coverField.fieldId,
+          cardFieldIds: ['fld_deleted']
+        }
+      },
+      galleryFields
+    )
+    expect(allCardsDeleted.config.gallery).toEqual({
+      coverFieldId: coverField.fieldId,
+      cardFieldIds: []
+    })
+  })
+
+  it('keeps no-cover gallery views clean through save and apply round-trips', () => {
+    const savedNoCover: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {},
+      viewType: 'gallery',
+      gallery: {}
+    }
+    const workingNoCover = workingState({ viewType: 'gallery', gallery: {} })
+    expect(isNamedViewConfigDirty(savedNoCover, workingNoCover, galleryFields)).toBe(false)
+    const omittedGallery: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {},
+      viewType: 'gallery'
+    }
+    expect(
+      isNamedViewConfigDirty(omittedGallery, workingNoCover, galleryFields)
+    ).toBe(false)
+    expect(isNamedViewConfigDirty(savedNoCover, workingState(), galleryFields)).toBe(true)
+
+    const savedWithCover: NamedViewConfig = {
+      ...savedNoCover,
+      gallery: {
+        coverFieldId: coverField.fieldId,
+        coverFit: 'contain',
+        cardSize: 'large',
+        cardFieldIds: [notesField.fieldId, statusField.fieldId]
+      }
+    }
+    const workingWithCover = workingState({
+      viewType: 'gallery',
+      gallery: {
+        coverFieldId: coverField.fieldId,
+        coverFit: 'contain',
+        cardSize: 'large',
+        cardFieldIds: [notesField.fieldId, statusField.fieldId]
+      }
+    })
+    expect(isNamedViewConfigDirty(savedWithCover, workingWithCover, galleryFields)).toBe(
+      false
+    )
+    // Explicit default values compare equal to omitted ones.
+    expect(
+      isNamedViewConfigDirty(
+        {
+          ...savedWithCover,
+          gallery: {
+            coverFieldId: coverField.fieldId,
+            coverFit: 'cover',
+            cardSize: 'medium',
+            cardFieldIds: [notesField.fieldId, statusField.fieldId]
+          }
+        },
+        workingWithCover,
+        galleryFields
+      )
+    ).toBe(true)
+
+    expect(
+      isNamedViewConfigDirty(
+        savedWithCover,
+        workingState({ viewType: 'gallery', gallery: {} }),
+        galleryFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        savedWithCover,
+        workingState({
+          viewType: 'gallery',
+          gallery: {
+            coverFieldId: coverField.fieldId,
+            coverFit: 'contain',
+            cardSize: 'large',
+            cardFieldIds: [statusField.fieldId, notesField.fieldId]
+          }
+        }),
+        galleryFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        savedWithCover,
+        workingState({ viewType: 'gallery', gallery: { ...savedWithCover.gallery, coverFit: 'cover' } }),
+        galleryFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        savedWithCover,
+        workingState({
+          viewType: 'gallery',
+          gallery: { ...savedWithCover.gallery, cardSize: 'medium' }
+        }),
+        galleryFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        savedWithCover,
+        workingState({
+          viewType: 'gallery',
+          gallery: { ...savedWithCover.gallery, coverFieldId: secondCoverField.fieldId }
+        }),
+        galleryFields
+      )
+    ).toBe(true)
+  })
+
+  it('keeps title-only gallery cardFieldIds: [] clean without snapping back to auto fields', () => {
+    const savedTitleOnly: NamedViewConfig = {
+      filter: { kind: 'matchAll' },
+      sorts: [],
+      hiddenFieldIds: [],
+      columnWidths: {},
+      viewType: 'gallery',
+      gallery: {
+        coverFieldId: coverField.fieldId,
+        cardFieldIds: []
+      }
+    }
+    const workingTitleOnly = workingState({
+      viewType: 'gallery',
+      gallery: {
+        coverFieldId: coverField.fieldId,
+        cardFieldIds: []
+      }
+    })
+    expect(
+      isNamedViewConfigDirty(savedTitleOnly, workingTitleOnly, galleryFields)
+    ).toBe(false)
+    // Auto mode (omitted cardFieldIds) is a real change from explicit title-only.
+    expect(
+      isNamedViewConfigDirty(
+        savedTitleOnly,
+        workingState({
+          viewType: 'gallery',
+          gallery: { coverFieldId: coverField.fieldId }
+        }),
+        galleryFields
+      )
+    ).toBe(true)
+    expect(
+      isNamedViewConfigDirty(
+        {
+          ...savedTitleOnly,
+          gallery: { coverFieldId: coverField.fieldId }
+        },
+        workingTitleOnly,
+        galleryFields
+      )
+    ).toBe(true)
+    // The simplified auto-mode gallery config remains minimal and clean.
+    expect(
+      isNamedViewConfigDirty(
+        {
+          ...savedTitleOnly,
+          gallery: { coverFieldId: coverField.fieldId }
+        },
+        workingState({
+          viewType: 'gallery',
+          gallery: { coverFieldId: coverField.fieldId }
+        }),
+        galleryFields
+      )
+    ).toBe(false)
   })
 })

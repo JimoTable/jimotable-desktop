@@ -1,8 +1,10 @@
 import {
+  MAX_GALLERY_CARD_FIELDS,
   MAX_KANBAN_CARD_FIELDS,
   type CalendarViewConfig,
   type CatalogField,
   type ColumnSummaryOp,
+  type GalleryViewConfig,
   type KanbanViewConfig,
   type NamedViewConfig,
   type NamedViewType
@@ -32,6 +34,7 @@ export interface NamedViewWorkingState {
   viewType?: NamedViewType
   kanban?: KanbanViewConfig | null
   calendar?: CalendarViewConfig | null
+  gallery?: GalleryViewConfig | null
 }
 
 function existingFieldIds(fields: CatalogField[]): Set<string> {
@@ -151,6 +154,45 @@ function normalizeCalendarConfig(
   return normalized
 }
 
+/**
+ * Normalizes a gallery config against the live schema: a stale/non-attachment cover field is
+ * dropped, defaults (`coverFit: 'cover'`, `cardSize: 'medium'`) are omitted so untouched views
+ * stay minimal, and `cardFieldIds` are deduplicated, pruned and capped. An explicitly saved empty
+ * `cardFieldIds: []` stays `[]` so title-only gallery cards survive save/apply round-trips.
+ */
+export function normalizeGalleryConfig(
+  source: GalleryViewConfig | null | undefined,
+  fields: CatalogField[]
+): GalleryViewConfig | null {
+  if (!source) {
+    return null
+  }
+  const normalized: GalleryViewConfig = {}
+  if (source.coverFieldId !== undefined) {
+    const coverField = fields.find(
+      (field) =>
+        field.fieldId === source.coverFieldId && field.fieldType === 'attachment'
+    )
+    if (coverField) {
+      normalized.coverFieldId = coverField.fieldId
+    }
+  }
+  if (source.coverFit === 'contain') {
+    normalized.coverFit = 'contain'
+  }
+  if (source.cardSize === 'compact' || source.cardSize === 'large') {
+    normalized.cardSize = source.cardSize
+  }
+  if (Array.isArray(source.cardFieldIds)) {
+    const existing = existingFieldIds(fields)
+    const cardFieldIds = uniqueExistingIds(source.cardFieldIds, existing)
+      .filter((fieldId) => fieldId !== normalized.coverFieldId)
+      .slice(0, MAX_GALLERY_CARD_FIELDS)
+    normalized.cardFieldIds = cardFieldIds
+  }
+  return Object.keys(normalized).length > 0 ? normalized : null
+}
+
 export function sameFieldOrder(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, index) => id === right[index])
 }
@@ -236,6 +278,12 @@ export function buildNamedViewConfigFromWorkingState(
       config.viewType = 'calendar'
       config.calendar = calendar
     }
+  } else if (state.viewType === 'gallery') {
+    config.viewType = 'gallery'
+    const gallery = normalizeGalleryConfig(state.gallery, fields)
+    if (gallery) {
+      config.gallery = gallery
+    }
   }
   return config
 }
@@ -275,6 +323,8 @@ export interface ReconciledNamedViewConfig {
   kanbanFallbackNotice?: string
   /** Recoverable notice when a saved Calendar view had to fall back to another field or grid. */
   calendarFallbackNotice?: string
+  /** Gentle notice when a saved Gallery view dropped its deleted/non-attachment cover field. */
+  galleryFallbackNotice?: string
 }
 
 /**
@@ -292,6 +342,8 @@ export function reconcileNamedViewConfig(
   let kanbanFallbackNotice: string | undefined
   let workingCalendar: CalendarViewConfig | null = config.calendar ?? null
   let calendarFallbackNotice: string | undefined
+  let workingGallery: GalleryViewConfig | null = config.gallery ?? null
+  let galleryFallbackNotice: string | undefined
   if (config.viewType === 'kanban') {
     const requestedGroupId = config.kanban?.groupFieldId
     const requestedField = requestedGroupId
@@ -346,6 +398,22 @@ export function reconcileNamedViewConfig(
       }
     }
   }
+  if (config.viewType === 'gallery') {
+    const gallery: GalleryViewConfig = { ...config.gallery }
+    const requestedCoverId = config.gallery?.coverFieldId
+    if (requestedCoverId !== undefined) {
+      const requestedField = fields.find(
+        (field) => field.fieldId === requestedCoverId
+      )
+      if (!requestedField || requestedField.fieldType !== 'attachment') {
+        delete gallery.coverFieldId
+        galleryFallbackNotice = requestedField
+          ? `原画廊封面字段「${requestedField.displayName}」不再是附件字段，已切换为无封面。`
+          : '原画廊封面字段已删除，已切换为无封面。'
+      }
+    }
+    workingGallery = gallery
+  }
   const reconciledConfig = buildNamedViewConfigFromWorkingState(
     {
       filter: config.filter,
@@ -358,7 +426,8 @@ export function reconcileNamedViewConfig(
       frozenColumns: config.frozenColumns === 1 ? 1 : 0,
       viewType: workingViewType,
       kanban: workingKanban,
-      calendar: workingCalendar
+      calendar: workingCalendar,
+      gallery: workingGallery
     },
     fields
   )
@@ -375,7 +444,8 @@ export function reconcileNamedViewConfig(
     config: reconciledConfig,
     invalidFilterFieldIds: findInvalidFilterFieldIds(config.filter, fields),
     ...(kanbanFallbackNotice !== undefined ? { kanbanFallbackNotice } : {}),
-    ...(calendarFallbackNotice !== undefined ? { calendarFallbackNotice } : {})
+    ...(calendarFallbackNotice !== undefined ? { calendarFallbackNotice } : {}),
+    ...(galleryFallbackNotice !== undefined ? { galleryFallbackNotice } : {})
   }
 }
 
@@ -411,7 +481,8 @@ function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): un
       frozenColumns: config.frozenColumns === 1 ? 1 : 0,
       viewType: config.viewType,
       kanban: config.kanban ?? null,
-      calendar: config.calendar ?? null
+      calendar: config.calendar ?? null,
+      gallery: config.gallery ?? null
     },
     fields
   )
@@ -434,11 +505,14 @@ function canonicalizeConfig(config: NamedViewConfig, fields: CatalogField[]): un
       : {}),
     ...(normalized.groups ? { groups: normalized.groups } : {}),
     ...(normalized.columnSummaries ? { columnSummaries: normalized.columnSummaries } : {}),
-    ...(normalized.viewType === 'kanban' || normalized.viewType === 'calendar'
+    ...(normalized.viewType === 'kanban' ||
+    normalized.viewType === 'calendar' ||
+    normalized.viewType === 'gallery'
       ? { viewType: normalized.viewType }
       : {}),
     ...(normalized.kanban ? { kanban: normalized.kanban } : {}),
-    ...(normalized.calendar ? { calendar: normalized.calendar } : {})
+    ...(normalized.calendar ? { calendar: normalized.calendar } : {}),
+    ...(normalized.gallery ? { gallery: normalized.gallery } : {})
   }
 }
 

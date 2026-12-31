@@ -7,6 +7,7 @@ import type {
   CatalogField,
   FieldDefinition,
   FieldType,
+  GalleryViewConfig,
   KanbanViewConfig,
   NamedViewType
 } from '@shared/catalog/catalog-types'
@@ -148,6 +149,7 @@ function mountToolbar(
     viewType: NamedViewType
     kanbanConfig: KanbanViewConfig | null
     calendarConfig: CalendarViewConfig | null
+    galleryConfig: GalleryViewConfig | null
   }> = {},
   listeners: Record<string, unknown> = {}
 ) {
@@ -164,7 +166,8 @@ function mountToolbar(
       loading: false,
       viewType: overrides.viewType ?? 'grid',
       kanbanConfig: overrides.kanbanConfig ?? null,
-      calendarConfig: overrides.calendarConfig ?? null
+      calendarConfig: overrides.calendarConfig ?? null,
+      galleryConfig: overrides.galleryConfig ?? null
     },
     global: {
       components: {
@@ -492,10 +495,11 @@ describe('WorkspaceToolbar view type switcher and Kanban settings', () => {
     const group = wrapper.find('[role="radiogroup"]')
     expect(group.exists()).toBe(true)
     const options = group.findAll('[role="radio"]')
-    expect(options.map((option) => option.text())).toEqual(['表格', '看板', '日历'])
+    expect(options.map((option) => option.text())).toEqual(['表格', '看板', '日历', '画廊'])
     expect(options[0]?.attributes('aria-checked')).toBe('true')
     expect(options[1]?.attributes('aria-checked')).toBe('false')
     expect(options[2]?.attributes('aria-checked')).toBe('false')
+    expect(options[3]?.attributes('aria-checked')).toBe('false')
 
     await options[1]?.trigger('click')
     expect(updateViewType).toHaveBeenCalledWith('kanban')
@@ -505,6 +509,9 @@ describe('WorkspaceToolbar view type switcher and Kanban settings', () => {
 
     await options[2]?.trigger('click')
     expect(updateViewType).toHaveBeenLastCalledWith('calendar')
+
+    await options[3]?.trigger('click')
+    expect(updateViewType).toHaveBeenLastCalledWith('gallery')
     wrapper.unmount()
   })
 
@@ -682,5 +689,242 @@ describe('WorkspaceToolbar view type switcher and Kanban settings', () => {
       '没有日期'
     )
     emptyWrapper.unmount()
+  })
+})
+
+describe('WorkspaceToolbar Gallery settings', () => {
+  const coverField = toolbarField('fld_cover', '封面图', 'attachment', {
+    definition: { type: 'attachment', config: {}, nullable: true, defaultValue: null }
+  })
+  const secondCoverField = toolbarField('fld_cover_2', '附图', 'attachment', {
+    definition: { type: 'attachment', config: {}, nullable: true, defaultValue: null }
+  })
+  const galleryFields = [
+    nameField,
+    coverField,
+    roleField,
+    noteField,
+    activeField,
+    tagsField,
+    companyField,
+    secondCoverField
+  ]
+
+  it('hides grid and other view-specific controls in Gallery mode and shows gallery settings', () => {
+    const wrapper = mountToolbar({ fields: galleryFields, viewType: 'gallery' })
+    const buttonTexts = wrapper.findAll('button').map((button) => button.text())
+    expect(buttonTexts.some((text) => text.includes('分组'))).toBe(false)
+    expect(buttonTexts.some((text) => text === '字段')).toBe(false)
+    expect(buttonTexts.some((text) => text.includes('看板设置'))).toBe(false)
+    expect(buttonTexts.some((text) => text.includes('日历设置'))).toBe(false)
+    expect(buttonTexts.some((text) => text.includes('画廊设置'))).toBe(true)
+    expect(wrapper.find('.gallery-settings-panel').exists()).toBe(true)
+    expect(wrapper.find('.toolbar-search-input').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('offers 无封面 plus attachment fields and emits cover field changes', async () => {
+    const setCoverField = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: galleryFields,
+        viewType: 'gallery',
+        galleryConfig: { coverFieldId: coverField.fieldId }
+      },
+      { onSetGalleryCoverField: setCoverField }
+    )
+    const select = wrapper.find('.gallery-cover-select')
+    const options = select
+      .findAll('option')
+      .map((option) => ({ label: option.text(), value: option.element.value }))
+    expect(options).toEqual([
+      { label: '无封面', value: '' },
+      { label: coverField.displayName, value: coverField.fieldId },
+      { label: secondCoverField.displayName, value: secondCoverField.fieldId }
+    ])
+    expect((select.element as HTMLSelectElement).value).toBe(coverField.fieldId)
+
+    await select.setValue(secondCoverField.fieldId)
+    expect(setCoverField).toHaveBeenLastCalledWith(secondCoverField.fieldId)
+
+    await select.setValue('')
+    expect(setCoverField).toHaveBeenLastCalledWith(null)
+    wrapper.unmount()
+  })
+
+  it('shows the cover fit toggle only with a cover field and emits fit changes', async () => {
+    const setCoverFit = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: galleryFields,
+        viewType: 'gallery',
+        galleryConfig: { coverFieldId: coverField.fieldId }
+      },
+      { onSetGalleryCoverFit: setCoverFit }
+    )
+    const fitButtons = wrapper.findAll('.gallery-cover-fit-button')
+    expect(fitButtons.map((button) => button.text())).toEqual(['铺满', '完整'])
+    expect(fitButtons[0]?.classes()).toContain('active')
+    await fitButtons[1]?.trigger('click')
+    expect(setCoverFit).toHaveBeenCalledWith('contain')
+    wrapper.unmount()
+
+    const noCoverWrapper = mountToolbar({
+      fields: galleryFields,
+      viewType: 'gallery',
+      galleryConfig: {}
+    })
+    expect(noCoverWrapper.findAll('.gallery-cover-fit-button')).toHaveLength(0)
+    noCoverWrapper.unmount()
+  })
+
+  it('emits card size changes and reflects the active size', async () => {
+    const setCardSize = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: galleryFields,
+        viewType: 'gallery',
+        galleryConfig: { cardSize: 'medium' }
+      },
+      { onSetGalleryCardSize: setCardSize }
+    )
+    const sizeButtons = wrapper.findAll('.gallery-card-size-button')
+    expect(sizeButtons.map((button) => button.text())).toEqual(['紧凑', '适中', '大卡片'])
+    expect(sizeButtons[1]?.classes()).toContain('active')
+    await sizeButtons[0]?.trigger('click')
+    expect(setCardSize).toHaveBeenCalledWith('compact')
+    await sizeButtons[2]?.trigger('click')
+    expect(setCardSize).toHaveBeenLastCalledWith('large')
+    wrapper.unmount()
+  })
+
+  it('lists card summary fields with checkboxes, excludes cover/title and emits next arrays', async () => {
+    const setCardFields = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: galleryFields,
+        viewType: 'gallery',
+        galleryConfig: {
+          coverFieldId: coverField.fieldId,
+          cardFieldIds: [roleField.fieldId, noteField.fieldId]
+        }
+      },
+      { onSetGalleryCardFields: setCardFields }
+    )
+    const panel = wrapper.find('.gallery-settings-panel')
+    expect(panel.find('.kanban-settings-heading').text()).toContain('2/8')
+    const rows = panel.findAll('.gallery-card-field-row')
+    const rowFieldIds = rows.map((row) => row.attributes('data-field-id'))
+    expect(rowFieldIds).not.toContain(coverField.fieldId)
+    expect(rowFieldIds).not.toContain(nameField.fieldId)
+    expect(rowFieldIds).toContain(secondCoverField.fieldId)
+
+    const roleRow = rows.find((row) => row.attributes('data-field-id') === roleField.fieldId)
+    if (!roleRow) {
+      throw new Error('role row not found')
+    }
+    const roleCheckbox = roleRow.find('input[type="checkbox"]')
+    expect((roleCheckbox.element as HTMLInputElement).checked).toBe(true)
+    await roleCheckbox.trigger('change')
+    expect(setCardFields).toHaveBeenLastCalledWith([noteField.fieldId])
+
+    const activeRow = rows.find((row) => row.attributes('data-field-id') === activeField.fieldId)
+    await activeRow?.find('input[type="checkbox"]').trigger('change')
+    expect(setCardFields).toHaveBeenLastCalledWith([
+      roleField.fieldId,
+      noteField.fieldId,
+      activeField.fieldId
+    ])
+    wrapper.unmount()
+  })
+
+  it('caps card summary selection at 8 fields and handles missing attachment fields', async () => {
+    const candidateFields = Array.from({ length: 10 }, (_, index) =>
+      toolbarField(`fld_g_${index}`, `画廊字段 ${index}`, 'short_text')
+    )
+    const eightIds = candidateFields.slice(0, 8).map((field) => field.fieldId)
+    const setCardFields = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: [nameField, coverField, ...candidateFields],
+        viewType: 'gallery',
+        galleryConfig: {
+          coverFieldId: coverField.fieldId,
+          cardFieldIds: eightIds
+        }
+      },
+      { onSetGalleryCardFields: setCardFields }
+    )
+    const panel = wrapper.find('.gallery-settings-panel')
+    expect(panel.find('.kanban-settings-heading').text()).toContain('8/8')
+    const ninthRow = panel
+      .findAll('.gallery-card-field-row')
+      .find((row) => row.attributes('data-field-id') === candidateFields[8]!.fieldId)
+    const ninthCheckbox = ninthRow?.find('input[type="checkbox"]')
+    expect(ninthCheckbox?.attributes('disabled')).toBeDefined()
+    await ninthCheckbox?.trigger('change')
+    expect(setCardFields).not.toHaveBeenCalled()
+    wrapper.unmount()
+
+    const noAttachmentWrapper = mountToolbar({
+      fields: [nameField, roleField],
+      viewType: 'gallery',
+      galleryConfig: {}
+    })
+    expect(
+      noAttachmentWrapper.find('.gallery-settings-panel .jt-popover-empty').text()
+    ).toContain('没有附件字段')
+    noAttachmentWrapper.unmount()
+  })
+
+  it('shows explicit empty cardFieldIds as title-only and emits [] when unchecking the last field', async () => {
+    const setCardFields = vi.fn()
+    const wrapper = mountToolbar(
+      {
+        fields: galleryFields,
+        viewType: 'gallery',
+        galleryConfig: { coverFieldId: coverField.fieldId, cardFieldIds: [] }
+      },
+      { onSetGalleryCardFields: setCardFields }
+    )
+    const panel = wrapper.find('.gallery-settings-panel')
+    expect(panel.find('.kanban-settings-heading').text()).toContain('0/8')
+    const checkedBoxes = panel
+      .findAll('.gallery-card-field-row input[type="checkbox"]')
+      .filter((checkbox) => (checkbox.element as HTMLInputElement).checked)
+    expect(checkedBoxes).toHaveLength(0)
+    const roleRow = panel
+      .findAll('.gallery-card-field-row')
+      .find((row) => row.attributes('data-field-id') === roleField.fieldId)
+    if (!roleRow) {
+      throw new Error('role row missing')
+    }
+    await roleRow.find('input[type="checkbox"]').trigger('change')
+    expect(setCardFields).toHaveBeenLastCalledWith([roleField.fieldId])
+    wrapper.unmount()
+
+    const singleSelectedFields = vi.fn()
+    const singleWrapper = mountToolbar(
+      {
+        fields: galleryFields,
+        viewType: 'gallery',
+        galleryConfig: {
+          coverFieldId: coverField.fieldId,
+          cardFieldIds: [roleField.fieldId]
+        }
+      },
+      { onSetGalleryCardFields: singleSelectedFields }
+    )
+    const singlePanel = singleWrapper.find('.gallery-settings-panel')
+    expect(singlePanel.find('.kanban-settings-heading').text()).toContain('1/8')
+    const selectedRoleRow = singlePanel
+      .findAll('.gallery-card-field-row')
+      .find((row) => row.attributes('data-field-id') === roleField.fieldId)
+    if (!selectedRoleRow) {
+      throw new Error('selected role row missing')
+    }
+    await selectedRoleRow.find('input[type="checkbox"]').trigger('change')
+    expect(singleSelectedFields).toHaveBeenLastCalledWith([])
+    singleWrapper.unmount()
   })
 })
