@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2027-01-01
+
+### Added
+- Starter Templates Library & Base Template Creation (zero SQLite schema migration with `CATALOG_SCHEMA_VERSION` staying at `1` and zero new dependencies, 100% backward compatible with `v0.1.0–v0.2.3` backups): declarative `manifestVersion: 1` template blueprint catalog (`builtin-starter-templates.ts`) with 4 production-grade multi-table Base templates (`crm-pipeline` 5 tables / 43 fields, `project-delivery` 4 tables / 34 fields, `content-studio` 4 tables / 34 fields, `personal-hub` 3 tables / 27 fields) covering cross-table relations, unique business codes, column summaries, frozen columns, preset filters, all 4 view modes (Grid / Kanban / Calendar / Gallery), and connected relative-date (`$today±Nd`) sample records; offline `starter-template-validator.ts` validated against real `NamedViewStore` and `compileRecordQuery` plus non-nullable relation cycle detection; single-transaction atomic `BEGIN IMMEDIATE ... COMMIT` `StarterTemplateInstantiator` with topological sample-record insertion and full rollback; `listStarterTemplates` / `instantiateStarterTemplate` across `JimoBackendApi`, REST (`GET /api/v1/templates`, strict flat `POST /api/v1/templates/instantiate` under the existing LAN access-key guard), OpenAPI (`additionalProperties: false`), `RuntimeTransport`, and MCP tools (`jimo_list_starter_templates`, `jimo_apply_starter_template`); toggleable left-sidebar "模板库" workspace (`TemplatesWorkspaceView.vue`, controlled solely by `showSidebarTemplatesEntry` in Settings → 通用与桌面 without affecting Base creation, keeping unsaved drafts alive via `v-show`), unified `CreateBaseModal.vue` (always offering `空白创建 | 从模板创建` with 440px/680px progressive disclosure, IME Enter guards, dirty-draft confirmation, and post-create refresh isolation while leaving the "新建数据表" modal untouched), and on-demand `TemplateDetailModal.vue` for inspecting full relation chains, views, and field definitions.
+
 ## [0.2.3] - 2026-12-31
 
 ### Added

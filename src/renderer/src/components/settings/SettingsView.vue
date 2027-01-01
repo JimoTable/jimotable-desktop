@@ -151,6 +151,8 @@ function onRefreshed(status: RuntimeStatusSnapshot): void {
             v-else-if="currentSection === 'general'"
             :runtime-status="runtimeStatus"
             :is-electron="isElectron"
+            :settings="settings"
+            :update-appearance="updateAppearance"
             :export-backup="exportBackup"
             :import-backup="importBackup"
             @refreshed="onRefreshed"

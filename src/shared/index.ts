@@ -1,6 +1,7 @@
 export * from './errors/jimo-error'
 export * from './identifiers/sql-identifier-guard'
 export * from './catalog/catalog-types'
+export * from './templates/starter-template-types'
 export * from './query-dsl/query-dsl-types'
 export * from './runtime-config/access-config-types'
 export * from './rpc/backend-rpc-contract'

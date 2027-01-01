@@ -292,6 +292,33 @@ describe('workspace change events', () => {
     await core.importWorkspaceBackup(backupPath)
     expect(drain()).toMatchObject([{ scope: 'backup' }])
   })
+
+  it('emits a catalog invalidation after starter template instantiation', async () => {
+    const directory = createTempDirectory()
+    const { core, drain } = createSubscribedCore(directory)
+    const templates = await core.listStarterTemplates()
+    expect(templates).toHaveLength(4)
+    expect(drain()).toEqual([])
+
+    const result = await core.runWithOrigin('lan_api', () =>
+      core.instantiateStarterTemplate({
+        templateId: 'personal-hub',
+        displayName: '模板创建的 Base',
+        includeSampleRecords: false
+      })
+    )
+    expect(result.base.displayName).toBe('模板创建的 Base')
+    expect(result.tables).toHaveLength(3)
+    expect(result.createdRecordCount).toBe(0)
+    expect(drain()).toMatchObject([
+      {
+        scope: 'catalog',
+        origin: 'lan_api',
+        baseId: result.base.baseId,
+        tableId: result.primaryTableId
+      }
+    ])
+  })
 })
 
 describe('MCP runtime environment and transport injection', () => {

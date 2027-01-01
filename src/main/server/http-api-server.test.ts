@@ -2091,3 +2091,202 @@ describe('HTTP API table management and backlinks routes', () => {
     expect(Array.isArray(authorizedBacklinks.body)).toBe(true)
   })
 })
+
+describe('HTTP starter template routes', () => {
+  it('lists and instantiates templates on loopback and enforces the LAN access key', async () => {
+    const directory = createTempDirectory()
+    let spoofedRemote: string | undefined
+    const core = createCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home'),
+      resolveRemoteAddress: () => spoofedRemote
+    })
+    const initial = await core.start()
+    const loopbackUrl = initial.loopbackApiUrl
+
+    const listed = await jsonRequest<
+      Array<{ id: string; tableCount: number; totalFieldCount: number }>
+    >(`${loopbackUrl}/api/v1/templates`)
+    expect(listed.status).toBe(200)
+    expect(listed.body.map((template) => template.id)).toEqual([
+      'crm-pipeline',
+      'project-delivery',
+      'content-studio',
+      'personal-hub'
+    ])
+    expect(listed.body[0]).toMatchObject({
+      id: 'crm-pipeline',
+      tableCount: 5,
+      totalFieldCount: 43
+    })
+    const openApi = await jsonRequest<{
+      paths: Record<
+        string,
+        {
+          get?: unknown
+          post?: {
+            requestBody?: {
+              content?: { 'application/json'?: { schema?: { additionalProperties?: unknown } } }
+            }
+          }
+        }
+      >
+    }>(`${loopbackUrl}/api/v1/openapi.json`)
+    expect(openApi.status).toBe(200)
+    expect(openApi.body.paths['/api/v1/templates']?.get).toBeDefined()
+    expect(
+      openApi.body.paths['/api/v1/templates/instantiate']?.post?.requestBody?.content?.[
+        'application/json'
+      ]?.schema?.additionalProperties
+    ).toBe(false)
+
+    const instantiated = await jsonRequest<{
+      base: CatalogBase
+      tables: CatalogTable[]
+      primaryTableId: string
+      createdRecordCount: number
+    }>(`${loopbackUrl}/api/v1/templates/instantiate`, {
+      method: 'POST',
+      ...jsonBody({
+        templateId: 'project-delivery',
+        displayName: 'HTTP 项目交付',
+        includeSampleRecords: false
+      })
+    })
+    expect(instantiated.status).toBe(200)
+    expect(instantiated.body.base.displayName).toBe('HTTP 项目交付')
+    expect(instantiated.body.tables).toHaveLength(4)
+    expect(instantiated.body.createdRecordCount).toBe(0)
+    expect(instantiated.body.primaryTableId).toBe(instantiated.body.tables[0]?.tableId)
+
+    // The flat strict payload defaults includeSampleRecords to true when omitted.
+    const withDefaults = await jsonRequest<{
+      base: CatalogBase
+      createdRecordCount: number
+    }>(`${loopbackUrl}/api/v1/templates/instantiate`, {
+      method: 'POST',
+      ...jsonBody({ templateId: 'personal-hub', displayName: 'HTTP 个人中心' })
+    })
+    expect(withDefaults.status).toBe(200)
+    expect(withDefaults.body.createdRecordCount).toBe(13)
+
+    // Strict schema: wrapped payloads, unknown keys, non-boolean values and prototype keys fail.
+    const wrapped = await jsonRequest<{ error: { code: string } }>(
+      `${loopbackUrl}/api/v1/templates/instantiate`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          input: { templateId: 'personal-hub', displayName: 'Wrapped' }
+        })
+      }
+    )
+    expect(wrapped.status).toBe(400)
+    expect(wrapped.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const unknownKey = await jsonRequest<{ error: { code: string } }>(
+      `${loopbackUrl}/api/v1/templates/instantiate`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          templateId: 'crm-pipeline',
+          displayName: 'Typo Key',
+          includeSampleRecord: false
+        })
+      }
+    )
+    expect(unknownKey.status).toBe(400)
+    expect(unknownKey.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const nonBoolean = await jsonRequest<{ error: { code: string } }>(
+      `${loopbackUrl}/api/v1/templates/instantiate`,
+      {
+        method: 'POST',
+        ...jsonBody({
+          templateId: 'crm-pipeline',
+          displayName: 'Bad Boolean',
+          includeSampleRecords: 'false'
+        })
+      }
+    )
+    expect(nonBoolean.status).toBe(400)
+    expect(nonBoolean.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const prototypeKey = await jsonRequest<{ error: { code: string } }>(
+      `${loopbackUrl}/api/v1/templates/instantiate`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          templateId: 'crm-pipeline',
+          displayName: 'Proto Key',
+          ['__proto__']: { polluted: true }
+        })
+      }
+    )
+    expect(prototypeKey.status).toBe(400)
+    expect(prototypeKey.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const notFound = await jsonRequest<{ error: { code: string } }>(
+      `${loopbackUrl}/api/v1/templates/instantiate`,
+      {
+        method: 'POST',
+        ...jsonBody({ templateId: 'missing-template', displayName: 'Missing' })
+      }
+    )
+    expect(notFound.status).toBe(404)
+    expect(notFound.body.error.code).toBe('NOT_FOUND')
+
+    const invalid = await jsonRequest<{ error: { code: string } }>(
+      `${loopbackUrl}/api/v1/templates/instantiate`,
+      { method: 'POST', ...jsonBody({ templateId: 'crm-pipeline', displayName: '   ' }) }
+    )
+    expect(invalid.status).toBe(400)
+    expect(invalid.body.error.code).toBe('INVALID_PAYLOAD')
+
+    const lanStatus = await core.updateAccessConfig({ lanEnabled: true })
+    await waitForRebind()
+    const lanKey = lanStatus.accessConfig.lanAccessKey
+    const lanUrl = lanStatus.loopbackApiUrl
+    spoofedRemote = '203.0.113.30'
+
+    const deniedList = await jsonRequest<{ error: { code: string } }>(
+      `${lanUrl}/api/v1/templates`
+    )
+    expect(deniedList.status).toBe(401)
+    expect(deniedList.body.error.code).toBe('UNAUTHORIZED_LAN')
+
+    const deniedInstantiate = await jsonRequest<{ error: { code: string } }>(
+      `${lanUrl}/api/v1/templates/instantiate`,
+      {
+        method: 'POST',
+        ...jsonBody({ templateId: 'content-studio', displayName: 'Denied' })
+      }
+    )
+    expect(deniedInstantiate.status).toBe(401)
+    expect(deniedInstantiate.body.error.code).toBe('UNAUTHORIZED_LAN')
+
+    const authorizedList = await jsonRequest<unknown[]>(`${lanUrl}/api/v1/templates`, {
+      headers: { 'x-jimo-access-key': lanKey }
+    })
+    expect(authorizedList.status).toBe(200)
+    expect(authorizedList.body).toHaveLength(4)
+
+    const authorizedInstantiate = await jsonRequest<{ base: CatalogBase }>(
+      `${lanUrl}/api/v1/templates/instantiate`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-jimo-access-key': lanKey
+        },
+        body: JSON.stringify({
+          templateId: 'content-studio',
+          displayName: 'LAN 内容工作室',
+          includeSampleRecords: false
+        })
+      }
+    )
+    expect(authorizedInstantiate.status).toBe(200)
+    expect(authorizedInstantiate.body.base.displayName).toBe('LAN 内容工作室')
+  })
+})

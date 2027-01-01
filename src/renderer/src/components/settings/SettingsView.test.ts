@@ -1561,3 +1561,66 @@ describe('SettingsView storage maintenance', () => {
     wrapper.unmount()
   })
 })
+
+describe('SettingsView template sidebar entry preference', () => {
+  it('toggles showSidebarTemplatesEntry from the general section in both directions', async () => {
+    const { wrapper, updateAppearance } = mountView()
+    await navItem(wrapper, SECTION_NAV_LABELS.general).trigger('click')
+    await nextTick()
+
+    const toggle = wrapper.find(
+      '.switch-stub[aria-label="在左侧菜单栏显示模板库入口"]'
+    )
+    expect(toggle.exists()).toBe(true)
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('#setting-sidebar-templates-entry').text()).toContain(
+      '关闭后仅隐藏左侧菜单栏中的模板库入口，新建 Base 时仍可选择内置场景模板'
+    )
+
+    await toggle.trigger('click')
+    expect(updateAppearance).toHaveBeenCalledWith({ showSidebarTemplatesEntry: false })
+
+    updateAppearance.mockClear()
+    await wrapper.setProps({
+      settings: { ...DEFAULT_APPEARANCE_SETTINGS, showSidebarTemplatesEntry: false }
+    })
+    await nextTick()
+    await wrapper
+      .find('.switch-stub[aria-label="在左侧菜单栏显示模板库入口"]')
+      .trigger('click')
+    expect(updateAppearance).toHaveBeenCalledWith({ showSidebarTemplatesEntry: true })
+    wrapper.unmount()
+  })
+
+  it('keeps the template entry toggle usable in the remote LAN web view', async () => {
+    const { wrapper, updateAppearance } = mountView({
+      runtimeStatus: statusSnapshot({ userDataDir: '' }),
+      isElectron: false
+    })
+    await navItem(wrapper, SECTION_NAV_LABELS.general).trigger('click')
+    await nextTick()
+    const toggle = wrapper.find('.switch-stub[aria-label="在左侧菜单栏显示模板库入口"]')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    await toggle.trigger('click')
+    expect(updateAppearance).toHaveBeenCalledWith({ showSidebarTemplatesEntry: false })
+    wrapper.unmount()
+  })
+
+  it('finds the template sidebar entry through settings catalog search', async () => {
+    const { wrapper } = mountView()
+    const input = wrapper.find<HTMLInputElement>('.settings-search-input')
+    await input.setValue('模板库')
+    await nextTick()
+    const results = wrapper.findAll('.settings-result')
+    expect(results.length).toBeGreaterThan(0)
+    expect(results[0]?.text()).toContain('在左侧菜单栏显示模板库入口')
+
+    await results[0]?.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.settings-breadcrumb').text()).toContain('通用与桌面')
+    const anchor = document.getElementById('setting-sidebar-templates-entry')
+    expect(anchor).not.toBeNull()
+    expect(anchor?.classList.contains('settings-anchor-highlight')).toBe(true)
+    wrapper.unmount()
+  })
+})

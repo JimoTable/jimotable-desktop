@@ -29,6 +29,7 @@ import type {
   TabularFormat,
   TabularImportRequest
 } from '@shared/catalog/catalog-types'
+import type { InstantiateStarterTemplateInput } from '@shared/templates/starter-template-types'
 import { buildDynamicOpenApiDocument } from './dynamic-openapi-document'
 import { isLoopbackAddress, resolveRemoteAddress } from './lan-auth-guard'
 
@@ -177,6 +178,49 @@ function parseAgentId(value: string): McpClientAgentId {
     throw new JimoError('INVALID_PAYLOAD', `Unknown MCP client agent: ${value}`)
   }
   return value as McpClientAgentId
+}
+
+const TEMPLATE_INSTANTIATE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'templateId',
+  'displayName',
+  'includeSampleRecords'
+])
+const FORBIDDEN_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype'
+])
+
+/** POST /api/v1/templates/instantiate accepts one strict flat request shape only. */
+function parseInstantiateTemplateBody(request: FastifyRequest): InstantiateStarterTemplateInput {
+  const body = bodyObject(request)
+  for (const key of Object.keys(body)) {
+    if (FORBIDDEN_REQUEST_KEYS.has(key)) {
+      throw new JimoError('INVALID_PAYLOAD', `Request body contains a forbidden key: ${key}`)
+    }
+    if (!TEMPLATE_INSTANTIATE_ALLOWED_KEYS.has(key)) {
+      throw new JimoError('INVALID_PAYLOAD', `Unknown request field: ${key}`)
+    }
+  }
+  if (typeof body.templateId !== 'string' || body.templateId.trim().length === 0) {
+    throw new JimoError('INVALID_PAYLOAD', 'templateId is required')
+  }
+  if (typeof body.displayName !== 'string' || body.displayName.trim().length === 0) {
+    throw new JimoError('INVALID_PAYLOAD', 'displayName is required')
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(body, 'includeSampleRecords') &&
+    typeof body.includeSampleRecords !== 'boolean'
+  ) {
+    throw new JimoError('INVALID_PAYLOAD', 'includeSampleRecords must be a boolean')
+  }
+  return {
+    templateId: body.templateId,
+    displayName: body.displayName,
+    ...(Object.prototype.hasOwnProperty.call(body, 'includeSampleRecords')
+      ? { includeSampleRecords: body.includeSampleRecords as boolean }
+      : {})
+  }
 }
 
 export function registerV1ApiRoutes(
@@ -360,6 +404,11 @@ export function registerV1ApiRoutes(
   app.post('/api/v1/bases', mutation(async (request) => {
     const displayName = requiredString(bodyObject(request), 'displayName', 'Base display name')
     return api.createBase({ displayName })
+  }))
+
+  app.get('/api/v1/templates', async () => api.listStarterTemplates())
+  app.post('/api/v1/templates/instantiate', mutation(async (request) => {
+    return api.instantiateStarterTemplate(parseInstantiateTemplateBody(request))
   }))
   app.patch('/api/v1/bases/:baseId', mutation(async (request) => {
     const baseId = pathParam(request, 'baseId')

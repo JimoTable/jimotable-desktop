@@ -222,7 +222,11 @@ export function loadAppearanceSettings(): AppearanceSettings {
       leftSidebarTintOpacity:
         typeof parsed.leftSidebarTintOpacity === 'number'
           ? parsed.leftSidebarTintOpacity
-          : DEFAULT_APPEARANCE_SETTINGS.leftSidebarTintOpacity
+          : DEFAULT_APPEARANCE_SETTINGS.leftSidebarTintOpacity,
+      showSidebarTemplatesEntry:
+        typeof parsed.showSidebarTemplatesEntry === 'boolean'
+          ? parsed.showSidebarTemplatesEntry
+          : DEFAULT_APPEARANCE_SETTINGS.showSidebarTemplatesEntry
     }
   } catch {
     return { ...DEFAULT_APPEARANCE_SETTINGS }

@@ -105,6 +105,56 @@ export function createJimoMcpServer(
   )
 
   registerTool(
+    'jimo_list_starter_templates',
+    {
+      description:
+        'List built-in declarative starter templates with their tables, fields, views and relation chain.'
+    },
+    async () => execute(() => api.listStarterTemplates())
+  )
+
+  registerTool(
+    'jimo_apply_starter_template',
+    {
+      description:
+        'Atomically create a new Base from a built-in starter template, including tables, fields, relations, named views and optional sample records.',
+      inputSchema: z
+        .object({
+          templateId: z
+            .string()
+            .min(1)
+            .max(64)
+            .describe('Starter template id from jimo_list_starter_templates'),
+          displayName: z
+            .string()
+            .trim()
+            .min(1)
+            .max(120)
+            .describe('Display name for the new Base'),
+          includeSampleRecords: z
+            .boolean()
+            .optional()
+            .describe('Include connected sample records (default true)')
+        })
+        .strict()
+    },
+    async (args) => {
+      const { templateId, displayName, includeSampleRecords } = args as {
+        templateId: string
+        displayName: string
+        includeSampleRecords?: boolean
+      }
+      return execute(() =>
+        api.instantiateStarterTemplate({
+          templateId,
+          displayName,
+          ...(includeSampleRecords === undefined ? {} : { includeSampleRecords })
+        })
+      )
+    }
+  )
+
+  registerTool(
     'jimo_create_base',
     {
       description: 'Create a new JimoTable base.',

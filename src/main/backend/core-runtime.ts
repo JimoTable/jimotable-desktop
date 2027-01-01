@@ -55,6 +55,11 @@ import type {
   WorkspaceStorageStats
 } from '@shared/runtime-config/access-config-types'
 import type {
+  InstantiateStarterTemplateInput,
+  InstantiateStarterTemplateResult,
+  StarterTemplateSummary
+} from '@shared/templates/starter-template-types'
+import type {
   WorkspaceChangeOrigin
 } from '@shared/rpc/workspace-change-event'
 import { TableEngine } from '../table-engine/table-engine'
@@ -680,6 +685,22 @@ export class BackendCore implements JimoBackendApi {
 
   async getBaseSchema(baseId: string): Promise<BaseSchemaSnapshot> {
     return this.engine.getBaseSchema(baseId)
+  }
+
+  async listStarterTemplates(): Promise<StarterTemplateSummary[]> {
+    return this.engine.listStarterTemplates()
+  }
+
+  async instantiateStarterTemplate(
+    input: InstantiateStarterTemplateInput
+  ): Promise<InstantiateStarterTemplateResult> {
+    const result = await this.engine.instantiateStarterTemplate(input)
+    this.workspaceChanges.emit({
+      scope: 'catalog',
+      baseId: result.base.baseId,
+      tableId: result.primaryTableId
+    })
+    return result
   }
 
   async createTable(input: CreateTableInput): Promise<CatalogTable> {

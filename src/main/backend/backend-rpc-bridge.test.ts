@@ -50,7 +50,9 @@ describe('backend RPC bridge', () => {
     expect(JIMO_BACKEND_RPC_METHODS).toContain('getStorageStats')
     expect(JIMO_BACKEND_RPC_METHODS).toContain('cleanupStorage')
     expect(JIMO_BACKEND_RPC_METHODS).toContain('searchBaseRecords')
-    expect(JIMO_BACKEND_RPC_METHODS.length).toBe(41)
+    expect(JIMO_BACKEND_RPC_METHODS).toContain('listStarterTemplates')
+    expect(JIMO_BACKEND_RPC_METHODS).toContain('instantiateStarterTemplate')
+    expect(JIMO_BACKEND_RPC_METHODS.length).toBe(43)
   })
 
   it('dispatches methods against BackendCore', async () => {
@@ -74,6 +76,31 @@ describe('backend RPC bridge', () => {
       { vacuum: true }
     ])) as { vacuumed: boolean }
     expect(cleanup.vacuumed).toBe(true)
+  })
+
+  it('lists and instantiates starter templates through the RPC bridge', async () => {
+    const core = createCore()
+    const templates = (await dispatchBackendRpc(core, 'listStarterTemplates', [])) as Array<{
+      id: string
+    }>
+    expect(templates.map((template) => template.id)).toEqual([
+      'crm-pipeline',
+      'project-delivery',
+      'content-studio',
+      'personal-hub'
+    ])
+    const result = (await dispatchBackendRpc(core, 'instantiateStarterTemplate', [
+      { templateId: 'project-delivery', displayName: 'RPC 模板', includeSampleRecords: false }
+    ])) as {
+      base: { baseId: string; displayName: string }
+      tables: unknown[]
+      primaryTableId: string
+      createdRecordCount: number
+    }
+    expect(result.base.displayName).toBe('RPC 模板')
+    expect(result.tables).toHaveLength(4)
+    expect(result.createdRecordCount).toBe(0)
+    expect(result.primaryTableId.length).toBeGreaterThan(0)
   })
 
   it('serializes JimoError with code and details across the bridge', async () => {

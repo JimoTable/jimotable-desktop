@@ -435,6 +435,11 @@ function validateViewConfig(config: unknown): NamedViewConfig {
   return config as unknown as NamedViewConfig
 }
 
+/** Shared pure structural validator for named view configs (used by templates too). */
+export function validateNamedViewConfig(config: unknown): NamedViewConfig {
+  return validateViewConfig(config)
+}
+
 function validateCalendarConfig(value: unknown): void {
   if (!isPlainObject(value)) {
     throw new JimoError('INVALID_PAYLOAD', 'View calendar config must be an object')

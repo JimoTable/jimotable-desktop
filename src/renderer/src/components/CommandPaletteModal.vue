@@ -69,6 +69,7 @@ const staticItems: PaletteItem[] = [
   { id: 'settings-network', label: '局域网与 API 设置', group: '设置', keywords: 'lan api port access key 局域网 端口 口令', action: { kind: 'open-settings', section: 'network' } },
   { id: 'settings-storage', label: '数据目录与存储设置', group: '设置', keywords: 'storage sqlite backup 数据 存储 备份', action: { kind: 'open-settings', section: 'storage' } },
   { id: 'open-transfer', label: '导入 / 导出当前表', group: '操作', keywords: 'csv xlsx import export 导入 导出 下载', action: { kind: 'open-transfer' } },
+  { id: 'open-templates', label: '打开模板库', group: '模块', keywords: 'templates starter library 模板库 场景模板 模板', action: { kind: 'open-templates' } },
   { id: 'open-trash', label: '打开回收站', group: '模块', keywords: 'trash restore 回收站 恢复', action: { kind: 'module', module: 'trash' } },
   { id: 'theme-light', label: '切换浅色主题', group: '外观', keywords: 'light theme 浅色 明亮', action: { kind: 'theme', theme: 'light' } },
   { id: 'theme-dark', label: '切换深色主题', group: '外观', keywords: 'dark theme 深色 暗色', action: { kind: 'theme', theme: 'dark' } },

@@ -695,6 +695,14 @@ export class RuntimeTransport implements JimoBackendApi {
   ): ReturnType<JimoBackendApi['readAttachmentBytes']> {
     return this.call('readAttachmentBytes', [attachmentId])
   }
+  async listStarterTemplates(): ReturnType<JimoBackendApi['listStarterTemplates']> {
+    return this.call('listStarterTemplates', [])
+  }
+  async instantiateStarterTemplate(
+    input: Parameters<JimoBackendApi['instantiateStarterTemplate']>[0]
+  ): ReturnType<JimoBackendApi['instantiateStarterTemplate']> {
+    return this.call('instantiateStarterTemplate', [input])
+  }
 }
 
 export function createRuntimeTransport(options: RuntimeTransportOptions = {}): RuntimeTransport {

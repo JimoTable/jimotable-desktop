@@ -38,6 +38,8 @@ export interface AppearanceSettings {
   leftSidebarAppearanceMode: LeftSidebarAppearanceMode
   leftSidebarTintColor: string
   leftSidebarTintOpacity: number
+  /** Pure UI preference: hides only the sidebar entry, never templates in Base creation. */
+  showSidebarTemplatesEntry: boolean
 }
 
 export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
@@ -46,7 +48,8 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   darkThemeId: BUILT_IN_THEME_ID,
   leftSidebarAppearanceMode: 'default',
   leftSidebarTintColor: DEFAULT_LEFT_SIDEBAR_TINT_COLOR,
-  leftSidebarTintOpacity: DEFAULT_LEFT_SIDEBAR_TINT_OPACITY
+  leftSidebarTintOpacity: DEFAULT_LEFT_SIDEBAR_TINT_OPACITY,
+  showSidebarTemplatesEntry: true
 }
 
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/

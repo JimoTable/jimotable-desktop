@@ -4717,3 +4717,110 @@ describe('JimoTable MCP table management and backlinks tools', () => {
     ).rejects.toThrow()
   })
 })
+
+describe('JimoTable MCP starter template tools', () => {
+  it('lists built-in starter templates and atomically applies one', async () => {
+    const directory = createTempDirectory()
+    const core = new BackendCore({
+      userDataDir: join(directory, 'data'),
+      homeDir: join(directory, 'home')
+    })
+    cores.push(core)
+    activeServer = createJimoMcpServer(core)
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    activeClient = new Client({ name: 'jimotable-templates', version: '1.0.0' })
+    await activeServer.connect(serverTransport)
+    await activeClient.connect(clientTransport)
+
+    const listed = await activeClient.listTools()
+    const toolNames = listed.tools.map((tool) => tool.name)
+    expect(toolNames).toEqual(
+      expect.arrayContaining(['jimo_list_starter_templates', 'jimo_apply_starter_template'])
+    )
+
+    const templates = (await callTool(activeClient, 'jimo_list_starter_templates')) as unknown as Array<{
+      id: string
+      name: string
+      tableCount: number
+      totalFieldCount: number
+      totalSampleRecordCount: number
+    }>
+    expect(templates.map((template) => template.id)).toEqual([
+      'crm-pipeline',
+      'project-delivery',
+      'content-studio',
+      'personal-hub'
+    ])
+    expect(templates[0]).toMatchObject({
+      name: 'CRM 客户与商机管理',
+      tableCount: 5,
+      totalFieldCount: 43,
+      totalSampleRecordCount: 23
+    })
+
+    const applied = (await callTool(activeClient, 'jimo_apply_starter_template', {
+      templateId: 'content-studio',
+      displayName: 'MCP 内容工作室',
+      includeSampleRecords: false
+    })) as unknown as {
+      base: CatalogBase
+      tables: CatalogTable[]
+      primaryTableId: string
+      createdRecordCount: number
+    }
+    expect(applied.base.displayName).toBe('MCP 内容工作室')
+    expect(applied.tables).toHaveLength(4)
+    expect(applied.createdRecordCount).toBe(0)
+    expect(applied.primaryTableId).toBe(applied.tables[0]?.tableId)
+
+    const bases = (await callTool(activeClient, 'jimo_list_bases')) as unknown as CatalogBase[]
+    expect(bases.some((base) => base.baseId === applied.base.baseId)).toBe(true)
+
+    const withSamples = (await callTool(activeClient, 'jimo_apply_starter_template', {
+      templateId: 'personal-hub',
+      displayName: 'MCP 个人中心'
+    })) as unknown as { createdRecordCount: number; tables: CatalogTable[] }
+    expect(withSamples.tables).toHaveLength(3)
+    expect(withSamples.createdRecordCount).toBe(13)
+
+    await expect(
+      callTool(activeClient, 'jimo_apply_starter_template', {
+        templateId: 'missing-template',
+        displayName: '不存在'
+      })
+    ).rejects.toThrow(/Starter template not found/)
+    await expect(
+      callTool(activeClient, 'jimo_apply_starter_template', {
+        templateId: 'crm-pipeline',
+        displayName: '   '
+      })
+    ).rejects.toThrow()
+
+    const baseCountBeforeStrictRejects = (
+      (await callTool(activeClient, 'jimo_list_bases')) as unknown as CatalogBase[]
+    ).length
+    await expect(
+      callTool(activeClient, 'jimo_apply_starter_template', {
+        templateId: 'crm-pipeline',
+        displayName: 'Strict Typo',
+        includeSampleRecord: false
+      })
+    ).rejects.toThrow()
+    await expect(
+      callTool(activeClient, 'jimo_apply_starter_template', {
+        input: { templateId: 'crm-pipeline', displayName: 'Strict Wrapped' }
+      })
+    ).rejects.toThrow()
+    await expect(
+      callTool(activeClient, 'jimo_apply_starter_template', {
+        templateId: 'crm-pipeline',
+        displayName: 'Strict Non Boolean',
+        includeSampleRecords: 'false'
+      })
+    ).rejects.toThrow()
+    const baseCountAfterStrictRejects = (
+      (await callTool(activeClient, 'jimo_list_bases')) as unknown as CatalogBase[]
+    ).length
+    expect(baseCountAfterStrictRejects).toBe(baseCountBeforeStrictRejects)
+  })
+})

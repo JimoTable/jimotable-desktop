@@ -13,12 +13,16 @@ import type {
   CreateTableInput,
   UpdateFieldInput
 } from '@shared/rpc/backend-rpc-contract'
+import type {
+  InstantiateStarterTemplateInput,
+  InstantiateStarterTemplateResult
+} from '@shared/templates/starter-template-types'
 import { readableJimoErrorMessage } from '../api/jimo-error-message'
 import { runtimeApi } from '../api/runtime-transport'
 
 const SIDEBAR_STORAGE_KEY = 'jimo.workspace.sidebarCollapsed'
 
-export type WorkspaceModule = 'records' | 'trash'
+export type WorkspaceModule = 'records' | 'trash' | 'templates'
 export type SettingsSectionId = 'appearance' | 'general' | 'mcp' | 'network' | 'storage'
 
 // The 52px rail toggle was retired when AppTitlebar took over the titlebar
@@ -159,7 +163,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function selectBase(
     baseId: string | null,
-    options: { preserveActiveTable?: boolean; silent?: boolean } = {}
+    options: {
+      preserveActiveTable?: boolean
+      silent?: boolean
+      preferredTableId?: string
+    } = {}
   ): Promise<void> {
     const requestId = (baseRequestSeq += 1)
     const silent = options.silent === true
@@ -198,9 +206,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const preserveCurrent =
         currentTableStillExists &&
         (options.preserveActiveTable === true || userSwitchedTable)
-      activeTableId.value = preserveCurrent
-        ? currentTableId
-        : (snapshot.tables[0]?.tableId ?? null)
+      const preferredTableId = options.preferredTableId
+      if (preferredTableId !== undefined) {
+        activeTableId.value = snapshot.tables.some(
+          (table) => table.tableId === preferredTableId
+        )
+          ? preferredTableId
+          : (snapshot.tables[0]?.tableId ?? null)
+      } else {
+        activeTableId.value = preserveCurrent
+          ? currentTableId
+          : (snapshot.tables[0]?.tableId ?? null)
+      }
     } catch (cause) {
       if (requestId !== baseRequestSeq || activeBaseId.value !== baseId) {
         return
@@ -238,13 +255,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     settingsOpen.value = false
   }
 
+  function rememberCommittedBase(base: CatalogBase): void {
+    if (!bases.value.some((candidate) => candidate.baseId === base.baseId)) {
+      bases.value = [...bases.value, base]
+    }
+  }
+
   async function createBase(displayName: string): Promise<CatalogBase | null> {
     loading.value = true
     error.value = null
     try {
       const base = await runtimeApi.createBase({ displayName })
-      bases.value = [...bases.value, base]
-      await selectBase(base.baseId)
+      rememberCommittedBase(base)
+      try {
+        await selectBase(base.baseId)
+      } catch (cause) {
+        error.value = readableJimoErrorMessage(cause)
+      }
       return base
     } catch (cause) {
       error.value = readableJimoErrorMessage(cause)
@@ -590,6 +617,42 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  async function instantiateStarterTemplate(
+    input: InstantiateStarterTemplateInput
+  ): Promise<InstantiateStarterTemplateResult | null> {
+    loading.value = true
+    error.value = null
+    try {
+      const result = await runtimeApi.instantiateStarterTemplate(input)
+      // The Base is already committed once instantiate resolves; never report failure for a
+      // post-create refresh error or the modal would stay open and risk a duplicate retry.
+      rememberCommittedBase(result.base)
+      activeModule.value = 'records'
+      closeSettings()
+      let refreshError: string | null = null
+      try {
+        bases.value = await runtimeApi.listBases()
+        rememberCommittedBase(result.base)
+      } catch (cause) {
+        refreshError = readableJimoErrorMessage(cause)
+      }
+      try {
+        await selectBase(result.base.baseId, { preferredTableId: result.primaryTableId })
+      } catch (cause) {
+        refreshError = refreshError ?? readableJimoErrorMessage(cause)
+      }
+      if (refreshError) {
+        error.value = refreshError
+      }
+      return result
+    } catch (cause) {
+      error.value = readableJimoErrorMessage(cause)
+      return null
+    } finally {
+      loading.value = false
+    }
+  }
+
   return {
     bases,
     activeBaseId,
@@ -629,7 +692,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     updateField,
     reorderField,
     deleteField,
-    createSampleWorkspace
+    createSampleWorkspace,
+    instantiateStarterTemplate
   }
 })
 

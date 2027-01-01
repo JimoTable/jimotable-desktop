@@ -12,4 +12,5 @@ export type CommandPaletteAction =
   | { kind: 'open-record'; tableId: string; recordId: string }
   | { kind: 'open-settings'; section?: SettingsSectionId }
   | { kind: 'module'; module: WorkspaceModule }
+  | { kind: 'open-templates' }
   | { kind: 'theme'; theme: ThemeMode }

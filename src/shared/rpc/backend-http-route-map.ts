@@ -287,5 +287,13 @@ export function buildBackendHttpRequestDescriptor(
         method: 'GET',
         path: `/api/v1/attachments/${encodeSegment(String(args[0]))}/metadata`
       }
+    case 'listStarterTemplates':
+      return { method: 'GET', path: '/api/v1/templates' }
+    case 'instantiateStarterTemplate':
+      return {
+        method: 'POST',
+        path: '/api/v1/templates/instantiate',
+        body: args[0]
+      }
   }
 }

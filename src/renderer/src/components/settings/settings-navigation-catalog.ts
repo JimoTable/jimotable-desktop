@@ -145,6 +145,14 @@ export const SETTINGS_CATALOG_ITEMS: readonly SettingsCatalogItem[] = [
     keywords: 'tray keep alive window close 托盘 最小化 后台',
   },
   {
+    key: 'sidebar-templates-entry',
+    sectionId: 'general',
+    anchorId: 'setting-sidebar-templates-entry',
+    title: '在左侧菜单栏显示模板库入口',
+    description: '关闭后仅隐藏左侧菜单栏中的模板库入口，新建 Base 时仍可选择内置场景模板',
+    keywords: 'sidebar templates entry show hide 左侧 菜单栏 侧栏 模板库 模板 入口 显示 隐藏',
+  },
+  {
     key: 'workspace-backup',
     sectionId: 'general',
     anchorId: 'setting-export-backup',

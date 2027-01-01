@@ -18,13 +18,14 @@ const props = withDefaults(
     trashCount: number
     isElectron: boolean
     width?: number
+    showTemplatesEntry?: boolean
   }>(),
-  { collapsed: false }
+  { collapsed: false, showTemplatesEntry: true }
 )
 
 const emit = defineEmits<{
   'select-base': [baseId: string]
-  'create-base': [displayName: string]
+  'open-create-base': []
   'rename-base': [input: { baseId: string; displayName: string }]
   'delete-base': [baseId: string]
   'export-backup': [destination: string]
@@ -119,7 +120,6 @@ const activeBase = computed(
 )
 const search = ref('')
 const baseMenuOpen = ref(false)
-const createVisible = ref(false)
 const renameVisible = ref(false)
 const deleteVisible = ref(false)
 const backupVisible = ref(false)
@@ -178,14 +178,15 @@ const workspaceItems = computed<
     badge?: number
   }>
 >(() => [
-  { value: 'trash', label: '回收站', glyph: '♲', badge: props.trashCount }
+  ...(props.showTemplatesEntry
+    ? [{ value: 'templates' as const, label: '模板库', glyph: '▦' }]
+    : []),
+  { value: 'trash' as const, label: '回收站', glyph: '♲', badge: props.trashCount }
 ])
 
 function openCreate(): void {
   baseMenuOpen.value = false
-  draftName.value = ''
-  formError.value = null
-  createVisible.value = true
+  emit('open-create-base')
 }
 
 function openRename(): void {
@@ -243,16 +244,6 @@ function onBaseMenuSelect(key: string | number): void {
   if (value.startsWith('base:')) {
     emit('select-base', value.slice('base:'.length))
   }
-}
-
-function submitCreate(): void {
-  const name = draftName.value.trim()
-  if (!name) {
-    formError.value = 'Base 名称不能为空'
-    return
-  }
-  createVisible.value = false
-  emit('create-base', name)
 }
 
 function submitRename(): void {
@@ -535,11 +526,11 @@ function tableSelect(table: CatalogTable): void {
             'drop-before': dropTargetTableId === table.tableId && dropPosition === 'before',
             'drop-after': dropTargetTableId === table.tableId && dropPosition === 'after'
           }"
-          :data-current="activeModule !== 'trash' && table.tableId === activeTableId"
+          :data-current="activeModule === 'records' && table.tableId === activeTableId"
           :draggable="tableDragEnabled"
           role="button"
           tabindex="0"
-          :aria-current="activeModule !== 'trash' && table.tableId === activeTableId ? 'page' : undefined"
+          :aria-current="activeModule === 'records' && table.tableId === activeTableId ? 'page' : undefined"
           :title="collapsed ? table.displayName : undefined"
           @click="tableSelect(table)"
           @keydown.enter.prevent="tableSelect(table)"
@@ -683,10 +674,6 @@ function tableSelect(table: CatalogTable): void {
       </button>
     </footer>
 
-    <a-modal v-model:visible="createVisible" title="新建 Base" :width="420" @ok="submitCreate">
-      <a-input v-model="draftName" placeholder="例如：产品运营" aria-label="Base 名称" @press-enter="submitCreate" />
-      <p v-if="formError" class="form-error">{{ formError }}</p>
-    </a-modal>
     <a-modal v-model:visible="renameVisible" title="重命名 Base" :width="420" @ok="submitRename">
       <a-input v-model="draftName" aria-label="Base 新名称" @press-enter="submitRename" />
       <p v-if="formError" class="form-error">{{ formError }}</p>

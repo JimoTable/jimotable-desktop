@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
+import type { AppearanceSettings } from '@shared/appearance/appearance-settings-types'
 import type {
   RuntimeStatusSnapshot,
   UpdateLocalAccessConfigInput,
@@ -12,6 +13,8 @@ import SettingsRow from './SettingsRow.vue'
 const props = defineProps<{
   runtimeStatus: RuntimeStatusSnapshot | null
   isElectron: boolean
+  settings: AppearanceSettings
+  updateAppearance: (patch: Partial<AppearanceSettings>) => void
   exportBackup: (destination: string) => Promise<void>
   importBackup: (source: string) => Promise<void>
 }>()
@@ -79,6 +82,10 @@ async function onTrayChange(value: boolean | string | number): Promise<void> {
   if (ok) {
     notice.value = value ? '已开启托盘常驻' : '关闭窗口后将退出客户端'
   }
+}
+
+function onShowTemplatesEntryChange(value: boolean | string | number): void {
+  props.updateAppearance({ showSidebarTemplatesEntry: Boolean(value) })
 }
 
 async function runBackup(mode: 'export' | 'import', destination: string): Promise<boolean> {
@@ -177,6 +184,26 @@ function backupButtonLabel(mode: 'export' | 'import', idle: string): string {
           :disabled="remoteView || busy"
           aria-label="关闭窗口时最小化到系统托盘"
           @change="onTrayChange"
+        />
+      </template>
+    </SettingsRow>
+  </SettingsGroup>
+
+  <SettingsGroup
+    group-id="settings-group-navigation"
+    title="工作区导航"
+    description="控制左侧菜单栏中工作区模块入口的显示"
+  >
+    <SettingsRow
+      row-id="setting-sidebar-templates-entry"
+      label="在左侧菜单栏显示模板库入口"
+      description="关闭后仅隐藏左侧菜单栏中的模板库入口，新建 Base 时仍可选择内置场景模板"
+    >
+      <template #control>
+        <a-switch
+          :model-value="settings.showSidebarTemplatesEntry"
+          aria-label="在左侧菜单栏显示模板库入口"
+          @change="onShowTemplatesEntryChange"
         />
       </template>
     </SettingsRow>

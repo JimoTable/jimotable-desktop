@@ -189,6 +189,71 @@ export async function buildDynamicOpenApiDocument(
         responses: { '200': { description: 'Attachment metadata' } }
       }
     },
+    '/api/v1/templates': {
+      get: {
+        operationId: 'listStarterTemplates',
+        summary: 'List built-in starter templates',
+        description:
+          'Returns declarative Base template summaries (tables, fields, views and relation chain) that can be instantiated with a custom Base name.',
+        responses: {
+          '200': {
+            description: 'Starter template summaries',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'array',
+                  items: { $ref: '#/components/schemas/StarterTemplateSummary' }
+                }
+              }
+            }
+          },
+          '401': { description: 'LAN access key missing or invalid' }
+        }
+      }
+    },
+    '/api/v1/templates/instantiate': {
+      post: {
+        operationId: 'instantiateStarterTemplate',
+        summary: 'Atomically create a Base from a starter template',
+        description:
+          'Creates a new Base, all template tables, fields, cross-table relations, named views and optional connected sample records inside one SQLite transaction. The request body is strict: unknown keys, wrapped payloads and non-boolean includeSampleRecords values are rejected with 400.',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['templateId', 'displayName'],
+                properties: {
+                  templateId: { type: 'string', minLength: 1, description: 'Starter template id' },
+                  displayName: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: 120,
+                    description: 'New Base display name'
+                  },
+                  includeSampleRecords: {
+                    type: 'boolean',
+                    description: 'Include connected sample records (default true)'
+                  }
+                }
+              }
+            }
+          }
+        },
+        responses: {
+          '200': jsonResponse(
+            'Created Base with tables and primary table id',
+            '#/components/schemas/InstantiateStarterTemplateResult'
+          ),
+          '400': { description: 'Invalid template input' },
+          '401': { description: 'LAN access key missing or invalid' },
+          '404': { description: 'Starter template not found' },
+          '409': { description: 'Unique constraint conflict while creating sample records' }
+        }
+      }
+    },
     '/api/v1/attachments/{attachmentId}': {
       get: {
         operationId: 'readAttachment',
@@ -665,6 +730,52 @@ export async function buildDynamicOpenApiDocument(
           }
         },
         BaseSchemaSnapshot: { type: 'object', additionalProperties: true },
+        StarterTemplateSummary: {
+          type: 'object',
+          additionalProperties: true,
+          required: [
+            'id',
+            'name',
+            'category',
+            'version',
+            'description',
+            'relationChain',
+            'tableCount',
+            'totalFieldCount',
+            'totalSampleRecordCount',
+            'viewTypes',
+            'tables'
+          ],
+          properties: {
+            id: { type: 'string' },
+            name: { type: 'string' },
+            category: { type: 'string', enum: ['crm', 'productivity', 'content', 'personal'] },
+            version: { type: 'string' },
+            description: { type: 'string' },
+            relationChain: { type: 'array', items: { type: 'string' } },
+            tableCount: { type: 'integer' },
+            totalFieldCount: { type: 'integer' },
+            totalSampleRecordCount: { type: 'integer' },
+            viewTypes: {
+              type: 'array',
+              items: { type: 'string', enum: ['grid', 'kanban', 'calendar', 'gallery'] }
+            },
+            tables: { type: 'array', items: { type: 'object', additionalProperties: true } }
+          }
+        },
+        InstantiateStarterTemplateResult: {
+          type: 'object',
+          required: ['base', 'tables', 'primaryTableId', 'createdRecordCount'],
+          properties: {
+            base: { $ref: '#/components/schemas/CatalogBase' },
+            tables: {
+              type: 'array',
+              items: { $ref: '#/components/schemas/CatalogTable' }
+            },
+            primaryTableId: { type: 'string' },
+            createdRecordCount: { type: 'integer' }
+          }
+        },
         BaseRecordSearchRequest: {
           type: 'object',
           required: ['keyword'],

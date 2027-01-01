@@ -106,6 +106,7 @@ function mountSidebar(
     tables?: CatalogTable[]
     activeTableId?: string | null
     activeModule?: WorkspaceModule
+    showTemplatesEntry?: boolean
   } = {},
   listeners: Record<string, unknown> = {}
 ) {
@@ -123,6 +124,9 @@ function mountSidebar(
       trashCount: 0,
       isElectron: false,
       width: options.width ?? 248,
+      ...(options.showTemplatesEntry === undefined
+        ? {}
+        : { showTemplatesEntry: options.showTemplatesEntry }),
     },
     global: { components },
   })
@@ -401,6 +405,55 @@ describe('BaseSidebar single active indicator', () => {
     const row = wrapper.find('.table-row')
     expect(row.attributes('data-current')).toBe('true')
     expect(row.attributes('aria-current')).toBe('page')
+    wrapper.unmount()
+  })
+
+  it('drops the table current state while the templates module is active', () => {
+    const wrapper = mountSidebar({
+      tables: [table],
+      activeTableId: table.tableId,
+      activeModule: 'templates',
+    })
+    const row = wrapper.find('.table-row')
+    expect(row.attributes('data-current')).toBe('false')
+    expect(row.attributes('aria-current')).toBeUndefined()
+
+    const rows = wrapper.findAll('.workspace-row')
+    const templatesRow = rows.find((candidate) => candidate.text().includes('模板库'))
+    const trashRow = rows.find((candidate) => candidate.text().includes('回收站'))
+    expect(templatesRow?.attributes('data-current')).toBe('true')
+    expect(templatesRow?.attributes('aria-current')).toBe('page')
+    expect(trashRow?.attributes('data-current')).toBe('false')
+    expect(trashRow?.attributes('aria-current')).toBeUndefined()
+    wrapper.unmount()
+  })
+})
+
+describe('BaseSidebar workspace template entry and unified Base creation', () => {
+  it('renders the templates entry above the trash entry by default', () => {
+    const wrapper = mountSidebar()
+    const labels = wrapper.findAll('.workspace-row .workspace-label').map((node) => node.text())
+    expect(labels).toEqual(['模板库', '回收站'])
+    wrapper.unmount()
+  })
+
+  it('hides only the templates entry when showTemplatesEntry is false', () => {
+    const wrapper = mountSidebar({ showTemplatesEntry: false })
+    const labels = wrapper.findAll('.workspace-row .workspace-label').map((node) => node.text())
+    expect(labels).toEqual(['回收站'])
+    expect(wrapper.text()).not.toContain('模板库')
+    wrapper.unmount()
+  })
+
+  it('emits open-create-base from the base dropdown create action', async () => {
+    const openCreateBase = vi.fn()
+    const wrapper = mountSidebar({}, { onOpenCreateBase: openCreateBase })
+    const baseMenu = wrapper.findAllComponents({ name: 'ADropdown' })[0]!
+    baseMenu.vm.$emit('select', 'create')
+    await nextTick()
+    expect(openCreateBase).toHaveBeenCalledTimes(1)
+    // The sidebar no longer hosts its own duplicate Base creation modal.
+    expect(wrapper.find('.modal-stub').exists()).toBe(false)
     wrapper.unmount()
   })
 })

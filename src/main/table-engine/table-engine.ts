@@ -44,11 +44,21 @@ import type {
   UpdateBaseInput,
   UpdateFieldInput
 } from '@shared/rpc/backend-rpc-contract'
+import type {
+  InstantiateStarterTemplateInput,
+  InstantiateStarterTemplateResult,
+  StarterTemplateSummary
+} from '@shared/templates/starter-template-types'
 import {
   assertCatalogSchemaCompatible,
   initializeCatalogSchema
 } from '../sqlite/schema-migrations'
 import { removeSqliteFileSet, SyncDatabase } from '../sqlite/sync-database'
+import {
+  instantiateStarterTemplate as instantiateStarterTemplateWithEngine,
+  listStarterTemplateSummaries,
+  type StarterTemplateInstantiatorOptions
+} from '../templates/starter-template-instantiator'
 import { CatalogStore } from './catalog-store'
 import { BaseRecordSearchQuery } from './base-record-search-query'
 import { assertFieldType, buildFieldDefinition } from './field-value-codec'
@@ -438,6 +448,18 @@ export class TableEngine {
 
   async getBaseSchema(baseId: string): Promise<BaseSchemaSnapshot> {
     return this.catalog.getBaseSchema(baseId)
+  }
+
+  // Starter templates
+  async listStarterTemplates(): Promise<StarterTemplateSummary[]> {
+    return listStarterTemplateSummaries()
+  }
+
+  async instantiateStarterTemplate(
+    input: InstantiateStarterTemplateInput,
+    options: StarterTemplateInstantiatorOptions = {}
+  ): Promise<InstantiateStarterTemplateResult> {
+    return instantiateStarterTemplateWithEngine(this, input, options)
   }
 
   async createTable(input: CreateTableInput): Promise<CatalogTable> {

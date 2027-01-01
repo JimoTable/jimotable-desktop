@@ -84,7 +84,11 @@ const sampleArgs: Record<keyof JimoBackendApi, readonly unknown[]> = {
   ],
   exportTabular: [{ baseId: 'base_1', tableId: 'tbl_1', format: 'csv' }],
   saveAttachment: [{ fileName: 'a.txt', mimeType: 'text/plain', bytesBase64: 'aGk=' }],
-  readAttachmentBytes: ['att_1']
+  readAttachmentBytes: ['att_1'],
+  listStarterTemplates: [],
+  instantiateStarterTemplate: [
+    { templateId: 'crm-pipeline', displayName: 'CRM 客户', includeSampleRecords: false }
+  ]
 }
 
 function createAccessConfig(): LocalAccessConfig {

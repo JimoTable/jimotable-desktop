@@ -90,7 +90,11 @@ const sampleArgs: Record<keyof JimoBackendApi, readonly unknown[]> = {
   ],
   exportTabular: [{ baseId: 'base_1', tableId: 'tbl_1', format: 'csv' }],
   saveAttachment: [{ fileName: 'a.txt', mimeType: 'text/plain', bytesBase64: 'aGk=' }],
-  readAttachmentBytes: ['att_1']
+  readAttachmentBytes: ['att_1'],
+  listStarterTemplates: [],
+  instantiateStarterTemplate: [
+    { templateId: 'crm-pipeline', displayName: 'CRM 客户', includeSampleRecords: false }
+  ]
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -730,5 +734,54 @@ describe('runtime transport', () => {
 
     await expect(transport.listBases()).rejects.toMatchObject({ code: 'UNAUTHORIZED_LAN' })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('routes starter template listing and instantiation through the v1 endpoints', async () => {
+    Reflect.deleteProperty(window, 'jimoDesktop')
+    const summaries = [
+      {
+        id: 'crm-pipeline',
+        name: 'CRM 客户与商机管理',
+        category: 'crm',
+        version: '1.0.0',
+        description: 'CRM',
+        relationChain: ['客户公司'],
+        tableCount: 1,
+        totalFieldCount: 9,
+        totalSampleRecordCount: 4,
+        viewTypes: ['kanban'],
+        tables: []
+      }
+    ]
+    const instantiated = {
+      base,
+      tables: [],
+      primaryTableId: 'tbl_1',
+      createdRecordCount: 0
+    }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(summaries))
+      .mockResolvedValueOnce(jsonResponse(instantiated))
+    const transport = createRuntimeTransport({
+      fetchImpl: fetchMock as unknown as typeof fetch
+    })
+
+    await expect(transport.listStarterTemplates()).resolves.toEqual(summaries)
+    const [listUrl, listInit] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(listUrl).toBe('/api/v1/templates')
+    expect(listInit.method).toBe('GET')
+    expect(listInit.body).toBeUndefined()
+
+    const input = {
+      templateId: 'crm-pipeline',
+      displayName: 'CRM 客户',
+      includeSampleRecords: false
+    }
+    await expect(transport.instantiateStarterTemplate(input)).resolves.toEqual(instantiated)
+    const [instantiateUrl, instantiateInit] = fetchMock.mock.calls[1] as [string, RequestInit]
+    expect(instantiateUrl).toBe('/api/v1/templates/instantiate')
+    expect(instantiateInit.method).toBe('POST')
+    expect(JSON.parse(String(instantiateInit.body))).toEqual(input)
   })
 })

@@ -37,6 +37,11 @@ import type {
   UpdateLocalAccessConfigInput,
   WorkspaceStorageStats
 } from '../runtime-config/access-config-types'
+import type {
+  InstantiateStarterTemplateInput,
+  InstantiateStarterTemplateResult,
+  StarterTemplateSummary
+} from '../templates/starter-template-types'
 
 export interface CreateBaseInput {
   displayName: string
@@ -184,6 +189,12 @@ export interface JimoBackendApi {
   updateField(input: UpdateFieldInput): Promise<CatalogField>
   deleteField(baseId: string, tableId: string, fieldId: string): Promise<void>
 
+  // Starter Templates
+  listStarterTemplates(): Promise<StarterTemplateSummary[]>
+  instantiateStarterTemplate(
+    input: InstantiateStarterTemplateInput
+  ): Promise<InstantiateStarterTemplateResult>
+
   // Named Views
   listViews(baseId: string, tableId: string): Promise<NamedView[]>
   saveView(input: SaveViewInput): Promise<NamedView>
@@ -275,7 +286,9 @@ export const JIMO_BACKEND_RPC_METHODS = [
   'executeTabularImport',
   'exportTabular',
   'saveAttachment',
-  'readAttachmentBytes'
+  'readAttachmentBytes',
+  'listStarterTemplates',
+  'instantiateStarterTemplate'
 ] as const satisfies readonly (keyof JimoBackendApi)[]
 
 type AssertNever<T extends never> = T
